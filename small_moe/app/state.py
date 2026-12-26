@@ -26,10 +26,10 @@ import sdtest
 import tools
 import wordlists
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 LAYERS = 35
 RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
-          "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "context": (1024, 131072, 8192)}
+          "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
 HISTORY_STEP, HISTORY_LEN = 30, 120
 TICK = 2                        # seconds between two looks at memory
 # a change of model is undone when the engine then cannot start this often in a row
@@ -105,6 +105,8 @@ class Settings:
         o = dict(o) if isinstance(o, dict) else {}
         if "short_answer" not in o and o.get("confirm_actions") is False:
             o["short_answer"] = ""      # the switch of 0.2.2 that turned "Done." off
+        if isinstance(o.get("context"), str) and o["context"].isdecimal():
+            o["context"] = int(o["context"])        # Home Assistant gives a choice from a list as text
         return clean_settings(o)
 
     def _saved(self):
@@ -170,6 +172,7 @@ class Settings:
         option = self._model_option()
         chosen = saved.get("model") if saved.get("model_option") == option else None
         values["model"] = chosen if chosen in catalog.MODELS else option
+        values["context"] = min(values["context"], catalog.MODELS[values["model"]]["context"])
         return values
 
     def set(self, new):
@@ -620,7 +623,8 @@ class App:
             missing = 0 if downloader.complete() else downloader.size - downloader.done
             out["all"][name] = {
                 "name": m["name"], "download": downloader.size, "card": downloader.size + m["prepared_size"],
-                "ram": m["ram"], "ready": self.layers(name) is not None, "downloaded": downloader.complete(),
+                "ram": m["ram"], "contexts": catalog.contexts(name),
+                "ready": self.layers(name) is not None, "downloaded": downloader.complete(),
                 "missing": missing, "short": max(0, downloader.need() - out["free"]),
                 "on_card": self.model_bytes_on_card(name), "preparing": converter.running,
                 "downloading": downloader.busy()}
@@ -917,11 +921,21 @@ class App:
         return cost.money(s, seconds)["both"] if cost.filled(s) else None
 
     def word_prices(self):
-        """Price of one word read and written, as plain decimal texts."""
+        """Price of one word read and written, as plain decimal texts; None without a price.
+        Until this model has answers to measure, a usual speed of a Pi 5 is taken."""
         s, name = self.settings.get(), self.active()
+        if not cost.filled(s):
+            return None
         with self.log_lock:
             rates = cost.speeds(cost.of_model(self.log, name))
-        return tuple(cost.plain(cost.word_price(s, rate)) for rate in rates)
+        return tuple(cost.plain(cost.word_price(s, rate or usual)) for rate, usual in zip(rates, cost.USUAL))
+
+    def model_time(self):
+        """When the model in use was prepared, in seconds since 1970."""
+        try:
+            return int(os.path.getmtime(self.converters[self.active()].out))
+        except OSError:
+            return 0
 
     def reset_cost(self):
         with self.log_lock:
@@ -1125,7 +1139,7 @@ def demo_models():
     for name, m in catalog.MODELS.items():
         size, here = m["size"] + catalog.HELPER[2], name == catalog.DEFAULT
         out["all"][name] = {"name": m["name"], "download": size, "card": size + m["prepared_size"],
-                            "ram": m["ram"], "ready": here, "downloaded": here,
+                            "ram": m["ram"], "contexts": catalog.contexts(name), "ready": here, "downloaded": here,
                             "missing": 0 if here else m["size"], "short": 0,
                             "on_card": m["size"] + m["prepared_size"] if here else 0,
                             "preparing": False, "downloading": False}

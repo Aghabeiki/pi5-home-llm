@@ -165,6 +165,19 @@ function drawChoice(d) {
   onChange("others", [m, removing, d.demo], () => drawOthers(m, d.demo));
 }
 
+// The lengths of a chat the chosen model can take. A length from before that is
+// not in the list stays until another one is picked.
+function drawContexts(contexts, now) {
+  const list = $("settings").elements.context, picked = Number(list.value) || now;
+  const all = contexts.some(([n]) => n === now) ? contexts : [...contexts, [now, 0]].sort((a, b) => a[0] - b[0]);
+  list.replaceChildren(...all.map(([n, bytes]) => {
+    const o = el("option", n.toLocaleString("en") + " words" + (bytes ? " · about " + Math.round(bytes / 1e7) * 10 + " MB" : ""));
+    o.value = n;
+    return o;
+  }));
+  list.value = all.some(([n]) => n === picked) ? picked : now;
+}
+
 // "Remove from the card" for every model on the card that is not in use.
 function drawOthers(m, demo) {
   const button = (text, click) => {
@@ -506,6 +519,8 @@ function draw() {
   onChange("cores", [d.cores, d.demo, d.engine.state], () => drawCores(d.cores));
   onChange("tests", [d.tests, d.demo], () => drawTests(d.tests));
   onChange("history", d.demo ? d.history.map((p) => p.room) : d.history, () => drawHistory(d.history));
+  const contexts = d.models.all[d.models.wanted].contexts;
+  onChange("contexts", [contexts, d.settings.context], () => drawContexts(contexts, d.settings.context));
   if (!formLoaded) {
     for (const form of [$("settings"), $("use-list")]) {
       for (const [k, v] of Object.entries(d.settings)) {

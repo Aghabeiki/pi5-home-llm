@@ -166,7 +166,8 @@
       <label>Memory left free (MB, 300–3000)<input name="reserve_mb" type="number" min="300" max="3000" required></label>
       <label>Cores for reading<select name="read_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
       <label>Cores for writing<select name="write_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
-      <label>Longest chat (words, 1024–131072)<input name="context" type="number" min="1024" max="131072" required></label>
+      <label>Longest chat (context window, in words)<select name="context"></select></label>
+      <p class="note">Question, chat so far and answer together. The list ends at what the model can take. The memory is for a full chat. Reading a long text takes time: about a minute for 8,000 words.</p>
       <label>Short answer after a home command, when the model writes nothing (empty field = only what the model writes)<input name="short_answer" type="text" maxlength="100" dir="auto" autocomplete="off"></label>
       <h3>For the cost of the answers</h3>
       <label>Price of 1 kWh (0–5, 0 = not filled in)<input name="power_price" type="text" inputmode="decimal" autocomplete="off" data-decimal required></label>

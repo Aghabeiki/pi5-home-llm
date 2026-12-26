@@ -282,7 +282,7 @@ class ServerTest(unittest.TestCase):
         for key in ("version", "demo", "engine", "pi", "memory", "model", "layers", "tests",
                     "settings", "history", "requests", "wordlists"):
             self.assertIn(key, s)
-        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.0", None, []))
+        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.1", None, []))
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
                                          "context": 8192, "word_list": "all",
@@ -510,7 +510,8 @@ class EngineTest(EngineBase):
         r = json.loads(data)
         self.assertEqual(r["choices"][0]["message"]["content"], "Hello there سلام")
         self.assertEqual(r["choices"][0]["finish_reason"], "stop")
-        self.assertEqual(r["usage"], {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24})
+        self.assertEqual(r["usage"], {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24,
+                                         "prompt_tokens_details": {"cached_tokens": 5}})
         sent = self.told()[-1]
         self.assertEqual(sent["text"], "<bos><|turn>user\nhi<turn|>\n<|turn>model\n")
         self.assertEqual((sent["temp"], sent["top_k"], sent["top_p"], sent["max"], sent["stop"]),
@@ -546,7 +547,31 @@ class EngineTest(EngineBase):
         about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
         self.assertEqual((about["context_length"], about["max_model_len"], about["max_completion_tokens"]),
                          (4096, 4096, 1024))
-        self.assertEqual(set(about["pricing"].values()), {"0"})
+        self.assertEqual(about["name"], catalog.MODELS[catalog.DEFAULT]["name"])
+        self.assertAlmostEqual(about["created"], time.time(), delta=600)
+        port = self.server(server.Api)
+        self.assertEqual(json.loads(self.request(port, "/v1/models/gemma-4-e2b", None)[1]), about)
+        self.assertEqual(self.request(port, "/v1/models/other", None)[0], 404)
+
+    def test_contexts(self):
+        """The page and the configuration page offer the same lengths, up to the model's limit."""
+        with open(os.path.join(HERE, "..", "small_moe", "config.yaml")) as f:
+            line = [x for x in f if x.startswith("  context: list(")][0]
+        self.assertEqual([int(n) for n in line[line.index("(") + 1:line.index(")")].split("|")],
+                         list(catalog.CONTEXTS))
+        for name, m in catalog.MODELS.items():
+            offered = self.app.state()["models"]["all"][name]["contexts"]
+            self.assertEqual([n for n, _ in offered], [n for n in catalog.CONTEXTS if n <= m["context"]])
+            self.assertEqual(offered, sorted(offered, key=lambda c: c[1]))
+        self.assertIn(self.app.settings.get()["context"], catalog.CONTEXTS)
+        self.app.settings.set({"context": 65536})
+        self.assertEqual(self.app.command()[-2:], ["-c", "65536"])
+        with self.assertRaises(ValueError):
+            self.app.settings.set({"context": 262144})
+        # a model that takes less than what is set
+        with mock.patch.dict(catalog.MODELS[catalog.DEFAULT], context=32768):
+            self.assertEqual(self.app.settings.get()["context"], 32768)
+            self.assertEqual(catalog.contexts(catalog.DEFAULT)[-1][0], 32768)
 
     def test_api_refusals(self):
         port = self.server(server.Api)
@@ -707,9 +732,9 @@ class EngineTest(EngineBase):
         last = self.app.wordlists.status()["last"]
         self.assertEqual((last["name"], last["words"] > 0), ("arabic-latin", True))
         self.wait(lambda: self.app.engine.pid() not in (None, first))
+        self.assertEqual(self.ask("hi")[0], 200)
         self.assertIn(os.path.join(self.dir, "wordlists", "arabic-latin.txt"),
                       [x for x in self.told() if "args" in x][-1]["args"])
-        self.assertEqual(self.ask("hi")[0], 200)
 
     def test_delete_model_stops_engine(self):
         self.assertTrue(self.app.delete_model())
@@ -1448,6 +1473,28 @@ class OldThreadsTest(unittest.TestCase):
         self.assertEqual(self.settings(new, {"options": old, "values": old})[1], (0, 0, 700))
 
 
+class ContextOptionTest(unittest.TestCase):
+    """The configuration page gives a choice from a list as text."""
+
+    def test_text_and_number(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+
+        def options(value):
+            with open(os.path.join(folder, "options.json"), "w") as f:
+                json.dump({"context": value}, f)
+        s = state.Settings(folder)
+        for value, want in (("16384", 16384), (16384, 16384), ("many", 8192), ("", 8192), ("999999", 8192)):
+            options(value)
+            self.assertEqual(s.get()["context"], want)
+        options(8192)                       # as 0.3.0 left it, with a value from the dashboard
+        s.set({"context": 32768})
+        options("8192")                     # the same setting after the update: the dashboard's stays
+        self.assertEqual(s.get()["context"], 32768)
+        options("4096")                     # changed there: wins
+        self.assertEqual(s.get()["context"], 4096)
+
+
 class DebugLineTest(unittest.TestCase):
     """The switch and the shape of the lines, without an engine."""
 
@@ -1673,7 +1720,13 @@ class CostAppTest(EngineBase):
     def test_no_price(self):
         self.assertNotIn("cost", json.loads(self.answered(1))["usage"])
         about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
-        self.assertEqual(about["pricing"], {"prompt": "0", "completion": "0", "input_cache_read": "0"})
+        self.assertNotIn("pricing", about)
+        self.app.settings.set({"power_price": 0.36, "power_watts": 10})     # 1e-6 a second
+        self.app.log.clear()
+        about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
+        self.assertEqual(about["pricing"], {"prompt": "0.00000000714286", "completion": "0.0000001",
+                                            "input_cache_read": "0"})
+        self.app.settings.set({"power_price": 0})
         self.assertFalse(self.app.state()["cost"]["filled"])
 
     def test_prices_usage_log_and_reset(self):
@@ -1687,6 +1740,7 @@ class CostAppTest(EngineBase):
         self.assertEqual(self.request(port, "/api/settings", new, self.PAGE)[0], 200)
         with mock.patch("builtins.print") as printed:
             usage = json.loads(self.answered(1))["usage"]
+        self.assertLessEqual(usage["prompt_tokens_details"]["cached_tokens"], usage["prompt_tokens"])
         line = [c.args[0] for c in printed.call_args_list if str(c.args[0]).startswith("answer ")][0]
         entry = self.app.log[-1]
         seconds = entry["read_s"] + entry["write_s"]

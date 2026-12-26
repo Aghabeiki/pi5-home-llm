@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.1
+
+- The longest chat (context window) is now chosen from a list, on the dashboard and on
+  the configuration page. It ends at what the model can take, and the dashboard shows
+  the memory each length needs. If you had typed another number on the configuration
+  page, pick one from the list there before the app starts again.
+- The model list names a price only when you filled one in (see Cost), and then from
+  the first moment: a usual speed is taken until your own answers are measured.
+  Before, it said "0", which some programs show as "no price".
+- `GET /v1/models/gemma-4-e2b` answers, as in the OpenAI API. The entry has the name
+  of the model in use and the time it was prepared.
+- `usage` says how many words were already known (`prompt_tokens_details`).
+
 ## 0.3.0
 
 - The app is now called Pi 5 Home LLM.

@@ -13,6 +13,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import catalog
 import cost
 import tools
 from engine import Unavailable
@@ -233,18 +234,23 @@ class Api(Base):
         names used by OpenRouter (context_length, pricing, ...) and vLLM (max_model_len)."""
         context = self.app.settings.get()["context"]
         answer = context // 4           # longer ones are allowed; this leaves room for the question
-        read, written = self.app.word_prices()      # of one word; "0" until known
-        return {"id": MODEL, "object": "model", "created": 0, "owned_by": "local",
+        out = {"id": MODEL, "object": "model", "created": self.app.model_time(), "owned_by": "local",
+                "name": catalog.MODELS[self.app.active()]["name"],
                 "context_length": context, "max_model_len": context, "max_completion_tokens": answer,
                 "top_provider": {"context_length": context, "max_completion_tokens": answer},
-                "pricing": {"prompt": read, "completion": written, "input_cache_read": "0"},
                 "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
                 "supported_parameters": ["max_tokens", "temperature", "top_p", "top_k", "stop",
                                          "tools", "tool_choice", "response_format"]}
+        prices = self.app.word_prices()             # of one word; None without a price
+        if prices:
+            out["pricing"] = {"prompt": prices[0], "completion": prices[1], "input_cache_read": "0"}
+        return out
 
     def do_GET(self):
         if self.api_path() == "/models":
             return self.reply(200, {"object": "list", "data": [self.about()]})
+        if self.api_path() == "/models/" + MODEL:
+            return self.reply(200, self.about())
         self.fail(404, "not found")
 
     def do_POST(self):
@@ -252,7 +258,7 @@ class Api(Base):
             return self.fail(404, "not found")
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             return self.fail(415, "Content-Type must be application/json.")
-        body = self.read_body(1 << 20)
+        body = self.read_body(4 << 20)      # the longest chat, also with \u signs
         if body is None:
             return
         if self.app.demo:
@@ -287,7 +293,8 @@ class Api(Base):
 
         def usage(done):
             n, prompt = done.get("n", 0), done.get("prompt_n", 0)
-            out = {"prompt_tokens": prompt, "completion_tokens": n, "total_tokens": prompt + n}
+            out = {"prompt_tokens": prompt, "completion_tokens": n, "total_tokens": prompt + n,
+                   "prompt_tokens_details": {"cached_tokens": min(prompt, done.get("cached_n", 0))}}
             price = self.app.answer_cost(cost.seconds_of(done) + sum(spent))
             if price is not None:
                 out["cost"] = price

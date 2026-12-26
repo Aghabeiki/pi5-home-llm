@@ -68,8 +68,10 @@ Off by default. To use it, open the app's **Configuration** page, and under
 **Network** give port 8080 a number.
 
 - `POST /v1/chat/completions`, with or without `stream`
-- `GET /v1/models`, with the context, the longest advised answer (a quarter of the
-  context) and the price of a word (see Cost) for programs that read them
+- `GET /v1/models` and `GET /v1/models/gemma-4-e2b`, with the context, the longest
+  advised answer (a quarter of the context) and the price of a word (if you filled
+  one in, see Cost). The OpenAI API has no fields for these; the names are those of
+  OpenRouter and vLLM, and not every program reads them.
 - `tools` and `tool_choice` (`auto`, `none`, `required`, one function): the answer
   has `tool_calls`; send the result back as a `tool` message.
 - `response_format` with `json_schema` for a simple object.
@@ -141,7 +143,7 @@ pick the wrong one. Integrations that send the old `functions` field do not work
 | Memory left free | 700 MB | Below this, the model's memory is given back between requests. |
 | Cores for reading | Auto | 1 to 4, or Auto (all). Fewer leaves cores to Home Assistant. |
 | Cores for writing | Auto | 1 to 4, or Auto: the engine chooses by measuring. More is not always faster. |
-| Longest chat | 8192 words | Longer needs more memory. Up to 131072. |
+| Longest chat | 8192 words | The context window: question, chat so far and answer together. A list from 2048 up to what the model can take (131072). See below. |
 | Debug log | off | Numbers about speed and memory on the log page, for 24 hours. |
 | Price of 1 kWh | 0 | For the cost, 0 to 5. 0 = not filled in. |
 | Extra watts | 5 | For the cost, 0 to 50: what the Pi draws more while the model works. |
@@ -160,6 +162,19 @@ without it is less than twice **Memory left free**. When memory runs low it is
 given back at once. The next request after **Quiet** has to load the model again,
 which takes longer. Clicking into the chat box already starts the loading.
 
+### Longest chat
+
+| Words | Memory for a full chat |
+|---|---|
+| 8192 | about 70 MB |
+| 32768 | about 210 MB |
+| 131072 | about 770 MB |
+
+The engine takes the memory as the chat grows, not at once. The real limit is time: a
+Pi 5 reads about 140 words a second, so a new text of 8000 words takes about a minute
+and one of 30000 at least four. In a running chat only the new part is read. A change
+starts the engine again.
+
 ## Cost
 
 The cost is the time the engine works, times electricity plus wear. Fill in the
@@ -177,8 +192,9 @@ the last answer, and for everything since a date. **Start again from zero**
 starts that count again. A changed price counts for everything since that date.
 
 The API names the price of one word in its model list (`pricing`) and the cost
-of an answer in `usage.cost`. Programs usually show these numbers as dollars;
-nothing is converted.
+of an answer in `usage.cost`, both only after you filled in a price. Until the model
+in use has answers to measure, a usual speed is taken (140 words a second reading,
+10 writing). Programs usually show these numbers as dollars; nothing is converted.
 
 ## Cores
 

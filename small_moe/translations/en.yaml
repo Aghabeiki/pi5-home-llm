@@ -12,8 +12,8 @@ configuration:
     name: Cores for writing
     description: 1 to 4, or 0 for automatic.
   context:
-    name: Longest chat (words)
-    description: How much text the engine can keep in mind. More needs more memory.
+    name: Longest chat (context window, in words)
+    description: Question, chat so far and answer together. A full chat of 8192 words needs about 70 MB, one of 131072 about 770 MB.
   keep_tool_list:
     name: Keep the tool list
     description: Saves what the model read of a long tool list, so that it need not read it again.

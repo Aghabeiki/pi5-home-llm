@@ -1,6 +1,6 @@
 name: Pi 5 Home LLM
 slug: small_moe
-version: "0.3.0"
+version: "0.3.1"
 description: Chat with a language model on your Raspberry Pi 5, with a dashboard that watches memory.
 url: https://github.com/Aghabeiki/pi5-home-llm
 arch:
@@ -30,7 +30,7 @@ options:
   write_cores: 0
   keep_tool_list: true
   debug_log: false
-  context: 8192
+  context: "8192"
   power_price: 0
   power_watts: 5
   device_price: 0
@@ -43,7 +43,7 @@ schema:
   reserve_mb: int(300,3000)
   read_cores: int(0,4)
   write_cores: int(0,4)
-  context: int(1024,131072)
+  context: list(2048|4096|8192|16384|32768|65536|131072)
   keep_tool_list: bool
   debug_log: bool
   power_price: float(0,5)

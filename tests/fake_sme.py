@@ -5,7 +5,9 @@ It writes what it was told into <out file>.log. Word "CRASH" in a request ends
 it, "FAIL" gives an error line, "LONG" writes until stopped, "CALL" calls a tool,
 "QUIET" writes nothing, "TIMES" adds "cap" and "parts". "SLOWLIST" reads for a long time when asked for one word
 (as the app does before it saves a tool list). "save" writes a file, "load"
-reads it. "try" is kept like the real engine does; with a fixed number of
+reads it. Like the real engine it holds two chats, and "held" says what
+they have of a text ("NOHELD" in it: the answer of an engine without "held").
+"FORGET" empties both chats. "try" is kept like the real engine does; with a fixed number of
 guesses (the core test) the speeds depend on "cap" and "read_cap".
 With "debug" on, debug lines come before the done line, one of them too long and
 one with words in it. FAKE_CONVERT_FAIL=1 makes convert fail,
@@ -54,7 +56,8 @@ def run(path, options):
     def read():
         for line in sys.stdin:
             item = json.loads(line)
-            note(item)
+            if item.get("cmd") != "held":   # asked before every request; the tests read the rest
+                note(item)
             lines.put(item)
         lines.put(None)
 
@@ -64,6 +67,24 @@ def run(path, options):
     lines = queue.Queue()
     threading.Thread(target=read, daemon=True).start()
     read_last = ""
+    chats = ["", ""]        # the two chats' texts
+
+    def size(text):
+        return len(text) // 4 if "<|tool>" in text else 20
+
+    def found(text):
+        """(chat, words it can reuse, words in common) for the chat with the longer beginning."""
+        best = (0, 0, 0)
+        for i, held in enumerate(chats):
+            common = min(size(text) * len(os.path.commonprefix([held, text])) // max(1, len(text)),
+                         size(text) - 1)
+            same = common if size(held) - common <= 2048 else 0
+            if held and (same, common) > best[1:]:
+                best = (i, same, common)
+        return best
+
+    def shorter():
+        return min((0, 1), key=lambda i: size(chats[i]) if chats[i] else 0)
     knobs = {"cap": 0, "read_cap": 0, "guess": -1, "debug": 0}
     while True:
         item = lines.get()
@@ -76,6 +97,15 @@ def run(path, options):
                     state.write(read_last)
             elif item["cmd"] == "load":
                 ok = os.path.exists(item["file"])
+                if ok:
+                    with open(item["file"], encoding="utf-8") as state:
+                        chats[shorter()] = state.read()
+            elif item["cmd"] == "held":
+                ok = "NOHELD" not in item["text"]
+                if ok:
+                    _, same, common = found(item["text"])
+                    say(id=item["id"], cmd="held", ok=True, n=size(item["text"]), same=same, common=common)
+                    continue
             say(id=item.get("id"), cmd=item["cmd"], ok=ok)
             continue
         text, number = item["text"], item["id"]
@@ -86,6 +116,10 @@ def run(path, options):
             say(id=number, error="too long")
             continue
         read_last = text
+        best = found(text)
+        chats[best[0] if best[1] >= 64 else shorter()] = text
+        if "FORGET" in text:
+            chats[:] = ["", ""]
         if knobs["guess"] >= 0 and not any(w in text for w in ("LONG", "FAIL", "CRASH")):
             count, words = len(text.split()), item["max"]
             say(id=number, token=1000, text="la ")
@@ -93,13 +127,12 @@ def run(path, options):
                 read_s=count / READ_SPEED[knobs["read_cap"]], write_s=words / WRITE_SPEED[knobs["cap"]],
                 cap=knobs["cap"], read_cap=knobs["read_cap"])
             continue
-        size = len(text) // 4 if "<|tool>" in text else 20
         if "SLOWLIST" in text and item["max"] == 1:
             try:
                 other = lines.get(timeout=3)
                 while other and not (other.get("cmd") == "stop" and other.get("id") == number):
                     other = lines.get(timeout=3)
-                say(id=number, done=True, prompt_n=size, cached_n=0, n=0, stopped=True)
+                say(id=number, done=True, prompt_n=size(text), cached_n=0, n=0, stopped=True)
                 continue
             except queue.Empty:
                 pass
@@ -136,7 +169,7 @@ def run(path, options):
         if "TIMES" in text:         # what a newer engine adds, with things that must not be logged
             more = {"cap": 2, "parts": {"read": {"matrix": 3.5, "note": "text"}, "write": {"attention": 1},
                                         "other": {"x": 1}}}
-        say(**more, id=number, done=True, prompt_n=size, cached_n=5, n=len(words), read_s=0.5, write_s=0.25,
+        say(**more, id=number, done=True, prompt_n=size(text), cached_n=5, n=len(words), read_s=0.5, write_s=0.25,
             passes=3, draft_n=4, draft_ok=2)
 
 

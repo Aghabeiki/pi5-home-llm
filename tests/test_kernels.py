@@ -41,7 +41,8 @@ def no_arm(*also):
 
 (Q4_GEMV, Q3_GEMV, Q4_GEMM4, QUANT_ROWS, QUANT_VEC, Q4_GEMM, Q8_ROWS, RMS, SCALE_MUL,
  GELU_MUL, ATTN, SOFTMAX, ADD_VALUES, ROPE, ADD, SKETCH, TURN, BEST, HEADS,
- QUANT_FIXED, N4_GEMM, N2_GEMM, FIXED_OUT, FIXED_ROUND, N2_ROWS) = range(25)
+ QUANT_FIXED, N4_GEMM, N2_GEMM, FIXED_OUT, FIXED_ROUND, N2_ROWS,
+ MIX_HEADS, MIX_ROUND, TOP_OF) = range(28)
 
 
 def run(command, **kw):
@@ -134,6 +135,9 @@ class Engine(unittest.TestCase):
             FIXED_OUT: ('k_fixed_out', [p, i, p, f, p, i], None),
             FIXED_ROUND: ('k_fixed_round', [p, i, f], None),
             N2_ROWS: ('k_n2_rows', [i, l, p, p, i, p], None),
+            MIX_HEADS: ('k_mix_heads', [p, l, i, p, l, p, p, i, i], None),
+            MIX_ROUND: ('k_mix_round', [p, f, i, p], f),
+            TOP_OF: ('k_top_of', [p, i], f),
         }
         cls.ref = {}
         for number, (name, args, result) in signatures.items():
@@ -146,12 +150,12 @@ class Engine(unittest.TestCase):
                               input=data, env=ENV, capture_output=True, timeout=50)
 
     def arm(self, kernel, args, image, s0=0.0):
-        mask, values = 0, [0] * 8
+        mask, values = 0, [0] * 9
         for n, a in enumerate(args):
             if isinstance(a, Pointer):
                 mask |= 1 << n
             values[n] = a % (1 << 64)               # negative ints too
-        job = struct.pack('<2I8Qf52x', kernel, mask, *values, s0) + image
+        job = struct.pack('<2I8Qf4xQ40x', kernel, mask, *values[:8], s0, values[8]) + image
         done = self.emulate('kcheck', data=job)
         self.assertEqual(done.returncode, 0, 'kcheck failed, kernel %d' % kernel)
         self.assertEqual(len(done.stdout), 4 + len(image))
@@ -164,7 +168,7 @@ class Engine(unittest.TestCase):
         call = [base + a if isinstance(a, Pointer) else a for a in args]
         if s0 is not None:                  # the float argument's place in C
             call.insert({Q8_ROWS: 5, SCALE_MUL: 3, QUANT_FIXED: 3, FIXED_OUT: 3,
-                         FIXED_ROUND: 2}[kernel], s0)
+                         FIXED_ROUND: 2, MIX_ROUND: 1}[kernel], s0)
         result = self.ref[kernel](*call)
         return result, ctypes.string_at(base, len(image))
 
@@ -428,6 +432,71 @@ class Engine(unittest.TestCase):
                     floor = 1e-5 * (1 + 64 * sum(weight) / 4)
                     out = [(args[0] + 4 * h * ystride, d, 1e-5, floor) for h in range(nh)]
                     self.both(HEADS, args, image, out, what='d %d n %d heads %d' % (d, n, nh))
+
+    def test_mix_heads(self):
+        rng = random.Random(29)
+        cases = [(d, nh, n, None) for d in (16, 48, 64, 256, 512) for nh in (1, 2, 3, 4)
+                 for n in (0, 4, 8, 20, 64)]
+        # the largest weights and values, and no weights at all
+        cases += [(32, 4, 1024, (127, -128)), (32, 4, 64, (127, 127)), (32, 3, 64, (0, -128))]
+        for d, nh, n, extreme in cases:
+            stride = d + rng.choice((0, d, 16, 7))
+            ystride = d + rng.choice((0, 0, 5, 64))
+            m = Memory(rng)
+            y = [single(rng.gauss(0, 1)) for _ in range((nh - 1) * ystride + d)]
+            v = [extreme[1] if extreme else rng.randint(-128, 127) for _ in range(n * stride)]
+            w = [extreme[0] if extreme else rng.choice((0, 127, rng.randint(0, 127),
+                                                        rng.randint(-128, 127)))
+                 for _ in range(4 * n)]
+            scale = [single(rng.uniform(0, 0.02)) for _ in range(nh)]
+            args = [m.add(f32(y)), ystride, nh, m.add(i8(v), 1), stride, m.add(i8(w), 1),
+                    m.add(f32(scale)), n, d]
+            what = 'd %d n %d heads %d' % (d, n, nh)
+            *_, got, _ = self.both(MIX_HEADS, args, m.done(), what=what)       # the same bits
+            for h in range(nh):
+                j = rng.randrange(d)
+                total = sum(w[4 * h + i % 4 + 16 * (i // 4)] * v[i * stride + j] for i in range(n))
+                value = struct.unpack_from('<f', got, args[0] + 4 * (h * ystride + j))[0]
+                self.assertAlmostEqual(value, y[h * ystride + j] + scale[h] * total,
+                                       delta=1e-5 * (1 + abs(scale[h] * total)), msg=what)
+
+    def test_mix_round_and_top(self):
+        rng = random.Random(30)
+        for n in (0, 4, 8, 12, 16, 20, 32, 64, 256):
+            for kind in ('plain', 'zero', 'tiny', 'one', 'ties'):
+                for mul in (1.0, single(1.0 / 254.0)):
+                    g = [single(rng.random() ** 8) for _ in range(n)]
+                    if kind in ('zero', 'tiny'):
+                        g = [0.0 if kind == 'zero' else single(1e-35) for _ in range(n)]
+                    if kind == 'one' and n:
+                        g = [0.0] * n
+                        g[rng.randrange(n)] = single(3e-27)
+                    if kind == 'ties':          # halves round to even
+                        g = [single(rng.randrange(254) / 2) for _ in range(n)]
+                        if n:
+                            g[0] = 127.0
+                    m = Memory(rng)
+                    args = [m.add(f32(g)), n, m.add(4 * n, 1)]
+                    r_arm, r_c, got, _ = self.both(MIX_ROUND, args, m.done(), s0=mul,
+                                                   what='n %d %s' % (n, kind))
+                    self.assertEqual(r_arm, r_c, (n, kind))
+                    q = struct.unpack_from('<%db' % (4 * n), got, args[2])
+                    mine = [q[16 * (i // 4) + i % 4] for i in range(n)]
+                    top = max([x * mul for x in g], default=0)
+                    if top >= 1e-30:
+                        for x, value in zip(g, mine):
+                            self.assertLessEqual(abs(value - x * mul / top * 127), 0.51)
+                    else:
+                        self.assertEqual((r_arm, mine), (0.0, [0] * n))
+        for n in (0, 1, 3, 4, 15, 16, 17, 31, 32, 33, 64, 200):
+            for at in {0, n // 2, n - 1} if n else {0}:
+                x = [single(rng.random()) for _ in range(n)]
+                if n:
+                    x[at] = 2.0
+                m = Memory(rng)
+                args = [m.add(f32(x)), n]
+                r_arm, r_c, *_ = self.both(TOP_OF, args, m.done(), what='n %d' % n)
+                self.assertEqual((r_arm, r_c), (max(x, default=0.0),) * 2)
 
     def test_rope(self):
         rng = random.Random(19)

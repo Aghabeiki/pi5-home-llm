@@ -1,5 +1,6 @@
 // Runs one kernel call from stdin and writes back the memory (for the tests).
-// Job: 128-byte header {u32 kernel, u32 pointers, u64 x0..x7, f32 s0, zeros},
+// Job: 128-byte header {u32 kernel, u32 pointers, u64 x0..x7, f32 s0, 4 zeros,
+// u64 ninth argument (on the stack), zeros},
 // then a memory image. If bit i of "pointers" is set, xi is an offset into the
 // image. Output: the 4 bytes of s0 after the call, then the whole image.
 // Exit: 0 ok, 1 bad job, 3 the kernel broke a preserved register.
@@ -50,6 +51,8 @@ _start:
 3:
         .endr
         ldr     s0, [x19, #72]
+        ldr     x9, [x19, #80]                  // a ninth argument, on the stack
+        str     x9, [sp, #-16]!
 
         // sentinels in every preserved register
         movz    x15, #0x5a5a, lsl #16
@@ -119,6 +122,7 @@ kernels:
         .quad   k_sketch, k_turn, k_best, k_add_heads           // 15..18
         .quad   k_quant_fixed, k_n4_gemm, k_n2_gemm            // 19..21
         .quad   k_fixed_out, k_fixed_round, k_n2_rows           // 22..24
+        .quad   k_mix_heads, k_mix_round, k_top_of              // 25..27
 kernels_end:
 
         .bss

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2
+
+- Two chats stay in memory. A short request from another program no longer makes the
+  app read your long chat again. Together they take about the memory of one full
+  context; if they need more, the one not in use goes.
+- A long read that was stopped goes on where it was, also after another request.
+- Long chats need less work for every word: earlier words that hardly count for the
+  next word are added up with less precision, or not at all.
+- The log says for every answer how much of its start was already known.
+
 ## 0.3.1
 
 - The longest chat (context window) is now chosen from a list, on the dashboard and on

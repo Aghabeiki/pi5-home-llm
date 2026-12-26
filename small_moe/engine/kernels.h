@@ -106,6 +106,25 @@ void k_add_values(float *y, const int8_t *v, long stride, const float *weight,
 void k_add_heads(float *y, long ystride, int nh, const int8_t *v, long stride,
                  const float *w, int n, int d);
 
+// The same sums with the weights in whole numbers, one scale per head:
+// y[h * ystride + j] += scale[h] * (float)(sum over i < n of
+// w[4 * h + i % 4 + 16 * (i / 4)] * v[i * stride + j]), h < nh (1..4), j < d.
+// w holds 16 bytes per 4 vectors: 4 of them for each head (also for heads from
+// nh on; those are not looked at). The sum is in int32 (it must fit), then one
+// fused multiply-add. n is a multiple of 4, d a multiple of 16; n = 0 leaves y.
+void k_mix_heads(float *y, long ystride, int nh, const int8_t *v, long stride,
+                 const int8_t *w, const float *scale, int n, int d);
+
+// The weights of one head for k_mix_heads. With top = the largest g[i] * mul
+// (no value below 0, no NaN): w[16 * (i / 4) + i % 4] = rint(g[i] * mul *
+// (127 / top)), at most 127, for i < n. Returns the scale top / 127. If top is
+// below 1e-30 the weights and the scale are 0. n is a multiple of 4; no other
+// byte of w is written.
+float k_mix_round(const float *g, float mul, int n, int8_t *w);
+
+// The largest of x[0..n) and 0. No NaN. Any n.
+float k_top_of(const float *x, int n);
+
 // Rotary positions, pairs (x[i], x[i + d/2]) for i < d/2 (ggml's NEOX order,
 // used by gemma4): x[i] = x0 * cos[i] - x1 * sin[i],
 // x[i + d/2] = x0 * sin[i] + x1 * cos[i]. d is a multiple of 8.

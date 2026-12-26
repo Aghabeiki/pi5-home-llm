@@ -29,6 +29,7 @@ class Job:
         self.beginning = beginning          # system text and tools, if there are tools
         self.events = queue.Queue()
         self.cancelled = False
+        self.start = None                   # numbers that explain a slow start, for the log
 
 
 class Engine:
@@ -228,8 +229,6 @@ class Engine:
             self.started = time.monotonic()
             self.args, self.quiet = args, False
             self.fresh = True
-            if self.keeper:
-                self.keeper.forget()
             try:
                 self.process = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             except OSError as e:
@@ -292,7 +291,7 @@ class Engine:
             try:
                 reply = json.loads(line.decode(errors="replace"))
                 if reply.get("cmd") == name and (number is None or reply.get("id") == number):
-                    return reply.get("ok") is True
+                    return reply
             except (ValueError, AttributeError):
                 continue
 
@@ -328,19 +327,39 @@ class Engine:
             if reply.get("done"):
                 return
 
-    def _file(self, name, path):
-        """{"cmd": "save" or "load"}, and whether the engine could do it."""
+    def _ask(self, name, **fields):
+        """The engine's reply to a command with fields."""
         with self.lock:
             self.number += 1
             number = self.number
         with self.input:
-            self._write({"id": number, "cmd": name, "file": path})
+            self._write(dict(fields, id=number, cmd=name))
         return self._answer(name, number)
 
-    def _load(self, text=None):
-        path = self.keeper.wanted_load(text)
+    def _file(self, name, path):
+        """{"cmd": "save" or "load"}, and whether the engine could do it."""
+        return self._ask(name, file=path).get("ok") is True
+
+    def _held(self, text):
+        """{"same", "common"}: what the engine's two chats hold of this text; None if it cannot tell."""
+        reply = self._ask("held", text=text)
+        numbers = {k: reply.get(k) for k in ("same", "common")}
+        if reply.get("ok") is True and all(type(v) is int and v >= 0 for v in numbers.values()):
+            return numbers
+        return None
+
+    def _load(self, text):
+        """Before a request: load the saved file if it saves reading. Numbers for the log."""
+        held = self._held(text)
+        found = self.keeper.in_file(text) if self.keeper else None
+        path = self.keeper.wanted_load(found, held["same"]) if held and found else None
+        ok = False
         if path:
-            self.keeper.loaded(self._file("load", path))
+            ok = self._file("load", path)
+            self.keeper.loaded(ok)
+        held = held or {"same": -1, "common": -1}
+        return {"held": held["same"], "common": held["common"], "file": found[0] if found else -1,
+                "file_common": found[1] if found else -1, "loaded": ok}
 
     def _keep(self):
         """With nothing else to do: load a saved tool list, or read one and save it."""
@@ -348,8 +367,11 @@ class Engine:
             return
         try:
             if self.fresh:
-                self.fresh = False
-                return self._load()
+                self.fresh = False      # it holds nothing: no need to ask
+                path = self.keeper.wanted_load(self.keeper.in_file())
+                if path:
+                    self.keeper.loaded(self._file("load", path))
+                return
             if time.monotonic() - self.last_job < self.settle:
                 return
             text = self.keeper.due()
@@ -376,10 +398,7 @@ class Engine:
             words = reply.get("prompt_n")
             if reply.get("error"):
                 self.keeper.failed(3600)        # too long for the context, or the like
-            elif reply.get("stopped") or type(words) is not int:
-                self.keeper.forget()            # a request came: try again later
-            else:
-                self.keeper.read(text, words)
+            elif not reply.get("stopped") and type(words) is int:      # else: a request came, later
                 if self.keeper.memory() == "danger":
                     self.keeper.failed()
                 elif self._file("save", self.keeper.part):
@@ -409,9 +428,9 @@ class Engine:
         number = job.fields["id"]
         sampler = None
         try:
-            if self.keeper:
-                self.fresh = False
-                self._load(job.fields.get("text", ""))
+            self.fresh = False
+            if job.source != "test":        # the core test has no use for the file
+                job.start = self._load(job.fields.get("text", ""))
             if self.quiet:
                 self._command("wake")
             with self.input:
@@ -442,10 +461,7 @@ class Engine:
         if self.keeper:
             words, written = reply.get("prompt_n"), reply.get("n")
             if type(words) is int and type(written) is int and (written or not reply.get("stopped")):
-                self.keeper.read(job.fields.get("text", ""), words, written)
-                self.keeper.seen(job.beginning)
-            else:
-                self.keeper.forget()        # left while reading: only a part is there
+                self.keeper.seen(job.beginning)     # not if left while reading
         if self.on_done:
             self.on_done(job, reply)
         job.events.put(("done", reply))

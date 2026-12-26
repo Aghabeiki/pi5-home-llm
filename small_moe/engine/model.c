@@ -33,6 +33,23 @@
 #define ATT_WORDS 8             // most words in one piece of attention
 #define ATT_HEADS 8             // most heads
 #define ATT_BYTES 16384         // keys of one step of attention (values: twice)
+// Attention values. A block is one step of keys, a pair of heads (0-1, 2-3, ...)
+// and one word; its top is its largest softmax weight. High halves: from
+// ATT_BIG added exactly (floats), below ATT_TINY left out, between them in
+// whole numbers. Low halves (they count 1/254): from ATT_BIG exactly, from
+// ATT_LOW in whole numbers, else left out. The phone model has no ATT_LOW: its
+// low halves are left out only below ATT_TINY.
+// 4-bit model, 89 places of a 3,000-word English text against all exact: the
+// same next word 88 of 89, mean size of the change of its log chance 0.038, no
+// drift. Leaving out only the least 0.01 % of the low halves already gives 85
+// of 89 and 0.025: most of it is rounding noise. About 4 % of the blocks are
+// exact, 84 % of the low halves are left out.
+// Phone model, 323 words of the reference answers (all exact: 309 the same, the
+// largest margin of a different word 1.09): with ATT_LOW 0.05 only 301 and
+// 2.06, without it 308 and 1.09.
+#define ATT_TINY 1e-5f
+#define ATT_LOW 0.05f
+#define ATT_BIG 0.2f
 #define CACHE 256               // words whose table rows are kept
 #define OUT_ITEM 2048           // output rows per piece of work
 #define REFINE 256              // full list: best words that are computed again, finer
@@ -65,6 +82,7 @@ typedef struct {                // chat memory of one layer
 struct Ctx {
     Model *m;
     int len, hi, lo, max;       // lo: oldest word still in the rings after a load
+    int top;                    // most words since the last drop: what the memory holds
     int *words;
     Kv kv[MAX_LAYER];
 };
@@ -113,6 +131,7 @@ struct Model {
     float **att_f;
     int cap_all, cap_ram;       // most threads for any job, for jobs that wait for RAM
     long tile;                  // bytes
+    int att_floats;             // attention values all in floats, to measure against
     int in_helper;
     double sec[PARTS];          // main thread, per kind of step
     double ram_sec, ram_bytes;  // of the matrix jobs that wait for the RAM
@@ -407,6 +426,42 @@ typedef struct {
     float *o;
 } Att;
 
+enum { LEAVE, WHOLE, EXACT };
+
+// y[nh][d] += the values v of n keys, times their softmax weights f (one row
+// per head, `row` apart), value scales sv and, for the low halves, 1/254.
+static void values_exact(float *y, int d, int nh, const int8_t *v, const float *f, size_t row,
+                         const float *sv, int low, int n)
+{
+    float w[4 * (ATT_BYTES / 64)];
+    for (int k = 0; k < nh; k++, f += row) {
+        for (int i = 0; i < n; i++)
+            w[4 * i + k] = f[i] * sv[i];
+        for (int i = 0; low && i < n; i++)
+            w[4 * i + k] *= 1.0f / 254.0f;
+    }
+    k_add_heads(y, d, nh, v, 2 * d, w, n, d);
+}
+
+// The same with the weights in whole numbers, one scale per head. The kernel
+// takes keys in fours: the first `off` and the last places up to a multiple of
+// 4 get weight 0. v and sv begin at the four of the first key.
+static void values_whole(float *y, int d, int nh, const int8_t *v, const float *f, size_t row,
+                         const float *sv, int low, int off, int n)
+{
+    int four = (off + n + 3) & ~3;
+    int8_t w[4 * (ATT_BYTES / 64)];
+    float scale[4], g[ATT_BYTES / 64];
+    for (int k = 0; k < nh; k++, f += row) {
+        memset(g, 0, 4 * sizeof *g);
+        memset(g + four - 4, 0, 4 * sizeof *g);
+        for (int i = 0; i < n; i++)
+            g[off + i] = f[i] * sv[off + i];
+        scale[k] = k_mix_round(g, low ? 1.0f / 254.0f : 1.0f, four, w + 4 * k);
+    }
+    k_mix_heads(y, d, nh, v, 2 * d, w, scale, four, d);
+}
+
 static void att_item(void *arg, int item, int worker)
 {
     Att *a = arg;
@@ -476,21 +531,36 @@ static void att_item(void *arg, int item, int worker)
                 int n = (c + step < end ? c + step : end) - from;
                 if (n <= 0)
                     continue;
-                int slot = kv->sliding ? from % RING : from;
+                int slot = kv->sliding ? from % RING : from;    // RING and steps: fours
+                int off = slot % 4;
+                float least = low && !m->phone ? ATT_LOW : ATT_TINY;    // for WHOLE
                 const int8_t *v = kv->v + (size_t)2 * slot * d + (low ? d : 0);
                 for (int h = 0; h < nh; h += 4) {
                     int four = nh - h < 4 ? nh - h : 4;
-                    float w[4 * (ATT_BYTES / 64)];
-                    for (int k = 0; k < four; k++) {
-                        const float *f = weight + (size_t)((t - t0) * nh + h + k) * row +
-                                         (from - a->lo[t]);
-                        for (int i = 0; i < n; i++)
-                            w[4 * i + k] = f[i] * kv->sv[slot + i];
-                        for (int i = 0; low && i < n; i++)
-                            w[4 * i + k] *= 1.0f / 254.0f;
+                    const float *f = weight + (size_t)((t - t0) * nh + h) * row + (from - a->lo[t]);
+                    float *y = a->o + (size_t)t * nq + (size_t)(h0 + h) * d;
+                    // Decided per pair of heads, not per four: a piece may have
+                    // only 2 heads, and a word must get the same numbers, bit for
+                    // bit, whatever it is computed with. h0 is even.
+                    int what[2] = { EXACT, EXACT };
+                    for (int k = 0; k < four && !m->att_floats; k += 2) {
+                        float top = k_top_of(f + (size_t)k * row, n);
+                        if (k + 1 < four) {
+                            float other = k_top_of(f + (size_t)(k + 1) * row, n);
+                            top = other > top ? other : top;
+                        }
+                        what[k / 2] = top >= ATT_BIG ? EXACT : top >= least ? WHOLE : LEAVE;
                     }
-                    k_add_heads(a->o + (size_t)t * nq + (size_t)(h0 + h) * d, d, four, v, 2 * d,
-                                w, n, d);
+                    // two pairs that go the same way share one walk over the values
+                    for (int k = 0, nk; k < four; k += nk) {
+                        nk = four > 2 && what[0] == what[1] ? four : four - k < 2 ? four - k : 2;
+                        if (what[k / 2] == EXACT)
+                            values_exact(y + (size_t)k * d, d, nk, v, f + (size_t)k * row, row,
+                                         kv->sv + slot, low, n);
+                        else if (what[k / 2] == WHOLE)
+                            values_whole(y + (size_t)k * d, d, nk, v - (size_t)2 * off * d,
+                                         f + (size_t)k * row, row, kv->sv + slot - off, low, off, n);
+                    }
                 }
             }
     }
@@ -746,6 +816,7 @@ static void kv_room(Kv *kv, int need, int max)
     if (need <= kv->cap)
         return;
     int cap = kv->sliding ? need : (need + GROW - 1) / GROW * GROW;
+    cap = (cap + 3) & ~3;       // attention reads the values in fours
     int d = kv->d;
     kv->k = realloc(kv->k, (size_t)cap * d);
     kv->v = realloc(kv->v, (size_t)cap * 2 * d);
@@ -783,19 +854,41 @@ const int *ctx_words(const Ctx *c) { return c->words; }
 
 static int oldest(const Ctx *c) { return c->hi - RING > c->lo ? c->hi - RING : c->lo; }
 
-int ctx_rewind(Ctx *c, int n)
+int ctx_top(const Ctx *c) { return c->top; }
+
+int ctx_keeps(const Ctx *c, int n)
 {
     if (n > c->len)
         n = c->len;
     int need = n - (int)c->m->h->window + 1;
     if (need < 0)
         need = 0;
-    if (n == 0 || need < oldest(c)) {
+    return need < oldest(c) ? 0 : n;
+}
+
+int ctx_rewind(Ctx *c, int n)
+{
+    n = ctx_keeps(c, n);
+    if (!n)
         c->len = c->hi = c->lo = 0;
-        return 0;
-    }
-    c->len = n;
+    else
+        c->len = n;
     return n;
+}
+
+void ctx_drop(Ctx *c)
+{
+    for (int l = 0; l < c->m->n_own; l++) {
+        Kv *kv = &c->kv[l];
+        free(kv->k);
+        free(kv->v);
+        free(kv->sk);
+        free(kv->sv);
+        kv->k = kv->v = NULL;
+        kv->sk = kv->sv = NULL;
+        kv->cap = 0;
+    }
+    c->len = c->hi = c->lo = c->top = 0;
 }
 
 // ---- one pass ----
@@ -874,6 +967,8 @@ void model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float 
     c->len += nw;
     if (c->len > c->hi)
         c->hi = c->len;
+    if (c->len > c->top)
+        c->top = c->len;
 }
 
 // ---- output list ----
@@ -1230,6 +1325,8 @@ int ctx_load(Ctx *c, const char *file)
         if (!bad) {
             c->len = c->hi = h.n;
             c->lo = h.from;
+            if (c->len > c->top)
+                c->top = c->len;
         }
     }
     fclose(f);
@@ -1484,6 +1581,7 @@ void model_caps(Model *m, int all, int ram)
 
 void model_tile(Model *m, int kb) { m->tile = (long)kb * 1024; }
 void model_prefetch(Model *m, int bytes) { m->prefetch = bytes; }
+void model_att_floats(Model *m, int on) { m->att_floats = on; }
 
 void model_debug(Model *m, int on)
 {
@@ -1509,7 +1607,8 @@ long model_look_ahead(const Model *m) { return m->prefetch; }
 
 long ctx_bytes(const Ctx *c)
 {
-    long sum = (long)c->max * (long)sizeof *c->words;
+    // the word numbers of a chat that was never used take no memory
+    long sum = c->top ? (long)c->max * (long)sizeof *c->words : 0;
     for (int l = 0; l < c->m->n_own; l++)
         sum += (long)c->kv[l].cap * (3 * c->kv[l].d + 8);
     return sum;

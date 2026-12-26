@@ -49,7 +49,10 @@ void model_info(const Model *m);            // weights touched per word
 Ctx *ctx_new(Model *m, int max_words);
 int ctx_len(const Ctx *c);
 const int *ctx_words(const Ctx *c);
+int ctx_keeps(const Ctx *c, int n);         // what ctx_rewind(c, n) would keep
 int ctx_rewind(Ctx *c, int n);              // keep n words; returns n, or 0 if lost
+int ctx_top(const Ctx *c);                  // most words since it was last empty of memory
+void ctx_drop(Ctx *c);                      // give its memory back; no words afterwards
 // Appends nw <= BATCH words. h gets the last hidden state (width floats) of
 // every word with want set, in order. want NULL = none.
 void model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *h);
@@ -68,6 +71,7 @@ void model_best(Model *m, int k);           // words scored exactly per state
 void model_caps(Model *m, int all, int ram);
 void model_tile(Model *m, int kb);          // weight bytes of a piece of a matrix
 void model_prefetch(Model *m, int bytes);   // look-ahead in the weights, 0: none
+void model_att_floats(Model *m, int on);    // 1: attention values all in floats (slower)
 // Seconds and weight bytes of the RAM jobs since the last call.
 void model_ram_work(Model *m, double *sec, double *bytes);
 // Seconds of the main thread per kind of step since the last call.

@@ -33,16 +33,16 @@ def _key(text):
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
-def reusable(held, words, total, text):
-    """How many words of `text` the engine need not read if it holds `held`.
+def reusable(saved, words, text):
+    """(words of `text` the engine need not read after loading `saved`, words in common).
 
-    words: how many words `held` is. total: all words the engine holds, with
-    the answer it wrote after them.
+    words: how many words `saved` is. The first number is 0 if the engine cannot
+    go back from the end of `saved` to where the two part.
     """
-    if not held or not words:
-        return 0
-    same = words * len(os.path.commonprefix([held, text])) // len(held)
-    return same if total - same <= REACH else 0
+    if not saved or not words:
+        return 0, 0
+    common = words * len(os.path.commonprefix([saved, text])) // len(saved)
+    return (common if words - common <= REACH else 0), common
 
 
 class Keeper:
@@ -53,7 +53,6 @@ class Keeper:
         self.note_file = os.path.join(folder, NOTE)
         self.stamp, self.enabled, self.memory, self.clock = stamp, enabled, memory, clock
         self.lock = threading.Lock()
-        self.forget()                           # what the engine's memory holds now
         self.candidate = None                   # the beginning of the last request with tools
         self.recent = collections.deque(maxlen=8)
         self.new_in_a_row = 0
@@ -93,28 +92,21 @@ class Keeper:
                 _remove(path)
             self.note, self.candidate = None, None
 
-    # ---- what the engine holds ----
+    # ---- loading ----
 
-    def forget(self):
-        self.held, self.held_words, self.total = "", 0, 0
-
-    def read(self, text, words, written=0):
-        self.held, self.held_words, self.total = text, words, words + written
-
-    def wanted_load(self, text=None):
-        """The file to load before a request with this text (None: after a start), or None."""
+    def in_file(self, text=None):
+        """reusable() of the saved file for this text (None: its own), or None without a file to load."""
         if not self.enabled() or self.memory() == "danger" or not self.valid():
             return None
         saved, words = self.note["text"], self.note["words"]
-        text = saved if text is None else text
-        gain = reusable(saved, words, words, text) - reusable(self.held, self.held_words, self.total, text)
-        return self.state if gain >= GAIN else None
+        return reusable(saved, words, saved if text is None else text)
+
+    def wanted_load(self, found, same=0):
+        """The file to load, or None. found: in_file(); same: words the engine can reuse already."""
+        return self.state if found and found[0] - same >= GAIN else None
 
     def loaded(self, ok):
-        if ok:
-            self.read(self.note["text"], self.note["words"])
-        else:                   # broken: it is made again when the engine is idle
-            self.forget()
+        if not ok:              # broken: it is made again when the engine is idle
             _remove(self.state)
 
     # ---- saving ----

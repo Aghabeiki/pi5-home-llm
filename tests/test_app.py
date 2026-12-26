@@ -282,7 +282,7 @@ class ServerTest(unittest.TestCase):
         for key in ("version", "demo", "engine", "pi", "memory", "model", "layers", "tests",
                     "settings", "history", "requests", "wordlists"):
             self.assertIn(key, s)
-        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.1", None, []))
+        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.2", None, []))
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
                                          "context": 8192, "word_list": "all",
@@ -1172,22 +1172,20 @@ class KeeperTest(unittest.TestCase):
     def test_load_only_when_it_helps(self):
         k = self.keeper()
         self.save(k, self.A)
-        k = self.keeper()                           # engine just started: it holds nothing
-        self.assertEqual(k.wanted_load(), k.state)
-        self.assertEqual(k.wanted_load(self.A + "question"), k.state)
-        k.loaded(True)
-        self.assertIsNone(k.wanted_load(self.A + "question"))       # held already
-        k.read("a dashboard chat", 20)
-        self.assertEqual(k.wanted_load(self.A + "question"), k.state)
-        self.assertIsNone(k.wanted_load("another chat"))
-        k.read(self.A[:-800] + "other end", 3800)   # most of it is held: under 300 words to gain
-        self.assertIsNone(k.wanted_load(self.A))
-        k.forget()
+        k = self.keeper()
+        self.assertEqual(k.in_file(), (4000, 4000))
+        self.assertEqual(k.wanted_load(k.in_file()), k.state)       # the engine holds nothing
+        found = k.in_file(self.A + "question")
+        self.assertEqual(k.wanted_load(found, 0), k.state)
+        self.assertIsNone(k.wanted_load(found, 4000))               # held already
+        self.assertIsNone(k.wanted_load(found, 4001 - keeper.GAIN))  # too little to gain
+        self.assertEqual(k.wanted_load(found, 4000 - keeper.GAIN), k.state)
+        self.assertIsNone(k.wanted_load(k.in_file("another chat")))
         # the common part of two beginnings helps only if the engine can go back that far
-        self.assertEqual(k.wanted_load(self.A[:12000] + "changed"), k.state)    # 1000 words back
-        self.assertIsNone(k.wanted_load(self.A[:6000] + "changed"))             # 2500 back: too far
-        k.read(self.A + "question", 4001, 4000)          # and a long answer after it
-        self.assertEqual(k.wanted_load(self.A), k.state)                        # too far back to reuse
+        self.assertEqual(k.in_file(self.A[:12000] + "changed"), (3000, 3000))    # 1000 words back
+        self.assertEqual(k.in_file(self.A[:6000] + "changed"), (0, 1500))        # 2500 back: too far
+        k.loaded(False)                                             # broken: made again
+        self.assertIsNone(k.in_file())
 
     def test_beginning_that_always_changes(self):
         k = self.keeper()
@@ -1211,16 +1209,16 @@ class KeeperTest(unittest.TestCase):
         self.model = ["b"]
         k = self.keeper()
         self.assertFalse(k.valid())
-        self.assertIsNone(k.wanted_load())
+        self.assertIsNone(k.in_file())
         self.assertEqual(k.due(), self.A)           # warm-up, although it was written just now
         self.model = ["a"]
         self.room = "danger"
-        self.assertIsNone(k.wanted_load())
+        self.assertIsNone(k.in_file())
         self.assertIsNone(k.due())
         self.room = "working"
         with open(k.state, "ab") as f:
             f.write(b"x")                           # not the size that was noted
-        self.assertIsNone(k.wanted_load())
+        self.assertIsNone(k.in_file())
         self.on = False
         self.assertIsNone(k.due())
         self.assertEqual(os.listdir(self.dir), [])
@@ -1280,12 +1278,70 @@ class KeptListTest(EngineBase):
         time.sleep(0.4)
         self.assertEqual(self.since(m), [1024])         # held already: no load, no new save
 
-        list(self.app.engine.follow(self.app.ask({"messages": [{"role": "user", "content": "x"}]},
-                                                 "chat").job))
+        self.chat("x")                                  # the second chat: the list stays
+        m = len(self.told())
+        self.use()
+        time.sleep(0.4)
+        self.assertEqual(self.since(m), [1024])
+
+        self.chat("FORGET")                             # the engine lost it
         m = len(self.told())
         self.use()
         time.sleep(0.4)
         self.assertEqual(self.since(m), ["load", 1024])
+
+    def chat(self, text):
+        list(self.app.engine.follow(self.app.ask({"messages": [{"role": "user", "content": text}]},
+                                                 "chat").job))
+
+    def starts(self):
+        """The "start" numbers of the answer lines printed while the block runs."""
+        lines = []
+
+        def report(kind, numbers):
+            if kind == "answer":
+                lines.append(numbers.get("start"))
+        return mock.patch.object(state, "report", report), lines
+
+    def test_answer_line_says_why_a_start_was_slow(self):
+        self.use()
+        self.wait(self.saved)
+        words = self.app.keeper.note["words"]
+        patch, lines = self.starts()
+        with patch:
+            self.use()
+            self.chat("FORGET")
+            self.use()
+            self.wait(lambda: len(lines) == 3)
+        held, chatted, loaded = lines
+        self.assertEqual(sorted(held), ["common", "file", "file_common", "held", "loaded"])
+        self.assertTrue(held["held"] >= words - 1 and not held["loaded"], held)
+        self.assertEqual((held["file"], held["file_common"]), (words, words))
+        self.assertLess(chatted["file"], keeper.GAIN)
+        self.assertEqual((loaded["held"], loaded["common"], loaded["file"], loaded["loaded"]),
+                         (0, 0, words, True))
+        self.assertTrue(all(type(v) in (int, bool) for d in lines for v in d.values()), lines)
+        # without a file
+        self.app.keeper.delete()
+        self.app.engine.settle = 60
+        patch, lines = self.starts()
+        with patch:
+            self.chat("hello")
+            self.wait(lambda: lines)
+        self.assertEqual((lines[0]["file"], lines[0]["file_common"], lines[0]["loaded"]), (-1, -1, False))
+
+    def test_engine_that_cannot_say_what_it_holds(self):
+        self.use()
+        self.wait(self.saved)
+        self.chat("FORGET")
+        self.app.engine.settle = 60
+        m = len(self.told())
+        patch, lines = self.starts()
+        with patch:
+            self.use(question="NOHELD")
+            self.wait(lambda: lines)
+        self.assertEqual(self.since(m), [1024])         # answered, nothing loaded
+        self.assertEqual((lines[0]["held"], lines[0]["common"], lines[0]["loaded"]), (-1, -1, False))
 
     def test_warm_up_for_a_new_engine_stops_for_a_request(self):
         self.use("SLOWLIST")

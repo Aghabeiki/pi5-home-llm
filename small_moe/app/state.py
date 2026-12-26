@@ -26,7 +26,7 @@ import sdtest
 import tools
 import wordlists
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 LAYERS = 35
 RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
           "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
@@ -38,7 +38,7 @@ SETTLED = 120           # seconds the engine has to live before the change count
 SHORT = 100             # letters of the short answer after a home command
 LOG_LEN = 50
 MAX_TOKENS = 1024
-TRY = {"cap": (0, 4), "read_cap": (0, 4), "tile_kb": (16, 512), "prefetch": (0, 4096), "guess": (-1, 4)}
+TRY = {"cap": (0, 4), "read_cap": (0, 4), "tile_kb": (16, 512), "prefetch": (0, 4096), "guess": (-1, 4), "exact": (0, 1)}
 
 
 def read(path):
@@ -895,7 +895,8 @@ class App:
         price = self.answer_cost(cost.seconds_of(entry))
         report("answer", dict(entry, temp_c=pi_info()["temp_c"],
                               room_mb=m["room"] // 10 ** 6, model_mb=m["model_resident"] // 10 ** 6,
-                              **({} if price is None else {"cost": price}), **engine_times(done)))
+                              **({} if price is None else {"cost": price}),
+                              **({"start": job.start} if job.start else {}), **engine_times(done)))
         with self.log_lock:
             self.log.append(entry)
             self.total = cost.add(self.total, entry)

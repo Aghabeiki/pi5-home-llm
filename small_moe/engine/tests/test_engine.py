@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -42,7 +43,8 @@ class Sme:
     def __init__(self, command, *options, model=None):
         limit = []
         if shutil.which("systemd-run"):
-            limit = ["systemd-run", "--quiet", "--scope", "-p", "MemoryMax=6G", "-p", "MemorySwapMax=0"]
+            limit = ["systemd-run", "--quiet", "--scope", "-p", "MemoryMax=" + os.environ.get("SME_MEM", "6G"),
+                     "-p", "MemorySwapMax=0"]
         self.p = subprocess.Popen(limit + command + ["run", model or ARGS.model] + (list(options) or ["-c", "4096"]),
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8")
         self.number = 0
@@ -172,6 +174,135 @@ def test_ring():
           "going back further than the ring reads again, same words")
     s.close()
     f.close()
+
+
+def notes(subject, count):
+    """A chat of 10 to 12 words a note."""
+    return "".join("Note %d: the %s number %d is kept on shelf %d.\n" % (i, subject, i, i % 7)
+                   for i in range(count))
+
+
+def test_two():
+    a = chat(notes("blue box", 40) + "Which shelf is box number 9 on?")
+    b = chat("Say hello in Dutch.")
+    s = Sme([ARGS.sme])
+    first = s.ask(text=a, max=20)
+    again = chat(notes("blue box", 40) + "Which shelf is box number 9 on?", first["text"], "And box 11?")
+    other = s.ask(text=b, max=20)
+    x = s.ask(text=again, max=30)
+    f = Sme([ARGS.sme])
+    f.ask(text=a, max=20)
+    y = f.ask(text=again, max=30)
+    f.close()
+    check(x["cached_n"] >= first["prompt_n"] - 8 and x["cached_n"] == y["cached_n"] and x["tokens"] == y["tokens"],
+          "after a short request the long chat is still held (%d of %d words), same words as without it" %
+          (x["cached_n"], x["prompt_n"]))
+
+    # "held" says what a request would find and changes nothing
+    h = [s.ask(cmd="held", text=t) for t in (again, b, chat("Something else."), again, b)]
+    check(h[0] == dict(h[3], id=h[0]["id"]) and h[1] == dict(h[4], id=h[1]["id"]) and h[0]["ok"]
+          and h[0]["n"] == x["prompt_n"] and h[0]["same"] == h[0]["n"] - 1 and h[1]["same"] == other["prompt_n"] - 1
+          and h[2]["same"] < 10, "held: %s" % [(d["n"], d["same"], d["common"]) for d in h[:3]])
+    z = s.ask(text=again, max=30)
+    check(z["cached_n"] == h[0]["same"] and z["tokens"] == x["tokens"], "after held the request reuses what it said")
+
+    # two long chats take turns
+    c = chat(notes("green lamp", 40) + "Where is lamp number 5?")
+    third = s.ask(text=c, max=20)
+    c2 = chat(notes("green lamp", 40) + "Where is lamp number 5?", third["text"], "And lamp 6?")
+    a2 = chat(notes("blue box", 40) + "Which shelf is box number 9 on?", first["text"], "And box 12?")
+    x, z = s.ask(text=a2, max=30), s.ask(text=c2, max=30)
+    f = Sme([ARGS.sme])
+    y = f.ask(text=a2, max=30)
+    f.close()
+    f = Sme([ARGS.sme])
+    w = f.ask(text=c2, max=30)
+    f.close()
+    check(x["cached_n"] > x["prompt_n"] - 30 and z["cached_n"] >= third["prompt_n"] - 8
+          and x["tokens"] == y["tokens"] and z["tokens"] == w["tokens"],
+          "two long chats: %d of %d and %d of %d words reused, same words" %
+          (x["cached_n"], x["prompt_n"], z["cached_n"], z["prompt_n"]))
+    s.close()
+
+
+def test_two_stop():
+    """A long read is stopped, a short request comes, then the long one again."""
+    text = chat(notes("blue box", 60) + "Which shelf is box number 9 on?")
+    s = Sme([ARGS.sme])
+    s.p.stdin.write(json.dumps({"id": 500, "text": text, "max": 20}) + "\n")
+    s.p.stdin.flush()
+    time.sleep(5)
+    s.p.stdin.write(json.dumps({"id": 500, "cmd": "stop"}) + "\n")
+    s.p.stdin.flush()
+    while not json.loads(s.p.stdout.readline()).get("done"):
+        pass
+    read = s.ask(cmd="held", text=text)["same"]
+    s.ask(text=chat("Say hello in Dutch."), max=5)
+    a = s.ask(text=text, max=20)
+    s.close()
+    f = Sme([ARGS.sme])
+    b = f.ask(text=text, max=20)
+    f.close()
+    check(read > 0 and a["cached_n"] == read and a["tokens"] == b["tokens"],
+          "a stopped read goes on after another request: %d of %d words kept, same words" % (read, a["prompt_n"]))
+
+
+def test_two_save():
+    a, b, c = [chat(notes(t, n) + "Count them.") for t, n in (("red cup", 30), ("old key", 6), ("tin can", 15))]
+    with tempfile.TemporaryDirectory() as tmp:
+        fa, fb, fc = [os.path.join(tmp, n) for n in "abc"]
+        s = Sme([ARGS.sme])
+        for text, path in ((c, fc), (b, fb), (a, fa)):
+            s.ask(text=text, max=10)
+            s.ask(cmd="save", file=path)            # the chat of the last request
+        s.close()
+        s = Sme([ARGS.sme])
+        check(s.ask(cmd="load", file=fa)["ok"] and s.ask(cmd="load", file=fb)["ok"], "two files loaded")
+        h = [s.ask(cmd="held", text=t) for t in (a, b)]
+        check(all(d["same"] == d["n"] - 1 for d in h), "two loads: both chats held")
+        check(s.ask(cmd="load", file=fc)["ok"], "a third load")
+        h = [s.ask(cmd="held", text=t) for t in (a, b, c)]
+        check(h[0]["same"] == h[0]["n"] - 1 and h[2]["same"] == h[2]["n"] - 1 and h[1]["same"] < 30,
+              "it replaced the shorter chat: %s" % [(d["n"], d["same"]) for d in h])
+        x = s.ask(text=c, max=10)
+        f = Sme([ARGS.sme])
+        y = f.ask(text=c, max=10)
+        f.close()
+        check(x["cached_n"] == x["prompt_n"] - 1 and x["tokens"] == y["tokens"], "loaded chat gives the same words")
+        s.close()
+
+
+def test_two_limits():
+    """One long chat past the ring (about 3100 words): reading it takes a while."""
+    long = chat(notes("blue box", 150) + "Count them.")
+    far = chat(notes("blue box", 5) + "Which shelf is box number 3 on?")
+    s = Sme([ARGS.sme])                             # -c 4096: both chats at most 6656 words
+    n = s.ask(text=long, max=5)["prompt_n"]
+    h = s.ask(cmd="held", text=far)
+    check(n > 2560 and h["same"] == 0 and h["common"] > 40,
+          "%d words held; %d in common but too far back to reuse" % (n, h["common"]))
+    a = s.ask(text=far, max=20)
+    h = s.ask(cmd="held", text=long)
+    check(a["cached_n"] == 0 and h["same"] >= n - 1, "so it went to the other chat, the long one stays")
+    s.ask(text=chat("Say only: yes."), max=50)
+    check(s.ask(cmd="held", text=long)["same"] >= n - 1, "kept: a short answer fits beside it")
+    s.ask(text=chat("Say only: no."), max=100000)
+    check(s.ask(cmd="held", text=long)["same"] >= n - 1, "kept: a long answer was allowed, but a short one came")
+    s.close()
+
+
+def test_two_room():
+    """Two chats that take more than the context and a little: the older one goes."""
+    a, b = [chat(notes(t, 162) + "Count them.") for t in ("blue box", "red cup")]
+    s = Sme([ARGS.sme])                             # -c 4096: both chats at most 6656 words
+    n = s.ask(text=a, max=5)["prompt_n"]
+    lines = []
+    m = s.ask(text=b, max=5, lines=lines, **{"try": {"debug": 1}})["prompt_n"]
+    h = [s.ask(cmd="held", text=t)["same"] for t in (a, b)]
+    memory = [json.loads(x)["v"] for x in lines if '"memory"' in x]
+    check(n + m > 6656 and h[0] < 64 and h[1] >= m - 1,
+          "dropped: %d and %d words are too many together (%d bytes now)" % (n, m, memory[0]["kv_bytes"]))
+    s.close()
 
 
 def test_save():
@@ -353,6 +484,57 @@ def test_choices():
     s.close()
 
 
+def test_values():
+    """Attention values: a word gets the same numbers, bit for bit, whatever it
+    is read with; "exact" (all in floats) can be switched on and off."""
+    s = Sme([ARGS.sme])
+    for name, p in (("short", ref("en1")["prompt"]), ("past the ring", ref("long1")["prompt"])):
+        want = ref("en1")["tokens"][:4] + p[-4:]
+
+        def numbers(words, **more):
+            a = s.ask(tokens=words, max=1, draft=0, full=1, want=want, **more)
+            return a["first_logprobs"], a["cached_n"]
+
+        def fresh(**more):
+            s.ask(tokens=ref("en2")["prompt"], max=1)     # forget the chat
+            return numbers(p, **more)[0]
+
+        whole = fresh()
+        wrong, reused = [], 0
+        # go back and read the last words again: alone, in twos and threes
+        # (pieces with 2 heads), and more
+        for rest in (1, 2, 3, 5, 9, 31, 33, 70):
+            if rest >= len(p):
+                continue
+            s.ask(tokens=p[:-rest], max=1, draft=0)
+            got, cached = numbers(p)
+            reused += cached > 0
+            if got != whole:
+                wrong.append(rest)
+        for back in (0, 1, 40):                             # rewinding
+            back = min(back, len(p) // 2)
+            numbers(p + ref("nl1")["prompt"][1:])
+            got, cached = numbers(p[:len(p) - back])
+            got, cached = numbers(p)
+            reused += cached > 0
+            if got != whole:
+                wrong.append(-back)
+        check(not wrong and reused, "%s: the same numbers in other batches and after rewinding "
+              "(%d times from memory)%s" % (name, reused, wrong or ""))
+        if name != "short":                             # once is enough
+            continue
+        exact = fresh(**{"try": {"exact": 1}})
+        kept = fresh()
+        off = fresh(**{"try": {"exact": 0}})
+        gap = max(abs(a - b) for a, b in zip(exact, whole))
+        check(kept == exact and off == whole,
+              "%s: exact on and off (largest difference of the log chances %.3f)" % (name, gap))
+    bad = [t for t in ({"exact": 2}, {"exact": -1}, {"exact": True})
+           if "error" not in s.ask(tokens=[2], max=1, **{"try": t})]
+    check(not bad, "bad values of exact are refused%s" % (bad or ""))
+    s.close()
+
+
 def test_cores():
     s = Sme([ARGS.sme])
     other = ref("en1")["prompt"]
@@ -391,6 +573,7 @@ def test_cores():
           abs(sum(parts["write"].values()) - 1000 * a["write_s"]) < 50 + 50 * a["write_s"],
           "done line: parts of reading and writing")
     s.close()
+    test_values()
 
 
 def test_debug():
@@ -534,7 +717,7 @@ def test_phone_rest():
     normal, ARGS.model, phone_running = ARGS.model, path, True
     ARGS.list_from = source_of(normal)
     try:
-        for name in ("helper", "reuse", "ring", "save", "quiet", "list", "stop", "choices", "cores", "debug"):
+        for name in ("helper", "reuse", "ring", "two", "two-stop", "two-save", "save", "quiet", "list", "stop", "choices", "cores", "debug"):
             print("-- phone: " + name)
             globals()["test_" + name.replace("-", "_")]()
     finally:
@@ -572,7 +755,7 @@ if __name__ == "__main__":
     p.add_argument("--sme", default=os.path.join(HERE, "..", "sme"))
     p.add_argument("--arm")
     p.add_argument("--model", default=os.environ.get("SME_MODEL"), help="default: $SME_MODEL")
-    p.add_argument("--only", default="refs,full,helper,reuse,ring,save,quiet,list,stop,choices,cores,debug,phone-states,phone-words,phone-rest,arm")
+    p.add_argument("--only", default="refs,full,helper,reuse,ring,two,two-stop,two-save,two-limits,two-room,save,quiet,list,stop,choices,cores,debug,phone-states,phone-words,phone-rest,arm")
     ARGS = p.parse_args()
     if not ARGS.model:
         sys.exit("no model: give --model gemma.sme or set SME_MODEL")

@@ -134,6 +134,45 @@ void k_add_heads(float *y, long ystride, int nh, const int8_t *v, long stride,
         }
 }
 
+void k_mix_heads(float *y, long ystride, int nh, const int8_t *v, long stride,
+                 const int8_t *w, const float *scale, int n, int d)
+{
+    for (int h = 0; h < nh && n > 0; h++)
+        for (int from = 0; from < d; from += 16) {
+            int32_t sum[16] = { 0 };
+            for (int i = 0; i < n; i++) {
+                int32_t weight = w[4 * h + i % 4 + 16 * (i / 4)];
+                for (int j = 0; j < 16; j++)
+                    sum[j] += weight * v[i * stride + from + j];
+            }
+            float *out = y + h * ystride + from;
+            for (int j = 0; j < 16; j++)
+                out[j] = fmaf(scale[h], (float)sum[j], out[j]);
+        }
+}
+
+float k_mix_round(const float *g, float mul, int n, int8_t *w)
+{
+    float top = 0;
+    for (int i = 0; i < n; i++)
+        top = g[i] * mul > top ? g[i] * mul : top;
+    int none = !(top >= 1e-30f);
+    float back = none ? 0 : 127.0f / top;
+    for (int i = 0; i < n; i++) {
+        long q = lrintf(g[i] * mul * back);
+        w[16 * (i / 4) + i % 4] = (int8_t)(q > 127 ? 127 : q);
+    }
+    return none ? 0 : top / 127.0f;
+}
+
+float k_top_of(const float *x, int n)
+{
+    float top = 0;
+    for (int i = 0; i < n; i++)
+        top = x[i] > top ? x[i] : top;
+    return top;
+}
+
 void k_rope(float *x, const float *cos, const float *sin, int d)
 {
     for (int i = 0; i < d / 2; i++) {

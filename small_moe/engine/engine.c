@@ -18,6 +18,8 @@
 
 #define MAX_GUESS 4
 #define MAX_TOPK 512
+#define USEFUL 64                   // words; less in common is not worth choosing a chat for
+#define SPARE 2560                  // words both chats may hold beyond one context
 
 static double now(void)
 {
@@ -466,7 +468,8 @@ static void pump(int wait, const char *running, int *stop)
 
 typedef struct {
     Model *m;
-    Ctx *c;
+    Ctx *chat[2];                   // two, so that a short request does not lose a long chat
+    Ctx *c;                         // the chat of the last request or load
     int context, most, full;
     Guessing g;
     Words w;                        // candidates for one word
@@ -536,7 +539,7 @@ static const char *try_read(Engine *e, const J *t)
 {
     static const struct { const char *name; int lo, hi; } known[] = {
         { "cap", 0, 4 }, { "read_cap", 0, 4 }, { "tile_kb", 16, 512 }, { "prefetch", 0, 4096 },
-        { "guess", -1, MAX_GUESS }, { "debug", 0, 1 } };
+        { "guess", -1, MAX_GUESS }, { "debug", 0, 1 }, { "exact", 0, 1 } };
     enum { N = sizeof known / sizeof *known };
     static char bad[120];
     int value[N] = { 0 }, set[N] = { 0 };
@@ -547,7 +550,7 @@ static const char *try_read(Engine *e, const J *t)
         while (i < N && strcmp(v->key, known[i].name))
             i++;
         if (i == N)
-            return "try knows cap, read_cap, tile_kb, prefetch, guess and debug";
+            return "try knows cap, read_cap, tile_kb, prefetch, guess, debug and exact";
         if (v->type != 'n' || !(v->num >= known[i].lo && v->num <= known[i].hi) ||
             v->num != (int)v->num) {
             snprintf(bad, sizeof bad, "try: %s must be a whole number from %d to %d", known[i].name,
@@ -571,6 +574,8 @@ static const char *try_read(Engine *e, const J *t)
         e->debug = value[5];
         model_debug(e->m, e->debug);
     }
+    if (set[6])
+        model_att_floats(e->m, value[6]);
     return NULL;
 }
 
@@ -752,7 +757,8 @@ static void debug_print(Engine *e, Debug *d, const double *parts_read, const dou
     getrusage(RUSAGE_SELF, &use);
     begin(e, "memory");
     printf("\"ctx\":%d,\"kv_bytes\":%ld,\"pread_bytes\":%ld,\"majflt\":%ld,\"minflt\":%ld,"
-           "\"nvcsw\":%ld,\"nivcsw\":%ld}}\n", ctx_len(e->c), ctx_bytes(e->c), s.pread_bytes,
+           "\"nvcsw\":%ld,\"nivcsw\":%ld}}\n", ctx_len(e->c),
+           ctx_bytes(e->chat[0]) + ctx_bytes(e->chat[1]), s.pread_bytes,
            use.ru_majflt - d->use.ru_majflt, use.ru_minflt - d->use.ru_minflt,
            use.ru_nvcsw - d->use.ru_nvcsw, use.ru_nivcsw - d->use.ru_nivcsw);
 }
@@ -932,10 +938,60 @@ static int forced(Answer *a, int *words, int max)
     return k;
 }
 
+// ---- the two chats ----
+// the words of a text, as a request reads them
+static int encode(const Engine *e, const char *text, int **words)
+{
+    int n = tok_encode(model_tok(e->m), text, 1, NULL, 0);
+    *words = malloc((size_t)(n > 0 ? n : 1) * sizeof **words);
+    return tok_encode(model_tok(e->m), text, 1, *words, n);
+}
+
+// words in common with a chat; at least one of the n words is always read
+static int common_with(const Ctx *c, const int *words, int n)
+{
+    int same = 0;
+    while (same < ctx_len(c) && same < n - 1 && ctx_words(c)[same] == words[same])
+        same++;
+    return same;
+}
+
+// The chat with the longer beginning it can go back to (of two equal ones the
+// shorter chat: less is lost). *reuse and *common are that chat's.
+static Ctx *longer_beginning(const Engine *e, const int *words, int n, int *reuse, int *common)
+{
+    int same[2], can[2];
+    for (int i = 0; i < 2; i++) {
+        same[i] = common_with(e->chat[i], words, n);
+        can[i] = ctx_keeps(e->chat[i], same[i]);
+    }
+    int i = can[1] > can[0];
+    if (can[0] == can[1])
+        i = can[0] ? ctx_len(e->chat[1]) < ctx_len(e->chat[0]) : same[1] > same[0];
+    *reuse = can[i];
+    *common = same[i];
+    return e->chat[i];
+}
+
+// the empty chat, or else the one that is read again soonest
+static Ctx *shorter_chat(const Engine *e)
+{
+    return e->chat[ctx_len(e->chat[1]) < ctx_len(e->chat[0])];
+}
+
+// Chat c is going to hold `words`: the other one goes if both would take more
+// memory than the chosen context (and a little) allows.
+static void make_room(const Engine *e, const Ctx *c, int words)
+{
+    Ctx *other = e->chat[c == e->chat[0]];
+    int mine = ctx_top(c) > words ? ctx_top(c) : words;
+    if (ctx_top(other) && ctx_top(other) + mine > e->context + SPARE)
+        ctx_drop(other);
+}
+
 static void generate(Engine *e, const J *q)
 {
     Model *m = e->m;
-    Ctx *c = e->c;
     int width = model_width(m), vocab = model_vocab(m);
     Answer a = { .e = e };
 
@@ -965,9 +1021,7 @@ static void generate(Engine *e, const J *q)
             words[n++] = (int)t->num;
         }
     } else if (text && model_tok(m)) {
-        n = tok_encode(model_tok(m), text, 1, NULL, 0);
-        words = malloc((size_t)(n > 0 ? n : 1) * sizeof *words);
-        n = tok_encode(model_tok(m), text, 1, words, n);
+        n = encode(e, text, &words);
     }
     if (n <= 0) {
         error(e, "no words to read");
@@ -1009,12 +1063,17 @@ static void generate(Engine *e, const J *q)
             }
     }
 
-    // read: keep the common beginning with the last chat
+    // read: keep the common beginning with one of the two chats
     double start = now();
-    int same = 0;
-    while (same < ctx_len(c) && same < n - 1 && ctx_words(c)[same] == words[same])
-        same++;
-    int cached = ctx_rewind(c, same);
+    int reuse, common;
+    Ctx *c = longer_beginning(e, words, n, &reuse, &common);
+    if (reuse < USEFUL)
+        c = shorter_chat(e);
+    e->c = c;
+    int cached = ctx_rewind(c, common_with(c, words, n));
+    if (!cached)
+        ctx_drop(c);                // nothing to keep: no memory of an older, longer chat
+    make_room(e, c, n);         // for the answer: when it is written, most are short
     double parts_read[PARTS], parts_write[PARTS];
     model_parts(m, parts_write);                // from zero
     model_caps(m, e->try_read, e->try_read);
@@ -1075,6 +1134,7 @@ static void generate(Engine *e, const J *q)
         pump(0, e->id, &a.stop);
         if (a.stop)
             break;
+        make_room(e, c, ctx_len(c) + np + MAX_GUESS);
         double pass_from = e->debug ? now() : 0;
         int right_before = draft_ok;
         // a long forced run first, without output
@@ -1183,10 +1243,28 @@ static void command(Engine *e, const J *q, const char *cmd)
 {
     const char *file = str(q, "file");
     int ok = 0;
-    if (!strcmp(cmd, "save")) {
+    if (!strcmp(cmd, "held")) {     // what a request with this text would find; changes nothing
+        const char *text = str(q, "text");
+        int *words = NULL, reuse, common;
+        int n = text && model_tok(e->m) ? encode(e, text, &words) : 0;
+        if (n > 0) {
+            longer_beginning(e, words, n, &reuse, &common);
+            printf("{\"id\":%s,\"cmd\":\"held\",\"ok\":true,\"n\":%d,\"same\":%d,\"common\":%d}\n",
+                   e->id, n, reuse, common);
+            fflush(stdout);
+            free(words);
+            return;
+        }
+        free(words);
+    } else if (!strcmp(cmd, "save")) {
         ok = file && !ctx_save(e->c, file);
     } else if (!strcmp(cmd, "load")) {
-        ok = file && !ctx_load(e->c, file);
+        Ctx *c = shorter_chat(e);
+        ok = file && !ctx_load(c, file);
+        if (ok) {
+            e->c = c;
+            make_room(e, c, 0);
+        }
     } else if (!strcmp(cmd, "list")) {
         ok = model_list(e->m, file) > 0;
     } else if (!strcmp(cmd, "quiet")) {
@@ -1256,7 +1334,9 @@ int main(int argc, char **argv)
         return 0;
     }
     int vocab = model_vocab(e.m);
-    e.c = ctx_new(e.m, context);
+    e.chat[0] = ctx_new(e.m, context);
+    e.chat[1] = ctx_new(e.m, context);
+    e.c = e.chat[0];
     e.context = context;
     e.most = most;
     e.full = full;

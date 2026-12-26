@@ -1066,6 +1066,222 @@ func k_add_heads
 9:      ret
 endfunc k_add_heads
 
+// k_mix_heads(x0 y, x1 ystride, w2 nh, x3 v, x4 stride, x5 w, x6 scale, w7 n,
+// [sp] d)
+// 16 columns at a time: their int32 sums for all heads stay in v16..v31. Four
+// vectors are turned (two zips) so that each 32-bit lane holds the 4 values of
+// one column; SDOT by element takes the 4 weights of one head (lane h of v4).
+
+        .macro  sdothead lane, a, b, c, d
+        sdot    \a\().4s, v0.16b, v4.4b[\lane]
+        sdot    \b\().4s, v1.16b, v4.4b[\lane]
+        sdot    \c\().4s, v2.16b, v4.4b[\lane]
+        sdot    \d\().4s, v3.16b, v4.4b[\lane]
+        .endm
+
+        .macro  zerohead a, b, c, d
+        movi    \a\().2d, #0
+        movi    \b\().2d, #0
+        movi    \c\().2d, #0
+        movi    \d\().2d, #0
+        .endm
+
+        // y[16 columns of head `head`] += scale[head] * its sums; x14 = its
+        // place in y, x16 = where its scale is
+        .macro  outhead a, b, c, d
+        ld1r    {v4.4s}, [x16], #4
+        scvtf   \a\().4s, \a\().4s
+        scvtf   \b\().4s, \b\().4s
+        scvtf   \c\().4s, \c\().4s
+        scvtf   \d\().4s, \d\().4s
+        ldp     q0, q1, [x14]
+        ldp     q2, q3, [x14, #32]
+        fmla    v0.4s, \a\().4s, v4.4s
+        fmla    v1.4s, \b\().4s, v4.4s
+        fmla    v2.4s, \c\().4s, v4.4s
+        fmla    v3.4s, \d\().4s, v4.4s
+        stp     q0, q1, [x14]
+        stp     q2, q3, [x14, #32]
+        add     x14, x14, x1
+        .endm
+
+        .macro  intloop nh
+1:      zerohead v16, v17, v18, v19
+        .if \nh > 1
+        zerohead v20, v21, v22, v23
+        .endif
+        .if \nh > 2
+        zerohead v24, v25, v26, v27
+        .endif
+        .if \nh > 3
+        zerohead v28, v29, v30, v31
+        .endif
+        add     x10, x3, x9                     // vectors 0 and 1 of the four
+        add     x11, x10, x4, lsl #1            // 2 and 3
+        mov     x12, x5
+        mov     x15, x7
+        .p2align 5
+2:      ldr     q0, [x10]
+        ldr     q1, [x10, x4]
+        ldr     q2, [x11]
+        ldr     q3, [x11, x4]
+        add     x10, x10, x8
+        add     x11, x11, x8
+        ldr     q4, [x12], #16
+        zip1    v5.16b, v0.16b, v1.16b
+        zip2    v6.16b, v0.16b, v1.16b
+        zip1    v7.16b, v2.16b, v3.16b
+        zip2    v3.16b, v2.16b, v3.16b
+        zip1    v0.8h, v5.8h, v7.8h
+        zip2    v1.8h, v5.8h, v7.8h
+        zip1    v2.8h, v6.8h, v3.8h
+        zip2    v3.8h, v6.8h, v3.8h
+        sdothead 0, v16, v17, v18, v19
+        .if \nh > 1
+        sdothead 1, v20, v21, v22, v23
+        .endif
+        .if \nh > 2
+        sdothead 2, v24, v25, v26, v27
+        .endif
+        .if \nh > 3
+        sdothead 3, v28, v29, v30, v31
+        .endif
+        subs    x15, x15, #4
+        b.ne    2b
+        add     x14, x0, x9, lsl #2
+        mov     x16, x6
+        outhead v16, v17, v18, v19
+        .if \nh > 1
+        outhead v20, v21, v22, v23
+        .endif
+        .if \nh > 2
+        outhead v24, v25, v26, v27
+        .endif
+        .if \nh > 3
+        outhead v28, v29, v30, v31
+        .endif
+        add     x9, x9, #16
+        cmp     x9, x13
+        b.lo    1b
+        ret
+        .endm
+
+func k_mix_heads
+        ldrsw   x13, [sp]                       // d
+        sxtw    x2, w2
+        sxtw    x7, w7
+        cbz     x7, 9f
+        cbz     x13, 9f
+        lsl     x1, x1, #2                      // bytes
+        lsl     x8, x4, #2                      // four vectors
+        mov     x9, #0                          // column
+        cmp     x2, #2
+        b.lo    11f
+        b.eq    12f
+        cmp     x2, #3
+        b.eq    13f
+        intloop 4
+11:     intloop 1
+12:     intloop 2
+13:     intloop 3
+9:      ret
+endfunc k_mix_heads
+
+// float k_mix_round(x0 g, s0 mul, w1 n, x2 w)
+// The largest first, then 16 values at a time into 4 groups of 4 bytes.
+func k_mix_round
+        sxtw    x1, w1
+        movi    v16.4s, #0
+        mov     x9, x0
+        mov     x10, x1
+        cbz     x10, 9f
+1:      ldr     q1, [x9], #16
+        fmul    v1.4s, v1.4s, v0.s[0]
+        fmax    v16.4s, v16.4s, v1.4s
+        subs    x10, x10, #4
+        b.ne    1b
+        fmaxv   s16, v16.4s                     // top
+        const   v17, 0x0da24260                 // 1e-30
+        fcmp    s16, s17
+        b.lt    7f
+        const   v18, 0x42fe0000                 // 127.0
+        fdiv    s19, s18, s16                   // back = 127 / top
+        fdiv    s20, s16, s18                   // the scale
+        mov     x11, #16
+        cmp     x1, #16
+        b.lo    3f
+2:      ldp     q1, q2, [x0], #32
+        ldp     q3, q4, [x0], #32
+        fmul    v1.4s, v1.4s, v0.s[0]
+        fmul    v2.4s, v2.4s, v0.s[0]
+        fmul    v3.4s, v3.4s, v0.s[0]
+        fmul    v4.4s, v4.4s, v0.s[0]
+        fmul    v1.4s, v1.4s, v19.s[0]
+        fmul    v2.4s, v2.4s, v19.s[0]
+        fmul    v3.4s, v3.4s, v19.s[0]
+        fmul    v4.4s, v4.4s, v19.s[0]
+        fcvtns  v1.4s, v1.4s
+        fcvtns  v2.4s, v2.4s
+        fcvtns  v3.4s, v3.4s
+        fcvtns  v4.4s, v4.4s
+        sqxtn   v5.4h, v1.4s
+        sqxtn2  v5.8h, v2.4s
+        sqxtn   v6.4h, v3.4s
+        sqxtn2  v6.8h, v4.4s
+        sqxtn   v7.8b, v5.8h
+        sqxtn2  v7.16b, v6.8h
+        st1     {v7.s}[0], [x2], x11
+        st1     {v7.s}[1], [x2], x11
+        st1     {v7.s}[2], [x2], x11
+        st1     {v7.s}[3], [x2], x11
+        sub     x1, x1, #16
+        cmp     x1, #16
+        b.hs    2b
+3:      cbz     x1, 5f
+4:      ldr     q1, [x0], #16
+        fmul    v1.4s, v1.4s, v0.s[0]
+        fmul    v1.4s, v1.4s, v19.s[0]
+        fcvtns  v1.4s, v1.4s
+        sqxtn   v5.4h, v1.4s
+        sqxtn   v7.8b, v5.8h
+        st1     {v7.s}[0], [x2], x11
+        subs    x1, x1, #4
+        b.ne    4b
+5:      fmov    s0, s20
+        ret
+7:      str     wzr, [x2], #16                  // nothing to add: zeros
+        subs    x1, x1, #4
+        b.ne    7b
+9:      fmov    s0, wzr
+        ret
+endfunc k_mix_round
+
+// float k_top_of(x0 x, w1 n)
+func k_top_of
+        sxtw    x1, w1
+        movi    v0.4s, #0
+        movi    v1.4s, #0
+        subs    x1, x1, #16
+        b.lt    2f
+1:      ldp     q2, q3, [x0], #32
+        ldp     q4, q5, [x0], #32
+        fmax    v2.4s, v2.4s, v3.4s
+        fmax    v4.4s, v4.4s, v5.4s
+        fmax    v0.4s, v0.4s, v2.4s
+        fmax    v1.4s, v1.4s, v4.4s
+        subs    x1, x1, #16
+        b.ge    1b
+2:      fmax    v0.4s, v0.4s, v1.4s
+        fmaxv   s0, v0.4s
+        ands    x1, x1, #15
+        b.eq    9f
+3:      ldr     s1, [x0], #4
+        fmax    s0, s0, s1
+        subs    x1, x1, #1
+        b.ne    3b
+9:      ret
+endfunc k_top_of
+
 // ---- the sketch of the output list ------------------------------------------
 // k_sketch(x0 ngroup, x1 bits, w2 nh, x3 tab, x4 out)
 // Two places a step: their bytes are split into nibbles once (v0..v3), then per

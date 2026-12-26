@@ -106,6 +106,9 @@ Assistant's list), and loads it instead of reading it all again. It is written a
 most once in 30 minutes, holds no chat, is left out of backups and is deleted with
 the model. The option **Keep the tool list** (`keep_tool_list`) turns it off.
 
+**Two chats stay in memory.** A request that goes on with one of the last two chats
+reads only what is new. A third one takes the place of the shorter chat.
+
 A long list of tools makes a long request: about 40 tools are about 4000 word
 pieces that the model has to read. The first request after a change is slow.
 

@@ -1,0 +1,61 @@
+# Changelog
+
+## 0.3.0
+
+- The app is now called Pi 5 Home LLM.
+- A choice of model: Gemma 4 E2B (4-bit), as before and the default, or Gemma 4
+  E2B Mobile (2/4-bit). Installed copies keep working without a new download.
+- A new model is downloaded only after your click. The present model answers until
+  the new one is ready. If the engine cannot start with it, the app goes back.
+- "Remove from the card" for a model that is not in use. "Delete" is now "Delete
+  all".
+- The request list and the log say which model answered.
+- Word lists are built from the writing systems in the model's own words, not from
+  a fixed set of languages. Lists you have stay. On the command line `--scripts`
+  takes the place of `--lang`.
+- The fixed answer after a home command is a setting of its own ("Short answer
+  after a home command", "Done." as it comes, empty for none). It takes the place
+  of the switch "Confirm actions", and the app no longer guesses a language.
+
+## 0.2.2
+
+- The model stays in memory when there is plenty of room: after the idle time it
+  is given back only if memory is short. When memory runs low it is given back at
+  once, as before.
+- The model is loaded right after the app starts, so the first question does not
+  wait for it.
+- Cores for reading and cores for writing are two settings now (1 to 4 or Auto),
+  and they act without a restart. An old "cores" setting is taken over for both.
+- A button "Find the fastest" tests them and shows words a second.
+- The log page shows where the engine spent its time for each answer.
+- A switch "Debug log": many numbers about every answer on the log page, never
+  text. It turns itself off after 24 hours.
+- Word list: "Build" is now "Build and use" and says next to the button what it did.
+  Before, the new list only appeared in the choice above it.
+- The API also answers without `/v1` in the address, and its model list names the
+  context, the longest advised answer and the price (0).
+- A new section "Cost": what the answers cost in electricity and wear, from
+  prices you fill in. The API names the price of a word and of each answer.
+- For measuring only: the API field `sme_try` changes engine settings without a
+  restart.
+
+## 0.2.1
+
+- The log page of the app shows the results of "Test my Pi" and, for every answer,
+  its speed, memory and temperature. Numbers only, never the text of a chat.
+
+## 0.2.0
+
+- The app can answer: its own engine (`sme`) with Gemma 4 E2B, 4-bit.
+- The model is now Gemma 4 E2B with its small helper model (3.4 GB download),
+  prepared once on the Pi (1.6 GB more).
+- Chat box on the dashboard and an OpenAI-style API (off by default, no key).
+- Tool calls (`tools`, `tool_choice`) and `json_schema` answers in the API, also for
+  long tool lists such as those of Home Assistant (tested with a made-up list, not
+  with a real Home Assistant).
+- After an action that worked, the app says "Done." if the model writes nothing.
+- What the model read of a long tool list is kept in a file and loaded again, so
+  that it need not be read after a restart or another chat (`keep_tool_list`).
+- A Stop button; an answer stops when the page or the client goes away.
+- Request log (numbers only), speed and guess figures, layer map, word lists.
+- The model's memory is given back when quiet or when memory runs low.

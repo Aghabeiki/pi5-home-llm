@@ -1,0 +1,1970 @@
+"""Memory rules, download, chat text, word lists, the engine (a fake one) and the web servers."""
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from collections import namedtuple
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "small_moe", "app"))
+sys.dont_write_bytecode = True
+
+import answers  # noqa: E402
+import catalog  # noqa: E402
+import chat  # noqa: E402
+import cost  # noqa: E402
+import coretest  # noqa: E402
+import debuglog  # noqa: E402
+import download  # noqa: E402
+import engine  # noqa: E402
+import keeper  # noqa: E402
+import memory  # noqa: E402
+import model  # noqa: E402
+import sdtest  # noqa: E402
+import server  # noqa: E402
+import state  # noqa: E402
+import tools  # noqa: E402
+import wordlist  # noqa: E402
+import wordlists  # noqa: E402
+
+FAKE = os.path.join(HERE, "fake_sme.py")
+MB, GB = 10 ** 6, 10 ** 9
+
+
+class PolicyTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = memory.Policy(idle_minutes=10, reserve=700 * MB)
+
+    def tick(self, room=1 * GB, psi=0.0, idle=0, busy=False, given=False):
+        return self.policy.tick(room, psi, idle, busy, given)
+
+    def test_quiet_after_idle_once(self):
+        self.assertEqual(self.tick(idle=599), ("working", False))
+        self.assertEqual(self.tick(idle=600), ("quiet", True))
+        self.assertEqual(self.tick(idle=700, given=True), ("quiet", False))
+        self.assertEqual(self.tick(idle=5, given=True), ("quiet", False))
+
+    def test_idle_with_much_room_keeps_the_model(self):
+        self.assertEqual(self.tick(room=2 * GB, idle=3600), ("working", False))
+        self.assertEqual(self.tick(room=1400 * MB, idle=600), ("working", False))
+        self.assertEqual(self.tick(room=1399 * MB, idle=600), ("quiet", True))
+
+    def test_given_back_stays_quiet_when_room_grows(self):
+        self.assertEqual(self.tick(room=4 * GB, idle=700, given=True), ("quiet", False))
+        self.assertEqual(self.tick(room=4 * GB, busy=True, given=True), ("working", False))
+
+    def test_pressure_gives_back_only_between_requests(self):
+        self.assertEqual(self.tick(room=600 * MB), ("pressure", True))
+        self.assertEqual(self.tick(room=600 * MB, busy=True), ("pressure", False))
+        self.assertEqual(self.tick(room=600 * MB, given=True), ("pressure", False))
+        self.assertEqual(self.tick(psi=9.0), ("pressure", True))
+
+    def test_danger(self):
+        self.assertEqual(self.tick(room=200 * MB, busy=True), ("danger", False))
+        self.assertEqual(self.tick(room=200 * MB), ("danger", True))
+
+
+class PagesTest(unittest.TestCase):
+    def test_resident(self):
+        with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(__file__))) as f:
+            f.write(os.urandom(4 * MB))
+            f.flush()
+            os.fsync(f.fileno())
+            pages = memory.Pages(f.name)
+            try:
+                self.assertEqual(pages.resident(), 4 * MB)     # just written
+            finally:
+                pages.close()
+
+
+DATA = os.urandom(3 * MB + 123)
+
+
+HELP = os.urandom(MB // 2 + 7)
+FILES = (("a/b", download.GGUF, len(DATA)), ("c/d", download.HELPER, len(HELP)))
+
+
+PHONE = os.urandom(MB + 5)
+STORED = "gemma-4-e2b-mobile.safetensors"
+
+
+class Fake(BaseHTTPRequestHandler):
+    sha = None          # a wrong checksum to give out
+    cut = 0             # number of answers that end too early
+    ranges = []
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        if self.path.startswith("/api/"):
+            name, data = (download.GGUF, DATA) if "/a/b/" in self.path else (download.HELPER, HELP)
+            if "/e/f/" in self.path:
+                name, data = "model.safetensors", PHONE
+            body = json.dumps([{"path": name, "size": len(data),
+                                "lfs": {"oid": Fake.sha or hashlib.sha256(data).hexdigest()}}]).encode()
+            self.send_response(200)
+        else:
+            data = DATA if self.path.startswith("/a/b/") else HELP
+            if self.path.startswith("/e/f/"):
+                data = PHONE
+            rng = self.headers.get("Range")
+            Fake.ranges.append(rng)
+            start = int(rng[6:-1]) if rng else 0
+            body = data[start:]
+            self.send_response(206 if rng else 200)
+            if rng:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if Fake.cut and not self.path.startswith("/api/"):
+            Fake.cut -= 1
+            body = body[:MB]
+        self.wfile.write(body)
+
+
+def serve(srv):
+    threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
+    return srv
+
+
+class DownloadTest(unittest.TestCase):
+    def setUp(self):
+        Fake.sha, Fake.cut, Fake.ranges = None, 0, []
+        self.srv = serve(ThreadingHTTPServer(("127.0.0.1", 0), Fake))
+        self.dir = tempfile.mkdtemp()
+        usage = namedtuple("u", "total used free")
+        self.free = mock.patch.object(download.shutil, "disk_usage", return_value=usage(0, 0, 100 * GB))
+        self.disk = self.free.start()
+
+    def tearDown(self):
+        self.free.stop()
+        self.srv.shutdown()
+        self.srv.server_close()
+        shutil.rmtree(self.dir)
+
+    def downloader(self):
+        return download.Downloader(self.dir, "http://127.0.0.1:%d" % self.srv.server_port, FILES, pause=0)
+
+    def run_download(self, d=None):
+        d = d or self.downloader()
+        self.assertTrue(d.start())
+        d.thread.join(20)
+        return d
+
+    def content(self, d, name=download.GGUF):
+        with open(d.path(name), "rb") as f:
+            return f.read()
+
+    def test_never_starts_by_itself(self):
+        d = self.downloader()
+        self.assertFalse(d.busy())
+        self.assertEqual(d.status()["download"]["state"], "idle")
+        self.assertEqual(Fake.ranges, [])
+
+    def test_both_files_then_known_after_restart_then_delete(self):
+        d = self.run_download()
+        self.assertEqual((d.state, d.sha_ok), ("done", True), d.error)
+        self.assertEqual(self.content(d), DATA)
+        self.assertEqual(self.content(d, download.HELPER), HELP)
+        again = self.downloader()
+        self.assertEqual((again.state, again.done), ("done", len(DATA) + len(HELP)))
+        self.assertTrue(again.delete())
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_resume_part_file(self):
+        with open(os.path.join(self.dir, download.GGUF + ".part"), "wb") as f:
+            f.write(DATA[:MB])
+        d = self.run_download()
+        self.assertEqual(Fake.ranges, ["bytes=%d-" % MB, None])
+        self.assertEqual(self.content(d), DATA)
+
+    def test_resume_after_lost_connection(self):
+        Fake.cut = 2
+        d = self.run_download()
+        self.assertEqual(d.state, "done")
+        self.assertEqual(Fake.ranges, [None, "bytes=%d-" % MB, "bytes=%d-" % (2 * MB), None])
+        self.assertEqual(self.content(d), DATA)
+
+    def test_gives_up_after_three_retries(self):
+        Fake.cut = 99
+        with mock.patch.object(sys.modules[__name__], "DATA", os.urandom(9 * MB)):
+            d = self.run_download()
+        self.assertEqual(d.state, "error")
+        self.assertEqual(len(Fake.ranges), 4)
+
+    def test_wrong_hash(self):
+        Fake.sha = "0" * 64
+        d = self.run_download()
+        self.assertEqual((d.state, d.sha_ok), ("error", False))
+        self.assertIn("damaged", d.error)
+        self.assertEqual(os.listdir(self.dir), ["model.json"])
+
+    def test_no_space(self):
+        self.disk.return_value = self.disk.return_value._replace(free=GB)
+        d = self.run_download()
+        self.assertEqual(d.state, "error")
+        self.assertIn("Not enough space", d.error)
+        self.assertEqual(Fake.ranges, [])
+
+
+class SdTest(unittest.TestCase):
+    def test_test_file_is_removed(self):
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(__file__))) as d:
+            r = sdtest.measure(d, None, test_size=8 << 20, reads=10)
+            self.assertEqual((r["test"], r["source"]), ("sd_read", "test file"))
+            self.assertGreater(r["mbs"], 0)
+            self.assertEqual(os.listdir(d), [])
+
+
+class ServerTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.servers = []
+
+    def tearDown(self):
+        for s in self.servers:
+            s.shutdown()
+            s.server_close()
+        shutil.rmtree(self.dir)
+
+    def start(self, dev=True, demo=False, pibench="/nonexistent"):
+        app = state.App(self.dir, demo=demo, pibench=pibench, sme=FAKE)
+        srv = serve(server.make_server(app, ("127.0.0.1", 0), dev))
+        self.servers.append(srv)
+        return app, srv.server_port
+
+    def call(self, port, method, path, body=None, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request(method, path, body, headers or {})
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def post(self, port, path, body="{}"):
+        return self.call(port, "POST", path, body, {"X-Small-Moe": "1"})
+
+    def test_addresses(self):
+        self.assertTrue(server.allowed("172.30.32.2", False))
+        self.assertFalse(server.allowed("172.30.32.3", False))
+        self.assertFalse(server.allowed("127.0.0.1", False))
+        self.assertFalse(server.allowed("172.30.32.2", True))
+
+    def test_foreign_address_refused(self):
+        _, port = self.start(dev=False)
+        for method, path in (("GET", "/api/state"), ("GET", "/"), ("POST", "/api/test/start")):
+            self.assertEqual(self.call(port, method, path, headers={"X-Small-Moe": "1"})[0], 403)
+
+    def test_post_without_header_refused(self):
+        app, port = self.start()
+        with mock.patch.object(app.downloader, "start") as start:
+            for path in ("/api/download/start", "/api/model/delete", "/api/settings"):
+                self.assertEqual(self.call(port, "POST", path, "{}")[0], 403)
+            start.assert_not_called()
+
+    def test_state_pages_and_settings(self):
+        app, port = self.start()
+        app.sample()
+        status, data = self.call(port, "GET", "/api/state")
+        s = json.loads(data)
+        self.assertEqual(status, 200)
+        for key in ("version", "demo", "engine", "pi", "memory", "model", "layers", "tests",
+                    "settings", "history", "requests", "wordlists"):
+            self.assertIn(key, s)
+        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.0", None, []))
+        self.assertEqual(s["engine"]["state"], "no_model")
+        self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
+                                         "context": 8192, "word_list": "all",
+                                         "keep_tool_list": True, "debug_log": False, "short_answer": "Done.",
+                                         "power_price": 0, "power_watts": 5, "device_price": 0,
+                                         "device_years": 5, "currency": "€", "model": "gemma-4-e2b"})
+        for path in ("/", "//app.js", "/style.css"):
+            self.assertEqual(self.call(port, "GET", path)[0], 200)
+        self.assertEqual(self.call(port, "GET", "/../server.py")[0], 404)
+        self.assertEqual(self.call(port, "GET", "/v1/models")[0], 404)
+        self.assertEqual(self.post(port, "/api/settings", '{"reserve_mb": 900, "write_cores": 3}')[0], 200)
+        self.assertEqual(app.settings.get()["reserve_mb"], 900)
+        for bad in ('{"reserve_mb": 1}', '{"x": 1}', '{"idle_minutes": "5"}', "[1]", "nope", "{}",
+                    '{"write_cores": 5}', '{"threads": 3}', '{"word_list": "../x"}', '{"word_list": "none"}'):
+            self.assertEqual(self.post(port, "/api/settings", bad)[0], 400, bad)
+        with open(os.path.join(self.dir, "options.json"), "w") as f:
+            json.dump({"reserve_mb": 800}, f)
+        self.assertEqual(app.settings.get()["reserve_mb"], 800)
+        for path in ("/api/download/stop", "/api/model/delete", "/api/wake"):
+            self.assertEqual(self.post(port, path)[0], 200)
+        status, data = self.post(port, "/api/chat", '{"messages": [{"role": "user", "content": "hi"}]}')
+        self.assertEqual(status, 503)
+
+    def test_demo(self):
+        _, port = self.start(demo=True)
+        s = json.loads(self.call(port, "GET", "/api/state")[1])
+        self.assertTrue(s["demo"])
+        self.assertEqual(len(s["history"]), 120)
+        m = s["memory"]
+        self.assertEqual(m["available"], m["room"] + m["model_resident"])
+        self.assertEqual(len(s["layers"]), 35)
+        self.assertTrue(s["cost"]["filled"])                    # made-up prices
+        self.assertGreater(s["cost"]["total"]["both"], 0)
+        self.assertGreater(s["settings"]["device_price"], 0)
+        for path in ("/api/cost/reset", "/api/download/start", "/api/download/stop", "/api/model/delete", "/api/test/start",
+                     "/api/wordlist/build", "/api/convert/start"):
+            status, data = self.post(port, path)
+            self.assertEqual((status, json.loads(data)["ok"]), (200, False))
+        data = self.post(port, "/api/chat", '{"messages": []}')[1]
+        self.assertIn(b"demo data", data)
+
+    def test_pi_test_reads_json_lines(self):
+        fake = os.path.join(self.dir, "pibench")
+        with open(fake, "w") as f:
+            f.write('#!/bin/sh\necho \'{"test":"ram_read","threads":1,"gbs":2.5}\'\necho junk\n')
+        os.chmod(fake, 0o755)
+        app, port = self.start(pibench=fake)
+        card = {"test": "sd_read", "mbs": 1, "ms": 1}
+        with mock.patch.object(state.sdtest, "measure", return_value=card):
+            self.assertEqual(self.post(port, "/api/test/start")[0], 200)
+            for _ in range(200):
+                if not app.tests.running:
+                    break
+                time.sleep(0.05)
+        self.assertEqual(app.tests.status()["results"],
+                         [{"test": "ram_read", "threads": 1, "gbs": 2.5}, card])
+
+    def test_only_the_dashboard_port_without_demo_has_no_numbers(self):
+        app, port = self.start()
+        s = json.loads(self.call(port, "GET", "/api/state")[1])
+        self.assertEqual((s["layers"], s["requests"], s["history"], s["tests"]["results"]),
+                         (None, [], [], []))
+
+
+class ChatTest(unittest.TestCase):
+    def test_same_as_llama_cpp(self):
+        with open(os.path.join(HERE, "data", "chats.json"), encoding="utf-8") as f:
+            chats = json.load(f)
+        self.assertEqual(len(chats), 10)
+        for c in chats:     # llama-server leaves <bos> to its tokenizer
+            self.assertEqual(chat.render(c["messages"]), "<bos>" + c["prompt"])
+
+    def test_tools_same_as_llama_cpp(self):
+        with open(os.path.join(HERE, "data", "toolchats.json"), encoding="utf-8") as f:
+            chats = json.load(f)
+        self.assertEqual(len(chats), 8)
+        for c in chats:
+            self.assertEqual(chat.render(c["messages"], c["tools"]), "<bos>" + c["prompt"])
+
+    def test_refused(self):
+        for bad in (None, [], [{"role": "function", "content": "x"}], [{"role": "user", "content": 5}],
+                    [{"role": "assistant", "tool_calls": [{"function": {"name": "a", "arguments": "{"}}]}],
+                    [{"role": "user", "content": [{"type": "image_url"}]}],
+                    [{"role": "assistant", "tool_calls": [{}]}]):
+            with self.assertRaises(chat.BadChat):
+                chat.render(bad)
+
+
+def gguf_vocab(path, tokens, types):
+    def text(s):
+        return struct.pack("<Q", len(s.encode())) + s.encode()
+
+    with open(path, "wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 3))
+        f.write(text("general.name") + struct.pack("<I", 8) + text("x"))
+        f.write(text("tokenizer.ggml.tokens") + struct.pack("<IIQ", 9, 8, len(tokens)))
+        f.write(b"".join(text(t) for t in tokens))
+        f.write(text("tokenizer.ggml.token_type") + struct.pack("<IIQ", 9, 5, len(types)))
+        f.write(struct.pack("<%di" % len(types), *types))
+
+
+VOCAB = ["<eos>", "<0x41>", "\u2581the", "123", "!?", "\U0001f355", "def", "\u2581ýs", "\u2581سلام", "می\u200c",
+         "\u2581Привет", "中", "क", "\u2581Łódź", "\u2581("]
+TYPES = [3, 6] + [1] * (len(VOCAB) - 2)
+
+
+class WordlistTest(unittest.TestCase):
+    def test_scripts(self):
+        def kept(scripts, extra=()):
+            return {VOCAB[i] for i in wordlist.select(VOCAB, TYPES, scripts, extra)}
+
+        base = {"<eos>", "<0x41>", "\u2581the", "123", "!?", "\U0001f355", "def", "\u2581("}
+        with mock.patch.object(wordlist, "SMALL", 2):
+            self.assertEqual(kept(["latin"]), base | {"\u2581ýs", "\u2581Łódź"})
+            self.assertEqual(kept(["arabic"]), base | {"\u2581سلام", "می\u200c"})   # plain A-Z stays
+            self.assertEqual(kept(["other"]), base | {"\u2581Привет", "中", "क"})
+            self.assertEqual(kept(["arabic"], ["Łódź"]), base | {"\u2581سلام", "می\u200c", "\u2581Łódź"})
+            self.assertEqual([(x["id"], x["name"], x["words"]) for x in wordlist.table(wordlist.count(VOCAB))][-3:],
+                             [("latin", "Latin", 6), ("arabic", "Arabic", 2), ("other", "Other", 3)])
+        with self.assertRaises(ValueError):
+            wordlist.select(VOCAB, TYPES, ["klingon"])
+
+    def test_script_names(self):
+        for letter, name in (("a", "latin"), ("é", "latin"), ("Ａ", "latin"), ("ب", "arabic"), ("Б", "cyrillic"),
+                             ("λ", "greek"), ("א", "hebrew"), ("क", "devanagari"), ("\u094d", "devanagari"),
+                             ("中", "han"), ("々", "han"), ("ひ", "kana"), ("ア", "kana"), ("ｱ", "kana"),
+                             ("ー", "kana"), ("한", "hangul"), ("ไ", "thai"), ("ব", "bengali")):
+            self.assertEqual(wordlist.script(letter), name, letter)
+        for sign in "1!€😀▁\u0301\u200cʼµª™ℝ𝐀٣":
+            self.assertIsNone(wordlist.script(sign), sign)
+        self.assertEqual((wordlist.title("kana"), wordlist.title("han")), ("Hiragana/Katakana", "Han"))
+
+    def test_read_gguf_and_write(self):
+        with tempfile.TemporaryDirectory() as d:
+            gguf_vocab(os.path.join(d, "v.gguf"), VOCAB, TYPES)
+            out = os.path.join(d, "l.txt")
+            self.assertEqual(wordlist.build(os.path.join(d, "v.gguf"), out, ["latin", "arabic"]),
+                             (12, len(VOCAB)))
+            with open(out) as f:
+                self.assertEqual(f.read().split()[:3], ["0", "1", "2"])
+            with self.assertRaises(ValueError):
+                wordlist.read_vocab(out)
+
+
+D, MOBILE = catalog.DEFAULT, "gemma-4-e2b-mobile"
+
+
+class EngineBase(unittest.TestCase):
+    """The whole app with the fake engine program."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        folder = os.path.join(self.dir, "model")
+        os.makedirs(folder)
+        gguf_vocab(os.path.join(folder, download.GGUF), VOCAB, TYPES)
+        with open(os.path.join(folder, download.HELPER), "wb") as f:
+            f.write(b"helper")
+        self.files = tuple(("a/b", n, os.path.getsize(os.path.join(folder, n)))
+                           for n in (download.GGUF, download.HELPER))
+        self.app = state.App(self.dir, sme=FAKE, files=dict({D: self.files}, **self.more_files()),
+                             pauses=(0.05, 0.1), **self.more())
+        self.servers = []
+        self.app.tick()                     # starts the conversion
+        self.wait(lambda: not self.app.converter.running)
+        self.app.engine.start()
+        self.wait(lambda: os.path.exists(self.app.converter.out + ".log"))
+
+    def more(self):
+        """More arguments for the app."""
+        return {}
+
+    def more_files(self):
+        """The downloads of models besides the default one."""
+        return {}
+
+    def tearDown(self):
+        for s in self.servers:
+            s.shutdown()
+            s.server_close()
+        self.app.engine.close()
+        shutil.rmtree(self.dir)
+
+    def wait(self, ready):
+        for _ in range(200):
+            if ready():
+                return
+            time.sleep(0.05)
+        self.fail("timed out")
+
+    def told(self):
+        with open(self.app.converter.out + ".log", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def server(self, handler):
+        srv = serve(server.make_server(self.app, ("127.0.0.1", 0), True, handler))
+        self.servers.append(srv)
+        return srv.server_port
+
+    def request(self, port, path, body, headers=None):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        headers = {"Content-Type": "application/json"} if headers is None else headers
+        c.request("POST" if body is not None else "GET", path,
+                  json.dumps(body) if body is not None else None, headers)
+        r = c.getresponse()
+        data = r.read().decode()
+        c.close()
+        return r.status, data
+
+    def ask(self, text, **more):
+        body = dict({"messages": [{"role": "user", "content": text}]}, **more)
+        return self.request(self.server(server.Api), "/v1/chat/completions", body)
+
+
+
+class EngineTest(EngineBase):
+    def test_converted_and_layers(self):
+        self.assertEqual(len(self.app.layers()), 35)
+        self.assertEqual(self.app.layers()[1], (32768, 16384))
+        self.assertEqual(len(self.app.resident()[1]), 35)
+        self.assertEqual(self.told()[0], {"args": ["-t", "0", "-c", "8192"]})
+
+    def test_api_answer_and_log(self):
+        status, data = self.ask("hi", temperature=0, stop="x")
+        self.assertEqual(status, 200, data)
+        r = json.loads(data)
+        self.assertEqual(r["choices"][0]["message"]["content"], "Hello there سلام")
+        self.assertEqual(r["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(r["usage"], {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24})
+        sent = self.told()[-1]
+        self.assertEqual(sent["text"], "<bos><|turn>user\nhi<turn|>\n<|turn>model\n")
+        self.assertEqual((sent["temp"], sent["top_k"], sent["top_p"], sent["max"], sent["stop"]),
+                         (0, 64, 0.95, 1024, ["x"]))
+        entry = self.app.log[-1]
+        self.assertEqual((entry["from"], entry["read"], entry["written"], entry["draft_ok"]), ("api", 15, 4, 2))
+        with open(os.path.join(self.dir, "requests.json")) as f:
+            self.assertNotIn("Hello", f.read())
+
+    def test_api_without_v1(self):
+        port = self.server(server.Api)
+        body = {"messages": [{"role": "user", "content": "hi"}]}
+        self.assertEqual(self.request(port, "/models", None), self.request(port, "/v1/models", None))
+        self.assertEqual(self.request(port, "/chat/completions", body)[0], 200)
+        for path in ("/v1/v1/models", "/", "/v1"):
+            self.assertEqual(self.request(port, path, None)[0], 404, path)
+
+    def test_api_stream_length_and_models(self):
+        status, data = self.ask("hi", stream=True, max_tokens=2, stream_options={"include_usage": True})
+        self.assertEqual(status, 200)
+        events = [line[6:] for line in data.split("\n\n") if line]
+        self.assertEqual(events[-1], "[DONE]")
+        chunks = [json.loads(e) for e in events[:-1]]
+        self.assertEqual("".join(c["choices"][0]["delta"].get("content", "") for c in chunks if c["choices"]),
+                         "Hello there")
+        self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "length")
+        self.assertEqual(chunks[-1]["usage"]["completion_tokens"], 2)
+        status, data = self.request(self.server(server.Api), "/v1/models", None)
+        self.assertEqual(json.loads(data)["data"][0]["id"], "gemma-4-e2b")
+
+    def test_api_model_limits(self):
+        self.app.settings.set({"context": 4096})
+        about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
+        self.assertEqual((about["context_length"], about["max_model_len"], about["max_completion_tokens"]),
+                         (4096, 4096, 1024))
+        self.assertEqual(set(about["pricing"].values()), {"0"})
+
+    def test_api_refusals(self):
+        port = self.server(server.Api)
+        ok = {"messages": [{"role": "user", "content": "hi"}]}
+        self.assertEqual(self.request(port, "/v1/chat/completions", ok, {"Content-Type": "text/plain"})[0], 415)
+        for bad in ({}, dict(ok, temperature=9), dict(ok, tools=[{}]), dict(ok, n=2), dict(ok, max_tokens=0),
+                    dict(ok, stop=[1]), dict(ok, functions=[{}]), dict(ok, tool_choice="required"),
+                    dict(ok, response_format={"type": "json_object"})):
+            self.assertEqual(self.request(port, "/v1/chat/completions", bad)[0], 400, bad)
+        self.assertEqual(self.request(port, "/api/state", None)[0], 404)
+        self.app.memory_state = "danger"
+        self.assertEqual(self.request(port, "/v1/chat/completions", ok)[0], 503)
+
+    def test_chat_box(self):
+        status, data = self.request(self.server(server.Dashboard), "/api/chat",
+                                    {"messages": [{"role": "user", "content": "hi"}]}, {"X-Small-Moe": "1"})
+        lines = [json.loads(x) for x in data.splitlines()]
+        self.assertEqual("".join(x.get("text", "") for x in lines), "Hello there سلام")
+        self.assertIn("done", lines[-1])
+        self.assertEqual(self.app.log[-1]["from"], "chat")
+
+    def test_engine_error_line(self):
+        status, data = self.ask("FAIL")
+        self.assertEqual(status, 500)
+        self.assertIn("too long", data)
+        self.assertEqual(self.ask("hi")[0], 200)
+
+    def test_restart_after_crash_with_growing_pause(self):
+        first = self.app.engine.pid()
+        status, data = self.ask("CRASH")
+        self.assertEqual(status, 500, data)
+        self.assertEqual(self.app.engine.fails, 1)
+        self.wait(lambda: self.app.engine.pid() not in (None, first))
+        self.assertEqual(self.ask("CRASH")[0], 500)
+        self.assertEqual(self.app.engine.fails, 2)
+        self.wait(lambda: self.app.engine.pid() is not None)
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.assertEqual(self.app.engine.fails, 0)
+
+    def test_crash_while_idle(self):
+        first = self.app.engine.pid()
+        os.kill(first, 9)
+        self.wait(lambda: self.app.engine.pid() not in (None, first))
+        self.assertEqual(self.ask("hi")[0], 200)
+
+    def test_model_stays_with_much_room(self):
+        with mock.patch.object(state, "meminfo", return_value=(8 * GB, 4 * GB)), \
+                mock.patch.object(state, "psi_some10", return_value=0.0):
+            self.app.tick()
+            self.app.engine.last_used -= 3601
+            self.app.tick()
+            self.assertEqual(self.app.memory_state, "working")
+            self.assertEqual(self.app.engine.status()["state"], "ready")
+            self.assertEqual(self.ask("hi")[0], 200)
+            self.assertNotIn("quiet", [x.get("cmd") for x in self.told()])
+
+    def cmds(self):
+        return [x.get("cmd") for x in self.told()]
+
+    def test_model_loaded_once_after_a_start(self):
+        def tick(available):
+            with mock.patch.object(state, "meminfo", return_value=(8 * GB, available)), \
+                    mock.patch.object(state, "psi_some10", return_value=0.0):
+                self.app.tick()
+
+        self.wait(lambda: self.app.engine.status()["state"] == "ready")
+        tick(500 * MB)                          # low: not loaded
+        self.wait(lambda: self.app.engine.status()["state"] == "quiet")
+        self.assertNotIn("wake", self.cmds())
+        self.app.engine.send("wake")
+        self.wait(lambda: "wake" in self.cmds())       # the fake engine writes its log a bit later
+        before = self.cmds().count("wake")
+        tick(700 * MB + 1000)                   # enough now, but not for the model too
+        self.assertFalse(self.app._preloaded)
+        tick(4 * GB)
+        tick(4 * GB)
+        self.assertEqual(self.ask("hi")[0], 200)        # a question while it loads just works
+        self.assertEqual(self.cmds().count("wake"), before + 1)
+
+    def test_engine_knobs(self):
+        status, data = self.ask("hi", sme_try={"cap": 2, "tile_kb": 64, "prefetch": 0, "guess": -1})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.told()[-1]["try"],
+                         {"cap": 2, "tile_kb": 64, "prefetch": 0, "guess": -1, "read_cap": 0, "debug": 0})
+        self.assertEqual(self.ask("hi")[0], 200)           # the user's own cores again
+        self.assertEqual(self.told()[-1]["try"], {"cap": 0, "read_cap": 0, "guess": -1, "debug": 0})
+        n = len(self.told())
+        for bad in ({"cap": 5}, {"cap": True}, {"cap": "2"}, {"tile_kb": 8}, {"guess": 1.5},
+                    {"other": 1}, [], None, 3):
+            self.assertEqual(self.ask("hi", sme_try=bad)[0], 400, bad)
+        self.assertEqual(len(self.told()), n)
+
+    def test_answer_line_has_the_engine_times(self):
+        def line(text):
+            with mock.patch.object(state, "report") as report:
+                self.assertEqual(self.ask(text)[0], 200)
+                self.wait(lambda: report.called)
+            return report.call_args[0][1]
+
+        got = line("TIMES")
+        self.assertEqual((got["cap"], got["parts"]),
+                         (2, {"read": {"matrix": 3.5}, "write": {"attention": 1}}))
+        self.assertNotIn("parts", self.app.log[-1])
+        got = line("hi")                        # an older engine
+        self.assertNotIn("cap", got)
+        self.assertNotIn("parts", got)
+
+    def test_quiet_and_wake(self):
+        self.app._preloaded = True
+        with mock.patch.object(state, "meminfo", return_value=(8 * GB, 1200 * MB)), \
+                mock.patch.object(state, "psi_some10", return_value=0.0):
+            self.app.tick()
+            self.assertEqual(self.app.memory_state, "working")
+            self.app.engine.last_used -= 601
+            self.app.tick()
+            self.wait(lambda: self.told()[-1] == {"cmd": "quiet"})
+            self.assertEqual(self.app.engine.status()["state"], "quiet")
+            self.assertEqual(self.app.memory_state, "quiet")
+            self.app.wake()
+            self.wait(lambda: self.told()[-1] == {"cmd": "wake"})
+            self.assertEqual(self.app.engine.status()["state"], "ready")
+            self.app.tick()
+            self.assertEqual(self.app.memory_state, "working")
+            self.app.engine.send("quiet")
+            self.assertEqual(self.ask("hi")[0], 200)
+            self.assertEqual([x.get("cmd") for x in self.told()[-3:]], ["quiet", "wake", None])
+
+    def test_pressure_gives_back(self):
+        with mock.patch.object(state, "meminfo", return_value=(8 * GB, 500 * MB)), \
+                mock.patch.object(state, "psi_some10", return_value=0.0):
+            self.app.tick()
+            self.wait(lambda: self.app.engine.status()["state"] == "quiet")
+            self.assertEqual(self.app.memory_state, "pressure")
+
+    def test_word_list_build_and_settings_restart(self):
+        first = self.app.engine.pid()
+        self.assertTrue(self.app.wordlists.build(["latin", "arabic"], "Łódź\n"))
+        self.app.wordlists.thread.join(10)
+        status = self.app.wordlists.status()
+        self.assertEqual(status["lists"], [{"name": "arabic-latin-extra", "words": 12}])
+        self.assertEqual(status["total"], len(VOCAB))
+        self.assertEqual(self.app.engine.pid(), first)
+        self.app.set_settings({"word_list": "arabic-latin-extra", "read_cores": 3, "context": 4096})
+        self.wait(lambda: self.app.engine.pid() not in (None, first))
+        self.assertEqual(self.ask("hi")[0], 200)
+        path = os.path.join(self.dir, "wordlists", "arabic-latin-extra.txt")
+        self.assertEqual([x for x in self.told() if "args" in x][-1],
+                         {"args": ["-t", "0", "-c", "4096", "-l", path]})
+        for languages, extra in (([], ""), (["../x"], ""), ("latin", ""), (["latin"], "a" * 61)):
+            with self.assertRaises(ValueError):
+                self.app.wordlists.build(languages, extra)
+
+    def test_word_list_build_and_use(self):
+        first = self.app.engine.pid()
+        self.assertTrue(self.app.wordlists.build(["latin", "arabic"], "", True))
+        self.app.wordlists.thread.join(10)
+        self.assertEqual(self.app.settings.get()["word_list"], "arabic-latin")
+        last = self.app.wordlists.status()["last"]
+        self.assertEqual((last["name"], last["words"] > 0), ("arabic-latin", True))
+        self.wait(lambda: self.app.engine.pid() not in (None, first))
+        self.assertIn(os.path.join(self.dir, "wordlists", "arabic-latin.txt"),
+                      [x for x in self.told() if "args" in x][-1]["args"])
+        self.assertEqual(self.ask("hi")[0], 200)
+
+    def test_delete_model_stops_engine(self):
+        self.assertTrue(self.app.delete_model())
+        self.wait(lambda: self.app.engine.pid() is None)
+        self.assertEqual(os.listdir(os.path.join(self.dir, "model")), ["gemma.sme.log"])
+        self.assertEqual(self.ask("hi")[0], 503)
+
+    def test_convert_failure_is_shown_and_not_repeated(self):
+        os.remove(self.app.converter.out)
+        with mock.patch.dict(os.environ, {"FAKE_CONVERT_FAIL": "1"}):
+            self.app.tick()
+            self.wait(lambda: not self.app.converter.running)
+        self.assertIn("no luck", self.app.converter.error)
+        self.app.tick()
+        self.assertFalse(self.app.converter.running)
+        self.wait(lambda: self.app.engine.pid() is None)
+
+
+def tool(name, properties, required=()):
+    return {"type": "function", "function": {"name": name, "parameters": {
+        "type": "object", "properties": properties, "required": list(required)}}}
+
+
+LIGHT = tool("light", {"name": {"type": "string"}, "level": {"type": "integer", "minimum": 0, "maximum": 100},
+                       "on": {"type": "boolean"}}, ["name"])
+
+
+def matches(template, text):
+    """What the engine's forced form allows, for the tests (ENGINE.md, "Round 3")."""
+    seen = set()
+
+    def go(i, at):
+        if (i, at) in seen:
+            return False
+        seen.add((i, at))
+        if i == len(template):
+            return at == len(text)
+        part = template[i]
+        if "jump" in part:
+            return any(go(j, at) for j in part["jump"])
+        if "text" in part:
+            ends = [at + len(part["text"])] if text.startswith(part["text"], at) else []
+        elif "one_of" in part:
+            ends = [at + len(v) for v in part["one_of"] if text.startswith(v, at)]
+        else:
+            ends = []
+            for end in range(at if "string" in part else at + 1, len(text) + 1):
+                piece = text[at:end]
+                if "int" in part:
+                    fits = piece.lstrip("-").isdigit() and part["int"][0] <= int(piece) <= part["int"][1]
+                else:
+                    fits = tools.Q not in piece and len(piece.split()) <= part["string"]
+                if fits:
+                    ends.append(end)
+        return any(go(j, end) for end in ends for j in part.get("next", [i + 1]))
+
+    return go(0, 0)
+
+
+def well_formed(template):
+    """The engine's rules for "next" and "jump"."""
+    n = len(template)
+    for i, part in enumerate(template):
+        for key in ("next", "jump"):
+            if key in part and not (part[key] and all(i < j <= n for j in part[key])):
+                return False
+        if "jump" in part and len(part) != 1:
+            return False
+    return n <= tools.PARTS
+
+
+class ToolsTest(unittest.TestCase):
+    def allowed(self, choices, text):
+        return any(matches(t, text) for t in choices)
+
+    def test_choices_of_a_call(self):
+        c = tools.choices_calls([LIGHT])
+        self.assertEqual(len(c), 1)                     # one template for each tool
+        self.assertTrue(well_formed(c[0]))
+        q = tools.Q
+        for args in ({"name": "desk"}, {"name": "desk", "level": 30}, {"name": "a b", "on": True},
+                     {"name": "x", "level": 0, "on": False}):
+            text = "<|tool_call>call:light{%s}<tool_call|>" % ",".join(
+                "%s:%s" % (k, tools.value(v)) for k, v in tools.pairs(args))
+            self.assertTrue(self.allowed(c, text), text)
+            self.assertEqual(tools.parse_calls(text, {"light"}), ("", [("light", args)]))
+        for bad in ("level:101,name:%sa%s" % (q, q), "level:3", "name:desk", "on:true"):
+            self.assertFalse(self.allowed(c, "<|tool_call>call:light{%s}<tool_call|>" % bad), bad)
+        self.assertEqual(tools.choices_calls([tool("t", {})]),
+                         [[{"text": "<|tool_call>call:t{}<tool_call|>"}]])
+
+    def test_choices_of_json(self):
+        schema = {"type": "object", "required": ["a", "b", "c", "d"], "properties": {
+            "a": {"const": "x"}, "b": {"type": "string", "enum": ["y", "z"]}, "c": {"type": "number"},
+            "d": {"type": "array", "items": {"type": "string"}}}}
+        c = tools.choices_json(schema)
+        for good in ({"a": "x", "b": "z", "c": 2, "d": ["hi"]}, {"a": "x", "b": "y", "c": -1.5, "d": ["q"]}):
+            self.assertTrue(self.allowed(c, json.dumps(good)), good)
+
+    def test_every_choice_of_optional_fields(self):
+        # 4 fields, every mix of required and optional ones: exactly the calls
+        # with all required fields, each field once and in order, are allowed.
+        keys = "abcd"
+        for need in range(16):
+            required = [k for i, k in enumerate(keys) if need >> i & 1]
+            t = tool("t", {k: {"type": "boolean"} for k in keys}, required)
+            c = tools.choices_calls([t])
+            self.assertTrue(well_formed(c[0]))
+            for have in range(16):
+                chosen = [k for i, k in enumerate(keys) if have >> i & 1]
+                text = "<|tool_call>call:t{%s}<tool_call|>" % ",".join(k + ":true" for k in chosen)
+                self.assertEqual(self.allowed(c, text), have & need == need, (required, chosen))
+            for bad in ("b:true,a:true", "a:true,a:true", ",a:true", "a:true,", "a:trueb:true"):
+                self.assertFalse(self.allowed(c, "<|tool_call>call:t{%s}<tool_call|>" % bad), bad)
+
+    def test_many_optional_fields(self):
+        c = tools.choices_calls([tool("t", {"f%02d" % i: {"type": "boolean"} for i in range(40)})])
+        self.assertTrue(well_formed(c[0]))
+        for args in ("", "f00:true", "f39:false", "f03:true,f17:false,f38:true",
+                     ",".join("f%02d:true" % i for i in range(40))):
+            self.assertTrue(self.allowed(c, "<|tool_call>call:t{%s}<tool_call|>" % args), args)
+
+    def test_lists_of_allowed_values(self):
+        d = {"type": "array", "items": {"type": "string", "enum": ["light", "fan", "cover", "lock", "vacuum"]}}
+        c = tools.choices_calls([tool("t", {"d": d, "n": {"type": "string"}})])
+        self.assertTrue(well_formed(c[0]))
+        q = tools.Q
+
+        def call(values, more=""):
+            return "<|tool_call>call:t{d:[%s]%s}<tool_call|>" % (",".join(q + v + q for v in values), more)
+
+        for n in (1, 2, 3, 4):
+            values = ["light", "fan", "cover", "lock"][:n]
+            self.assertTrue(self.allowed(c, call(values)), n)
+            self.assertTrue(self.allowed(c, call(values, ",n:%sx%s" % (q, q))), n)
+        for bad in (call([]), call(["light"] * 5), call(["door"]), call(["fan"]).replace("]", ",]")):
+            self.assertFalse(self.allowed(c, bad), bad)
+        two = dict(d, minItems=2, maxItems=2)
+        c = tools.choices_calls([tool("t", {"d": two}, ["d"])])
+        self.assertEqual([self.allowed(c, call(["fan"] * n)) for n in (1, 2, 3)], [False, True, False])
+
+    def test_empty_answer_sentences(self):
+        def said(user, *results):
+            return answers.confirmation([{"role": "user", "content": user}, {"role": "assistant"}]
+                                        + [{"role": "tool", "content": r} for r in results])
+
+        self.assertEqual(said("Turn on the lamp", '{"success": true}'), "Done.")
+        self.assertEqual(said("چراغ را روشن کن", '{"response_type": "action_done", "data": {"failed": []}}'), "Done.")
+        self.assertEqual(said([{"type": "text", "text": "Is the fan on? Turn it off."}], "true"), "Done.")
+        messages = [{"role": "user", "content": "on"}, {"role": "tool", "content": "ok"}]
+        self.assertEqual(answers.confirmation(messages, "انجام شد."), "انجام شد.")
+        self.assertEqual(answers.confirmation(messages, ""), "")
+        for bad in ('{"error": "no such device"}', '{"success": false}', "Error: unavailable", "", "false",
+                    '{"response_type": "error"}', '{"data": {"failed": [{"name": "lamp"}]}}',
+                    '{"result": [{"error_text": "x"}]}', '"Unable to find it"'):
+            self.assertEqual(said("Turn on the lamp", bad), "", bad)
+        self.assertEqual(said("Turn on both", '{"success": true}', '{"error": "x"}'), "")
+        self.assertEqual(answers.confirmation([{"role": "user", "content": "hi"}]), "")
+
+    def test_assist_tools(self):
+        with open(os.path.join(HERE, "data", "assist_request.json")) as f:
+            body = json.load(f)
+        made = tools.choices_calls(tools.check(body["tools"]))
+        self.assertEqual(len(made), len(body["tools"]))
+        self.assertTrue(all(well_formed(t) for t in made))
+        q = tools.Q
+        calls = [("intent__HassTurnOn", {}), ("intent__HassTurnOff", {"area": "Blue Room", "domain": ["light"]}),
+                 ("intent__HassTurnOn", {"name": "Window Blind", "device_class": ["blind", "curtain", "shade"]}),
+                 ("light__HassLightSet", {"name": "Reading Lamp", "brightness": 30, "color": "red"}),
+                 ("climate__HassClimateSetTemperature", {"temperature": 20.5, "area": "Attic Office"}),
+                 ("intent__HassSetPosition", {"name": "Window Blind", "position": 40}),
+                 ("intent__HassStartTimer", {"minutes": 5, "seconds": 30, "name": "tea"}),
+                 ("media_player__HassMediaPause", {"area": "Blue Room"}),
+                 ("media_player__HassSetVolumeRelative", {"volume_step": "up"}),
+                 ("media_player__HassSetVolumeRelative", {"volume_step": -10, "name": "Speaker"}),
+                 ("homeassistant__GetLiveContext", {"domain": "light"}),
+                 ("homeassistant__GetLiveContext", {"domain": ["fan"], "area": "Attic Office"}),
+                 ("llm__GetDateTime", {})]
+        for name, args in calls:
+            text = "<|tool_call>call:%s{%s}<tool_call|>" % (
+                name, ",".join("%s:%s" % (k, tools.value(v)) for k, v in tools.pairs(args)))
+            self.assertTrue(self.allowed(made, text), text)
+            self.assertEqual(tools.parse_calls(text, {name})[1], [(name, args)])
+            self.assertTrue(tools.valid(name, args, body["tools"]), text)
+        for bad in ("light__HassLightSet{brightness:101}", "light__HassLightSet{domain:[%sfan%s]}" % (q, q),
+                    "intent__HassSetPosition{}", "media_player__HassSetVolumeRelative{volume_step:%sx%s}" % (q, q),
+                    "climate__HassClimateSetTemperature{name:%sa%s}" % (q, q), "unknown{}"):
+            self.assertFalse(self.allowed(made, "<|tool_call>call:%s<tool_call|>" % bad), bad)
+
+    def test_mend(self):
+        lists = {"type": "array", "items": {"type": "string", "enum": ["fan", "tv"]}}
+        t = [tool("off", {"name": {"type": "string"}, "area": {"type": "string"}, "device_class": lists,
+                          "level": {"type": "integer", "maximum": 9}})]
+        self.assertEqual(tools.mend("off", {"name": "a", "device_class": ["light"]}, t), {"name": "a"})
+        self.assertEqual(tools.mend("off", {"area": "a", "device_class": ["x", "tv"]}, t),
+                         {"area": "a", "device_class": ["tv"]})
+        d = [tool("off", {"area": {"type": "string"}, "domain": {"type": "array", "items": {"type": "string"}},
+                          "device_class": lists})]
+        self.assertEqual(tools.mend("off", {"area": "a", "domain": ["light"], "device_class": ["light"]}, d),
+                         {"area": "a", "domain": ["light"]})
+        self.assertIsNone(tools.mend("off", {"area": "a", "domain": ["cover"], "device_class": ["roller"]}, d))
+        for args in ({"area": "a", "device_class": ["light"]},      # would turn off the whole area
+                     {"name": "a", "level": 10}, {"name": "a", "other": 1}):
+            self.assertIsNone(tools.mend("off", args, t), args)
+
+    def test_second_try_keeps_the_tool(self):
+        asked = []
+
+        def again(before, name):
+            asked.append((before, name))
+            return "<|tool_call>call:light{name:<|\"|>a<|\"|>}<tool_call|>"
+
+        calls = server.Calls({"light", "other"}, False, [LIGHT, tool("other", {})], again)
+        calls.feed("Ok <|tool_call>call:light{level:999}<tool_call|>")
+        rest, made = calls.end()
+        self.assertEqual((asked, made[0]["function"]["name"]), ([("Ok ", "light")], "light"))
+
+    def test_too_complex(self):
+        for schema in ({"type": "object"}, {"anyOf": []}, {"anyOf": [{"type": "object"}]}, {"type": "array", "items": {"type": "array"}}, {}):
+            with self.assertRaises(tools.TooComplex):
+                tools.choices_calls([tool("t", {"a": schema})])
+        with self.assertRaises(tools.TooComplex):
+            tools.choices_calls([tool("t", {str(i): {"type": "boolean"} for i in range(300)})])
+        with self.assertRaises(tools.TooComplex):
+            tools.choices_calls([tool("t%d" % i, {}) for i in range(257)])
+        with self.assertRaises(tools.TooComplex):
+            tools.choices_json({"type": "string"})
+
+    def test_valid_and_escapes(self):
+        self.assertTrue(tools.valid("light", {"name": "a", "level": 3}, [LIGHT]))
+        for args in ({"level": 3}, {"name": "a", "level": 101}, {"name": "a", "x": 1}, {"name": 5}):
+            self.assertFalse(tools.valid("light", args, [LIGHT]), args)
+        q = tools.Q
+        text = "<|tool_call>call:f{a:%ssay \\\"hi\\\"%s}<tool_call|>" % (q, q)
+        self.assertEqual(tools.parse_calls(text, {"f"}, True)[1], [("f", {"a": 'say "hi"'})])
+        self.assertEqual(tools.parse_calls(text, {"f"})[1], [("f", {"a": 'say \\"hi\\"'})])
+
+    def test_parse(self):
+        q = tools.Q
+        text = "A <|tool_call>call:f{a:[1,%sx,}%s],b:{c:null,d:-2.5}}<tool_call|> B" % (q, q)
+        self.assertEqual(tools.parse_calls(text, {"f"}),
+                         ("A  B", [("f", {"a": [1, "x,}"], "b": {"c": None, "d": -2.5}})]))
+        for bad in ("<|tool_call>call:g{}<tool_call|>", "<|tool_call>call:f{a:", "<|tool_call>x"):
+            self.assertEqual(tools.parse_calls(bad, {"f"}), (bad, []))
+
+    def test_stream_holds_back_a_started_call(self):
+        calls = server.Calls({"f"})
+        self.assertEqual([calls.feed(p) for p in ("a <|to", "p b <|tool_", "call>call:f{}<tool_call|>")],
+                         ["a ", "<|top b ", ""])
+        rest, made = calls.end()
+        self.assertEqual((rest, made[0]["function"]), ("", {"name": "f", "arguments": "{}"}))
+
+
+class ToolApiTest(EngineBase):
+    def body(self, **more):
+        return dict({"messages": [{"role": "user", "content": "CALL"}], "tools": [LIGHT]}, **more)
+
+    def post(self, body):
+        status, data = self.request(self.server(server.Api), "/v1/chat/completions", body)
+        self.assertEqual(status, 200, data)
+        return data
+
+    def test_tool_calls(self):
+        r = json.loads(self.post(self.body()))["choices"][0]
+        self.assertEqual(r["finish_reason"], "tool_calls")
+        self.assertEqual(r["message"]["content"], "Sure. ")
+        call = r["message"]["tool_calls"][0]
+        self.assertTrue(call["id"].startswith("call_"))
+        self.assertEqual((call["type"], call["function"]["name"]), ("function", "light"))
+        self.assertEqual(json.loads(call["function"]["arguments"]), {"name": "desk", "level": 30})
+        sent = self.told()[-1]
+        self.assertIn("<|tool>declaration:light{", sent["text"])
+        self.assertNotIn("choices", sent)       # auto: free, and the call fits: no second try
+        self.assertEqual(len([x for x in self.told() if "text" in x]), 1)
+
+    def test_wrong_call_is_asked_again_in_the_form(self):
+        ask = {"messages": [{"role": "user", "content": "BADCALL"}], "tools": [LIGHT]}
+        for stream in (False, True):
+            data = self.post(dict(ask, stream=stream))
+            first, second = [x for x in self.told() if "text" in x][-2:]
+            self.assertNotIn("choices", first)
+            self.assertEqual(len(second["choices"]), 1)
+            self.assertEqual(second["text"], first["text"] + "Ok. ")
+            if stream:
+                chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
+                deltas = [c["choices"][0]["delta"] for c in chunks]
+                args = "".join(d["tool_calls"][0]["function"].get("arguments", "") for d in deltas if "tool_calls" in d)
+                content = "".join(d.get("content", "") for d in deltas)
+            else:
+                message = json.loads(data)["choices"][0]["message"]
+                args, content = message["tool_calls"][0]["function"]["arguments"], message["content"]
+            self.assertEqual((json.loads(args), content), ({"name": "a\nb"}, "Ok. "))
+
+    def test_tool_calls_streamed(self):
+        data = self.post(self.body(stream=True, tool_choice="required"))
+        chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
+        deltas = [c["choices"][0]["delta"] for c in chunks]
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "Sure. ")
+        parts = [d["tool_calls"][0] for d in deltas if "tool_calls" in d]
+        self.assertEqual((parts[0]["index"], parts[0]["function"]["name"]), (0, "light"))
+        self.assertEqual(json.loads("".join(p["function"]["arguments"] for p in parts))["level"], 30)
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertEqual(len(self.told()[-1]["choices"]), 1)
+
+    def test_choices_sent(self):
+        other = tool("other", {})
+        self.post(self.body(tools=[LIGHT, other], tool_choice={"type": "function", "function": {"name": "other"}}))
+        self.assertEqual(len(self.told()[-1]["choices"]), 1)
+        self.post(self.body(tool_choice="none"))
+        self.assertNotIn("choices", self.told()[-1])
+        self.assertNotIn("<|tool>", self.told()[-1]["text"])
+        hard = tool("hard", {"a": {"type": "object"}})
+        self.post(self.body(tools=[hard]))              # auto: written freely
+        self.assertNotIn("choices", self.told()[-1])
+        port = self.server(server.Api)
+        status, data = self.request(port, "/v1/chat/completions", self.body(tools=[hard], tool_choice="required"))
+        self.assertEqual(status, 400)
+        self.assertIn("not supported", data)
+        schema = {"type": "json_schema", "json_schema": {"name": "a", "schema": {
+            "type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}}}
+        self.post({"messages": [{"role": "user", "content": "hi"}], "response_format": schema})
+        self.assertEqual(self.told()[-1]["choices"], [[{"text": '{"ok": '}, {"one_of": ["true", "false"]},
+                                                       {"text": "}"}]])
+
+    def test_confirm_after_an_action(self):
+        call = {"id": "1", "type": "function", "function": {"name": "light", "arguments": '{"name": "desk"}'}}
+
+        def say(result, stream):
+            data = self.post({"tools": [LIGHT], "stream": stream, "messages": [
+                {"role": "user", "content": "QUIET zet de lamp aan"},
+                {"role": "assistant", "content": None, "tool_calls": [call]},
+                {"role": "tool", "tool_call_id": "1", "content": result}]})
+            if not stream:
+                return json.loads(data)["choices"][0]["message"]["content"]
+            chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
+            return "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+
+        for stream in (False, True):
+            self.assertEqual(say('{"success": true}', stream), "Done.")
+            self.assertEqual(say('{"error": "not found"}', stream), "")
+        with open(self.app.settings.options_file, "w") as f:
+            json.dump({"short_answer": "Klaar."}, f)
+        self.assertEqual(say('{"success": true}', False), "Klaar.")
+        self.app.settings.set({"short_answer": " باشه "})
+        self.assertEqual(say('{"success": true}', True), "باشه")
+        for bad in (5, None, "a\nb", "x" * 101):
+            with self.assertRaises(ValueError):
+                self.app.settings.set({"short_answer": bad})
+        for off in ({"short_answer": ""}, {"confirm_actions": False}):     # the second: from 0.2.2
+            if os.path.exists(self.app.settings.saved_file):
+                os.remove(self.app.settings.saved_file)
+            with open(self.app.settings.options_file, "w") as f:
+                json.dump(off, f)
+            for stream in (False, True):
+                self.assertEqual(say('{"success": true}', stream), "")
+
+    def stops(self):
+        return [x for x in self.told() if x.get("cmd") == "stop"]
+
+    def leave(self, stream):
+        port = self.server(server.Api)
+        body = json.dumps({"messages": [{"role": "user", "content": "LONG"}], "stream": stream})
+        c = socket.create_connection(("127.0.0.1", port))
+        c.sendall(("POST /v1/chat/completions HTTP/1.0\r\nContent-Type: application/json\r\n"
+                   "Content-Length: %d\r\n\r\n%s" % (len(body), body)).encode())
+        self.wait(lambda: self.app.engine.status()["state"] == "busy")
+        if stream:
+            self.assertTrue(c.recv(100))
+        c.close()
+        self.wait(lambda: self.app.engine.status()["state"] == "ready")
+        self.assertEqual(len(self.stops()), 1)
+        self.assertLess(self.app.log[-1]["written"], 200)
+        self.assertEqual(json.loads(self.post(self.body()))["choices"][0]["finish_reason"], "tool_calls")
+
+    def test_stop_when_a_stream_is_left(self):
+        self.leave(True)
+
+    def test_stop_when_a_waiting_client_leaves(self):
+        self.leave(False)
+
+    def test_stop_from_the_chat_box_and_queued_request(self):
+        first = self.app.engine.submit({"text": "LONG", "max": 5})
+        second = self.app.engine.submit({"text": "never", "max": 5})
+        self.wait(lambda: self.app.engine.current is first)
+        self.app.engine.cancel(second)          # not started yet: never sent
+        self.app.engine.cancel(first)
+        self.assertEqual(list(self.app.engine.follow(second)), [("error", "Stopped.")])
+        self.assertEqual(list(self.app.engine.follow(first))[-1][0], "done")
+        self.assertEqual([x["text"] for x in self.told() if "text" in x], ["LONG"])
+        self.assertEqual(self.stops(), [{"cmd": "stop", "id": first.fields["id"]}])
+
+
+def list_tool(mark="", size=2000):
+    return {"type": "function", "function": {"name": "light", "description": mark + "x" * size,
+                                             "parameters": {"type": "object", "properties": {}}}}
+
+
+class KeeperTest(unittest.TestCase):
+    """When a tool list is loaded and saved (keeper.py), without an engine."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.now, self.on, self.room, self.model = 10000.0, True, "working", ["a"]
+
+    def tearDown(self):
+        shutil.rmtree(self.dir)
+
+    def keeper(self):
+        return keeper.Keeper(self.dir, lambda: self.model, lambda: self.on, lambda: self.room,
+                             lambda: self.now)
+
+    def save(self, k, text, words=4000):
+        k.seen(text)
+        self.assertEqual(k.due(), text)
+        with open(k.part, "wb") as f:       # what the engine does
+            f.write(b"s" * 100)
+        k.wrote(text, words)
+
+    A = "a" * 8000 + "A" * 8000
+    B = "b" * 16000
+
+    def test_saved_once_and_at_most_every_half_hour(self):
+        k = self.keeper()
+        self.save(k, self.A)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["toollist.json", "toollist.state"])
+        self.assertEqual(os.stat(k.state).st_mode & 0o777, 0o600)
+        k.seen(self.A)
+        self.assertIsNone(k.due())                  # the same beginning: not again
+        k.seen(self.B)
+        self.assertIsNone(k.due())                  # another one, too soon
+        self.now += keeper.BETWEEN
+        self.assertEqual(k.due(), self.B)
+        self.assertIsNone(self.keeper().due())      # after a restart: the file is good
+
+    def test_load_only_when_it_helps(self):
+        k = self.keeper()
+        self.save(k, self.A)
+        k = self.keeper()                           # engine just started: it holds nothing
+        self.assertEqual(k.wanted_load(), k.state)
+        self.assertEqual(k.wanted_load(self.A + "question"), k.state)
+        k.loaded(True)
+        self.assertIsNone(k.wanted_load(self.A + "question"))       # held already
+        k.read("a dashboard chat", 20)
+        self.assertEqual(k.wanted_load(self.A + "question"), k.state)
+        self.assertIsNone(k.wanted_load("another chat"))
+        k.read(self.A[:-800] + "other end", 3800)   # most of it is held: under 300 words to gain
+        self.assertIsNone(k.wanted_load(self.A))
+        k.forget()
+        # the common part of two beginnings helps only if the engine can go back that far
+        self.assertEqual(k.wanted_load(self.A[:12000] + "changed"), k.state)    # 1000 words back
+        self.assertIsNone(k.wanted_load(self.A[:6000] + "changed"))             # 2500 back: too far
+        k.read(self.A + "question", 4001, 4000)          # and a long answer after it
+        self.assertEqual(k.wanted_load(self.A), k.state)                        # too far back to reuse
+
+    def test_beginning_that_always_changes(self):
+        k = self.keeper()
+        self.save(k, self.A)
+        for i in range(keeper.CHANGING):
+            self.now += keeper.BETWEEN
+            k.seen("%d %s" % (i, self.B))
+        self.assertIsNone(k.due())
+        self.assertEqual(k.status()["problem"], keeper.CHANGES)
+        k.seen("%d %s" % (0, self.B))               # one comes back: it goes on
+        self.assertEqual(k.status()["problem"], "")
+        self.assertIsNotNone(k.due())
+        k = self.keeper()                           # two that take turns are not "always changing"
+        for i in range(20):
+            k.seen(self.A if i % 2 else self.B)
+        self.assertEqual(k.status()["problem"], "")
+
+    def test_new_model_or_engine_memory_danger_and_setting(self):
+        k = self.keeper()
+        self.save(k, self.A)
+        self.model = ["b"]
+        k = self.keeper()
+        self.assertFalse(k.valid())
+        self.assertIsNone(k.wanted_load())
+        self.assertEqual(k.due(), self.A)           # warm-up, although it was written just now
+        self.model = ["a"]
+        self.room = "danger"
+        self.assertIsNone(k.wanted_load())
+        self.assertIsNone(k.due())
+        self.room = "working"
+        with open(k.state, "ab") as f:
+            f.write(b"x")                           # not the size that was noted
+        self.assertIsNone(k.wanted_load())
+        self.on = False
+        self.assertIsNone(k.due())
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_short_lists(self):
+        k = self.keeper()
+        k.seen("short")
+        self.assertIsNone(k.due())
+        self.save(k, self.A, words=keeper.GAIN - 1)
+        self.assertEqual(os.listdir(self.dir), [])
+        self.assertIsNone(k.due())
+
+
+class KeptListTest(EngineBase):
+    """The tool list file with the fake engine."""
+
+    def setUp(self):
+        super().setUp()
+        self.app.engine.settle = 0.1
+
+    def use(self, mark="", question="hi"):
+        status, data = self.request(self.server(server.Api), "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": question}], "tools": [list_tool(mark)]})
+        self.assertEqual(status, 200, data)
+
+    def saved(self):
+        return self.app.keeper.note is not None and self.app.keeper.valid()
+
+    def since(self, n=0):
+        """What the engine was told: "load", "save", or the text's last words."""
+        return [x.get("cmd") or x.get("max") for x in self.told()[n:] if "cmd" in x or "text" in x]
+
+    def restart(self, between=lambda: None):
+        self.app.engine.close()
+        between()
+        n = len(self.told())
+        self.app = state.App(self.dir, sme=FAKE, files={D: self.files}, pauses=(0.05, 0.1))
+        self.app.engine.settle = 0.1
+        self.app.engine.start()
+        return n
+
+    def test_save_load_after_restart_and_after_another_chat(self):
+        self.use()
+        self.wait(self.saved)
+        read, save = self.told()[-2:]
+        head = chat.beginning([{"role": "user", "content": "hi"}], [list_tool()])
+        self.assertEqual((read["text"], read["max"], save["cmd"]), (head, 1, "save"))
+        self.assertEqual(save["file"], self.app.keeper.part)
+        self.assertFalse(os.path.exists(self.app.keeper.part))
+        self.assertGreater(self.app.state()["toollist"]["words"], 300)
+        self.assertEqual(len(self.app.log), 1)          # the app's own reading is not listed
+
+        n = self.restart()
+        self.wait(lambda: "load" in self.since(n))      # at the start, before any request
+        m = len(self.told())
+        self.use()
+        time.sleep(0.4)
+        self.assertEqual(self.since(m), [1024])         # held already: no load, no new save
+
+        list(self.app.engine.follow(self.app.ask({"messages": [{"role": "user", "content": "x"}]},
+                                                 "chat").job))
+        m = len(self.told())
+        self.use()
+        time.sleep(0.4)
+        self.assertEqual(self.since(m), ["load", 1024])
+
+    def test_warm_up_for_a_new_engine_stops_for_a_request(self):
+        self.use("SLOWLIST")
+        self.wait(lambda: self.app.keeper.reading)
+        self.app.engine.settle = 60
+        start = time.monotonic()
+        self.use("SLOWLIST", "second")
+        self.assertLess(time.monotonic() - start, 2)    # did not wait for the reading
+        self.assertTrue(self.stops())
+        self.assertFalse(self.saved())
+        self.app.engine.settle = 0.1
+        self.wait(self.saved)
+        # "another model": the file is out of date
+        n = self.restart(lambda: os.utime(self.app.converter.out, ns=(1, 1)))
+        self.wait(self.saved)
+        self.assertEqual(self.since(n), [1, "save"])
+
+    def stops(self):
+        return [x for x in self.told() if x.get("cmd") == "stop"]
+
+    def test_danger_setting_and_delete(self):
+        self.app.memory_state = "danger"
+        self.app.keeper.seen("<|tool>" + "y" * 2000)
+        time.sleep(0.5)
+        self.assertNotIn("save", self.since())
+        self.app.memory_state = "working"
+        self.wait(self.saved)
+        self.assertTrue(self.app.delete_model())
+        self.assertFalse([f for f in os.listdir(self.dir) if f.startswith("toollist")])
+        with open(os.path.join(HERE, "..", "small_moe", "config.yaml")) as f:
+            self.assertIn('- "toollist.*"', f.read())
+
+    def test_setting_off(self):
+        with open(self.app.settings.options_file, "w") as f:
+            json.dump({"keep_tool_list": False}, f)
+        self.use()
+        time.sleep(0.5)
+        self.assertNotIn("save", self.since())
+        self.assertFalse(os.path.exists(self.app.keeper.state))
+
+
+class CoreTestTest(EngineBase):
+    """"Find the fastest" with the fake engine, whose speeds are fixed."""
+
+    def setUp(self):
+        super().setUp()
+        self.wait(lambda: self.app.engine.status()["state"] == "ready")
+        self.lines = []
+        self.app.coretest.report = lambda kind, numbers: self.lines.append((kind, numbers))
+
+    def runs(self):
+        return [x for x in self.told() if "text" in x]
+
+    def finish(self):
+        self.wait(lambda: not self.app.coretest.running)
+        return self.app.coretest.status()
+
+    def test_order_average_use_and_log(self):
+        self.app.set_settings({"read_cores": 2, "write_cores": 3})
+        self.assertTrue(self.app.start_cores())
+        status = self.finish()
+        self.assertEqual(status["problem"], "")
+        sent = self.runs()[1:]                              # the first one only loads the model
+        kinds = [("read", x["try"]["read_cap"]) if x["max"] == 1 else ("write", x["try"]["cap"]) for x in sent]
+        self.assertEqual(kinds, [("read", c) for c in (1, 2, 3, 4)] + [("write", c) for c in (1, 2, 3, 4, 0)]
+                         + [("write", c) for c in (0, 4, 3, 2, 1)] + [("read", c) for c in (4, 3, 2, 1)])
+        self.assertEqual({(x["temp"], x["try"]["guess"]) for x in sent}, {(0, coretest.GUESS)})
+        texts = [x["text"] for x in sent if x["max"] == 1]
+        self.assertEqual(len(set(texts)), 8)                # never the same text, so nothing is reused
+        self.assertEqual({len(x.split()) for x in texts}, {len(texts[0].split())})
+        self.assertEqual(len({x["text"] for x in sent if x["max"] > 1}), 1)
+        result = status["result"]
+        self.assertEqual([(r["cores"], r["rate"], r["best"], r["runs"]) for r in result["write"]],
+                         [(1, 5.0, False, None), (2, 10.0, True, None), (3, 9.0, False, None),
+                          (4, 8.0, False, None), (0, 9.9, False, None)])
+        self.assertEqual([r["rate"] for r in result["read"]], [40.0, 70.0, 90.0, 100.0])
+        # 10 is not 3 % better than Auto's 9.9, and 4 cores are what Auto reads with
+        self.assertEqual(result["use"], {"read": 0, "write": 0})
+        self.assertEqual(len(result["notes"]), 2)
+        self.assertEqual(self.lines, [("cores", {
+            "read": {"1": 40.0, "2": 70.0, "3": 90.0, "4": 100.0},
+            "write": {"1": 5.0, "2": 10.0, "3": 9.0, "4": 8.0, "0": 9.9}, "use_read": 0, "use_write": 0})])
+        self.assertEqual(len(self.app.log), 0)              # not in the request log
+        self.assertEqual(self.app.settings.get()["read_cores"], 2)      # nothing changed by itself
+        self.assertEqual(self.ask("hi")[0], 200)            # and the engine gets the user's cores again
+        self.assertEqual(self.told()[-1]["try"], {"cap": 3, "read_cap": 2, "guess": -1, "debug": 0})
+
+    def test_table_apart_and_use_these(self):
+        runs = {("read", c): [v, v] for c, v in zip((1, 2, 3, 4), (10, 30, 20, 25))}
+        runs.update({("write", c): [v, v * 1.2 if c == 3 else v] for c, v in zip((1, 2, 3, 4, 0), (5, 6, 9, 7, 8))})
+        table = coretest.summary(runs)
+        self.assertEqual(table["use"], {"read": 2, "write": 3})
+        self.assertEqual(table["notes"], [])
+        self.assertEqual([r["runs"] for r in table["write"]], [None, None, [9.0, 10.8], None, None])
+        self.assertIsNone(coretest.summary({("read", 1): [1.0]}))
+        with self.assertRaises(ValueError):
+            self.app.use_cores()                            # no test yet
+        self.app.coretest.result = table
+        port = self.server(server.Dashboard)
+        status, data = self.request(port, "/api/cores/use", {}, {"X-Small-Moe": "1"})
+        self.assertEqual(status, 200, data)
+        s = self.app.settings.get()
+        self.assertEqual((s["read_cores"], s["write_cores"]), (2, 3))
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.assertEqual(self.told()[-1]["try"], {"cap": 3, "read_cap": 2, "guess": -1, "debug": 0})
+
+    def test_refused_while_an_answer_runs(self):
+        job = self.app.engine.submit({"text": "LONG", "max": 5})
+        self.wait(lambda: self.app.engine.status()["state"] == "busy")
+        port = self.server(server.Dashboard)
+        status, data = self.request(port, "/api/cores/test", {}, {"X-Small-Moe": "1"})
+        self.assertEqual(status, 400)
+        self.assertIn("answer is running", data)
+        self.app.engine.cancel(job)
+        self.assertFalse(self.app.coretest.running)
+
+    def test_a_question_stops_it(self):
+        with mock.patch.object(coretest, "WRITE_PROMPT", "LONG"):
+            self.app.start_cores()
+            self.wait(lambda: len(self.runs()) == 1)
+            self.assertEqual(self.ask("hi")[0], 200)
+            status = self.finish()
+        self.assertIn("question", status["problem"])
+        self.assertIsNone(status["result"])
+        self.assertEqual([x["text"].split("\n")[1][:4] for x in self.runs()], ["LONG", "hi<t"])
+        self.assertEqual(self.runs()[-1]["try"], {"cap": 0, "read_cap": 0, "guess": -1, "debug": 0})
+        self.assertIn("stop", [x.get("cmd") for x in self.told()])
+        self.assertEqual(self.lines, [])
+
+    def test_time_runs_out_after_the_first_round(self):
+        halfway = len(coretest.order()) // 2
+        real = self.app.coretest._ask
+        count = []
+
+        def ask(*args):
+            count.append(1)
+            if len(count) > halfway + 1:            # the first one only loads the model
+                self.app.coretest.halt = coretest.TOO_LONG
+                return None
+            return real(*args)
+
+        with mock.patch.object(self.app.coretest, "_ask", ask):
+            self.app.start_cores()
+            status = self.finish()
+        self.assertIn("too long", status["problem"])
+        self.assertEqual(status["result"]["read"][3]["rate"], 100.0)
+
+    def test_failure_and_time_limit(self):
+        with mock.patch.object(coretest, "WRITE_PROMPT", "FAIL"):
+            self.app.start_cores()
+            self.assertIn("failed", self.finish()["problem"])
+        with mock.patch.object(coretest, "WRITE_PROMPT", "LONG"), mock.patch.object(coretest, "LOAD_LIMIT", 0.3):
+            self.app.start_cores()
+            self.assertIn("too long", self.finish()["problem"])
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.assertEqual(self.told()[-1]["try"], {"cap": 0, "read_cap": 0, "guess": -1, "debug": 0})
+
+
+class OldThreadsTest(unittest.TestCase):
+    """The setting "threads" of 0.2.1 becomes both core settings."""
+
+    def settings(self, options, saved=None):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        for name, value in (("options.json", options), ("settings.json", saved)):
+            if value is not None:
+                with open(os.path.join(folder, name), "w") as f:
+                    json.dump(value, f)
+        s = state.Settings(folder)
+        s.take_over()
+        got = s.get()
+        return s, (got["read_cores"], got["write_cores"], got["reserve_mb"])
+
+    def test_taken_over_once(self):
+        old = {"idle_minutes": 10, "reserve_mb": 700, "threads": 0, "context": 8192}
+        new = {"idle_minutes": 10, "reserve_mb": 700, "context": 8192, "read_cores": 0, "write_cores": 0}
+        # chosen on the dashboard of 0.2.1
+        s, got = self.settings(new, {"options": old, "values": dict(old, threads=3, reserve_mb=900)})
+        self.assertEqual(got, (3, 3, 900))
+        s.set({"write_cores": 0})
+        s.take_over()                                       # not a second time
+        self.assertEqual((s.get()["read_cores"], s.get()["write_cores"]), (3, 0))
+        # set on the configuration page, which may still hold the old name
+        self.assertEqual(self.settings({"threads": 4})[1], (4, 4, 700))
+        self.assertEqual(self.settings(new, {"options": old, "values": old})[1], (0, 0, 700))
+
+
+class DebugLineTest(unittest.TestCase):
+    """The switch and the shape of the lines, without an engine."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.now, self.option, self.out = 1000.0, False, []
+
+    def debug(self):
+        return debuglog.Debug(self.dir, lambda: self.option, lambda: {"cores": 4}, lambda: self.now,
+                              self.out.append)
+
+    def test_only_the_engines_labels(self):
+        with open(os.path.join(os.path.dirname(HERE), "small_moe", "engine", "engine.c"), encoding="utf-8") as f:
+            source = f.read()
+        for name in debuglog.LABELS:
+            self.assertIn('"%s"' % name, source)
+        self.assertEqual(debuglog.numbers_only({"phase": "read", "ms": [1, "kitchen"], "what": "write "}),
+                         ({"phase": "read", "ms": [1]}, 2))
+
+    def test_switch_and_24_hours(self):
+        d = self.debug()
+        d.line("x", 1, {"a": 1})
+        self.assertEqual((d.on(), self.out), (False, []))
+        d.set(True)
+        self.assertEqual(self.out, ['debug start {"cores":4}'])
+        self.now += 23 * 3600
+        self.assertEqual(self.debug().status(), {"on": True, "left_s": 3600})   # kept over a restart
+        self.now += 3600
+        self.assertFalse(d.on())
+        self.assertEqual(self.out[-1], 'debug off {"after_h":24}')
+        self.option = True                      # the configuration page
+        self.assertTrue(d.on())
+        self.now += 24 * 3600
+        self.assertFalse(self.debug().on())     # off stays off, although the page still says on
+        d = self.debug()
+        d.set(True)
+        self.assertTrue(d.on())
+
+    def test_only_numbers_and_short_lines(self):
+        value = {"a": [1.5, None, True], "text": "secret", "Name": 1, "deep": {"word": ["x", 2]},
+                 "long": list(range(100000, 100200)), "nan": float("nan"),
+                 "many": {"k%d" % i: i for i in range(100)},
+                 "rows": [{"passes": i, "mean_ms": 12.5} for i in range(40)]}
+        d = self.debug()
+        d.set(True)
+        del self.out[:]
+        d.line("parts", 77, value)
+        self.assertTrue(all(len(x) < debuglog.LINE + 1 and x.startswith('debug ') and '"id":77' in x
+                            for x in self.out))
+        self.assertNotIn("secret", "".join(self.out))
+        self.assertEqual(self.out[-1], 'debug dropped {"id":77,"values":4}')
+        got = {}
+        for text in self.out[:-1]:
+            got.update(json.loads(text.split(" ", 2)[2]))
+        whole = [x for k in sorted((k for k in got if k.startswith("long@")), key=lambda k: int(k[5:]))
+                 for x in got[k]]
+        self.assertEqual(whole, value["long"])
+        self.assertEqual((got["many.k99"], got["rows.39"]["passes"], got["a"]), (99, 39, [1.5, None, True]))
+        d.line("Bad kind", 1, {"a": 1})
+        self.assertNotIn("Bad", "".join(self.out))
+
+    def test_missing_proc_files_do_no_harm(self):
+        system = debuglog.System(self.dir)      # an empty folder instead of /
+        sampler = debuglog.Sampler(123, system, every=0.01)
+        time.sleep(0.05)
+        self.assertEqual(list(sampler.stop()), ["s"])
+
+    def test_system_numbers(self):
+        sampler = debuglog.Sampler(os.getpid(), debuglog.System(), lambda: 5 * 10 ** 6, every=0.02)
+        end = time.thread_time() + 0.3          # processor time, however busy the machine is
+        while time.thread_time() < end:
+            pass
+        got = sampler.stop()
+        self.assertEqual(len(got["core_engine_pct"]), os.cpu_count())
+        self.assertGreater(sum(got["core_engine_pct"]) / 100 * got["s"], 0.15)     # seconds of work
+        self.assertEqual((got["model_mb_before"], got["model_mb_after"]), (5, 5))
+        self.assertEqual(debuglog.numbers_only(got)[1], 0)
+
+
+class DebugAppTest(EngineBase):
+    SENTENCE = "Zebrafish quietly juggle porcelain teapots"
+
+    def setUp(self):
+        super().setUp()
+        self.wait(lambda: self.app.engine.status()["state"] == "ready")
+        self.out = []
+        self.app.debug.out = self.out.append
+
+    def talk(self):
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(self.ask(self.SENTENCE)[0], 200)
+            self.wait(lambda: self.app.log and not self.app.engine.busy)
+        return self.out + [" ".join(map(str, c.args)) for c in printed.call_args_list]
+
+    def test_off_no_lines_and_no_sampler(self):
+        with mock.patch.object(debuglog, "Sampler") as sampler:
+            text = self.talk()
+        self.assertFalse(sampler.called)
+        self.assertFalse([x for x in text if x.startswith("debug")])
+        self.assertEqual(self.told()[-1]["try"]["debug"], 0)
+
+    def test_on_lines_without_any_word_of_the_chat(self):
+        port = self.server(server.Dashboard)
+        self.assertEqual(self.request(port, "/api/debug", {"on": "yes"}, {"X-Small-Moe": "1"})[0], 400)
+        self.assertEqual(self.request(port, "/api/debug", {"on": True}, {"X-Small-Moe": "1"})[0], 200)
+        text = self.talk()
+        self.assertEqual(self.told()[-1]["try"]["debug"], 1)
+        kinds = {x.split()[1] for x in text if x.startswith("debug")}
+        self.assertTrue(kinds >= {"start", "system", "layers", "pass", "parts", "dropped"}, kinds)
+        self.assertTrue(all(len(x) <= 300 for x in text if x.startswith("debug")))
+        everything = " ".join(text).lower()
+        for word in self.SENTENCE.lower().split() + ["hello", "there", "secret"]:
+            self.assertNotIn(word, everything)
+
+    def test_core_test_writes_its_lines_and_restart_is_noted(self):
+        self.app.set_debug(True)
+        self.app.start_cores()
+        self.wait(lambda: not self.app.coretest.running)
+        self.assertGreater(len([x for x in self.out if x.startswith("debug pass")]), 18)
+        self.assertEqual(len(self.app.log), 0)
+        first = self.app.engine.pid()
+        os.kill(first, 9)
+        self.wait(lambda: self.app.engine.pid() not in (None, first))
+        self.assertIn('debug restart {"code":-9}', self.out)
+
+
+class ModelFileTest(unittest.TestCase):
+    def test_magic_and_head_match_model_h(self):
+        header = os.path.join(HERE, "..", "small_moe", "engine", "model.h")
+        with open(header) as f:
+            self.assertIn('"%s"' % model.MAGIC.rstrip(b"\0").decode(), f.read())
+        self.assertEqual((model.HEAD.size, model.TENSOR.size), (136, 80))
+
+
+class CostTest(unittest.TestCase):
+    """The arithmetic of the cost, with two examples worked out by hand."""
+
+    def settings(self, **more):
+        return dict(state.DEFAULTS, **more)
+
+    def test_only_electricity(self):
+        # 5 W at 0.40 a kWh: 0.005 kW x 0.40 = 0.002 an hour; two hours of work = 0.004
+        s = self.settings(power_price=0.40)
+        got = cost.money(s, 7200)
+        self.assertAlmostEqual(got["power"], 0.004, 15)
+        self.assertEqual((got["wear"], got["both"]), (0, got["power"]))
+        # 10 words a second written: a million words are 100000 s = 0.002 x 100000 / 3600 = 0.0555...
+        self.assertAlmostEqual(cost.money(s, 10 ** 6 / 10)["both"], 1 / 18, 15)
+
+    def test_electricity_and_wear(self):
+        # 10 W at 0.36 a kWh = 0.0036 an hour = 0.000001 a second.
+        # 157.788 for 5 years of 157788000 s = 0.000001 a second too.
+        s = self.settings(power_price=0.36, power_watts=10, device_price=157.788, device_years=5)
+        got = cost.money(s, 1000)
+        for key, value in (("power", 0.001), ("wear", 0.001), ("both", 0.002)):
+            self.assertAlmostEqual(got[key], value, 15)
+        # 100 words a second read: a million words are 10000 s = 0.02; one word 0.00000002
+        self.assertAlmostEqual(cost.money(s, 10 ** 6 / 100)["both"], 0.02, 15)
+        self.assertEqual(cost.plain(cost.word_price(s, 100)), "0.00000002")
+
+    def test_speeds_and_texts(self):
+        log = [{"read": 200, "read_s": 2, "written": 10, "write_s": 1},
+               {"read": 49, "read_s": 49, "written": 30, "write_s": 3},      # too short to count for reading
+               {"read": 100, "read_s": 0, "written": 0, "write_s": 0}]
+        self.assertEqual(cost.speeds(log), (100, 10))
+        self.assertEqual(cost.speeds(log[1:]), (None, 10))
+        self.assertEqual(cost.word_price(self.settings(), 100), 0)          # no price filled in
+        self.assertEqual(cost.word_price(self.settings(device_price=80), None), 0)
+        self.assertEqual([cost.plain(v) for v in (0, 4.2e-11, 0.0004, 3.0)],
+                         ["0", "0.000000000042", "0.0004", "3"])
+        self.assertEqual(cost.summary(self.settings(), log, cost.new_total(5)),
+                         {"filled": False, "currency": "€", "since": 5, "answers": 0, "hours": 0})
+
+    def test_settings_values(self):
+        good = {"power_price": 0.25, "power_watts": 0, "device_price": 5000, "device_years": 0.5, "currency": "Fr."}
+        self.assertEqual(state.clean_settings(dict(good, currency="CHF")), dict(good, currency="CHF"))
+        for key in cost.LIMITS:
+            for bad in (float("nan"), float("inf"), True, False, "1", None, -1, 10 ** 30):
+                self.assertEqual(state.clean_settings({key: bad}), {}, (key, bad))
+        for text in ("€", "EUR", "$", "kr", "﷼"):
+            self.assertTrue(cost.good_currency(text), text)
+        for text in ("", "EURO", "<b>", "1", " €", 5, None):
+            self.assertFalse(cost.good_currency(text), text)
+
+    def test_old_request_file_and_totals(self):
+        old = [{"t": 100, "read": 60, "written": 5, "read_s": 1.5, "write_s": 0.5},
+               {"t": 200, "read": 10, "written": 7, "read_s": 0.5, "write_s": 1}]
+        entries, total = cost.load(old, 999)
+        self.assertEqual(entries, old)
+        self.assertEqual(total, {"read_s": 2, "write_s": 1.5, "words": 82, "answers": 2, "since": 100})
+        kept = {"read_s": 9, "write_s": 8, "words": 7, "answers": 6, "since": 5}
+        self.assertEqual(cost.load({"log": old[1:], "total": kept}, 999), (old[1:], kept))
+        for broken in (None, "x", {}, {"log": 3, "total": {"read_s": float("nan")}}, []):
+            self.assertEqual(cost.load(broken, 999), ([], cost.new_total(999)))
+
+    def test_settings_of_an_older_version_stay(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder)
+        with open(os.path.join(folder, "settings.json"), "w") as f:
+            json.dump({"options": {"reserve_mb": 700}, "values": {"reserve_mb": 900}}, f)
+        with open(os.path.join(folder, "options.json"), "w") as f:     # the new options, at their defaults
+            json.dump(state.DEFAULTS, f)
+        self.assertEqual(state.Settings(folder).get()["reserve_mb"], 900)
+        with open(os.path.join(folder, "options.json"), "w") as f:
+            json.dump(dict(state.DEFAULTS, power_price=0.3), f)        # the configuration page wins
+        self.assertEqual(state.Settings(folder).get()["reserve_mb"], 700)
+
+
+class CostAppTest(EngineBase):
+    PAGE = {"X-Small-Moe": "1"}
+
+    def saved(self):
+        with open(os.path.join(self.dir, "requests.json")) as f:
+            return json.load(f)
+
+    def answered(self, count, **more):
+        status, data = self.ask("hi", **more)
+        self.assertEqual(status, 200, data)
+        self.wait(lambda: self.app.total["answers"] == count and not self.app.engine.busy)
+        return data
+
+    def test_no_price(self):
+        self.assertNotIn("cost", json.loads(self.answered(1))["usage"])
+        about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
+        self.assertEqual(about["pricing"], {"prompt": "0", "completion": "0", "input_cache_read": "0"})
+        self.assertFalse(self.app.state()["cost"]["filled"])
+
+    def test_prices_usage_log_and_reset(self):
+        port = self.server(server.Dashboard)
+        for bad in ({"power_price": "0,3"}, {"power_price": True}, {"power_price": float("nan")},
+                    {"device_years": 0}, {"currency": "EURO"}):
+            status, data = self.request(port, "/api/settings", bad, self.PAGE)
+            self.assertEqual(status, 400, bad)
+            self.assertIn("currency", data)
+        new = {"power_price": 0.36, "power_watts": 10, "device_price": 157.788, "currency": "kr"}
+        self.assertEqual(self.request(port, "/api/settings", new, self.PAGE)[0], 200)
+        with mock.patch("builtins.print") as printed:
+            usage = json.loads(self.answered(1))["usage"]
+        line = [c.args[0] for c in printed.call_args_list if str(c.args[0]).startswith("answer ")][0]
+        entry = self.app.log[-1]
+        seconds = entry["read_s"] + entry["write_s"]
+        self.assertGreater(seconds, 0)
+        for value in (usage["cost"], json.loads(line[7:])["cost"]):
+            self.assertAlmostEqual(value, seconds * 2e-6, 12)
+        chunks = self.answered(2, stream=True, stream_options={"include_usage": True})
+        self.assertIn('"cost": ', chunks)
+        price = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]["pricing"]
+        self.assertEqual(price["input_cache_read"], "0")
+        self.assertRegex(price["completion"], r"^0(\.\d+)?$")
+        money = json.loads(self.request(port, "/api/state", None)[1])["cost"]
+        self.assertEqual((money["currency"], money["answers"]), ("kr", 2))
+        self.assertAlmostEqual(money["total"]["both"], 2 * seconds * 2e-6, 12)
+        saved = self.saved()
+        self.assertEqual((len(saved["log"]), saved["total"]["answers"]), (2, 2))
+        self.assertEqual(state.App(self.dir, sme=FAKE, files={D: self.files}).total, saved["total"])  # after a restart
+        self.assertEqual(self.request(port, "/api/cost/reset", {}, {})[0], 403)
+        self.assertEqual(self.request(port, "/api/cost/reset", {}, self.PAGE)[0], 200)
+        self.assertEqual((self.app.total["answers"], self.app.total["write_s"], len(self.app.log)), (0, 0, 2))
+        self.assertEqual(self.saved()["total"]["answers"], 0)
+
+    def test_core_test_is_not_counted(self):
+        job = mock.Mock(source="test")
+        self.app._log(job, {"n": 5, "write_s": 3})
+        self.assertEqual((self.app.total["answers"], len(self.app.log)), (0, 0))
+
+
+class ModelsTest(EngineBase):
+    """Two models: the default one is on the card, the Mobile one is on a server."""
+    PAGE = {"X-Small-Moe": "1"}
+
+    def more(self):
+        Fake.sha, Fake.cut, Fake.ranges = None, 0, []
+        self.web = serve(ThreadingHTTPServer(("127.0.0.1", 0), Fake))
+        usage = namedtuple("u", "total used free")
+        patch = mock.patch.object(shutil, "disk_usage", return_value=usage(0, 0, 100 * GB))
+        self.disk = patch.start()
+        self.addCleanup(patch.stop)
+        return {"host": "http://127.0.0.1:%d" % self.web.server_port}
+
+    def more_files(self):
+        return {MOBILE: (("e/f", STORED, len(PHONE), "model.safetensors"), self.files[1])}
+
+    def setUp(self):
+        super().setUp()
+        self.wait(lambda: self.app.engine.status()["state"] == "ready")
+        self.port = self.server(server.Dashboard)
+
+    def tearDown(self):
+        super().tearDown()
+        self.web.shutdown()
+        self.web.server_close()
+
+    def post(self, path, body):
+        status, data = self.request(self.port, path, body, self.PAGE)
+        return status, json.loads(data)
+
+    def tick_until(self, ready):
+        def look():
+            self.app.tick()
+            return ready()
+        self.wait(look)
+
+    def models(self):
+        m = json.loads(self.request(self.port, "/api/state", None)[1])["models"]
+        return dict(m["all"], wanted=m["wanted"], active=m["active"], problem=m["problem"])
+
+    def runs(self, name):
+        args = self.app.engine.args
+        return bool(args) and args[2].endswith(name) and os.path.exists(args[2] + ".log")
+
+    def use_mobile(self):
+        self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
+        self.tick_until(lambda: self.runs(MOBILE + ".sme"))
+
+    def test_existing_install_downloads_nothing(self):
+        for _ in range(3):
+            self.app.tick()
+        m = self.models()
+        self.assertEqual((m["wanted"], m["active"], m[D]["ready"]), (D, D, True))
+        self.assertEqual((m[MOBILE]["missing"], m[MOBILE]["on_card"], m[MOBILE]["downloaded"]),
+                         (len(PHONE), 0, False))
+        self.assertEqual(Fake.ranges, [])
+        # the choice alone, as from the configuration page, downloads nothing either
+        with open(os.path.join(self.dir, "options.json"), "w") as f:
+            json.dump({"model": MOBILE}, f)
+        for _ in range(3):
+            self.app.tick()
+        self.assertEqual((self.models()["wanted"], self.models()["active"], Fake.ranges), (MOBILE, D, []))
+        self.assertTrue(self.app.command()[2].endswith("gemma.sme"))
+
+    def test_switch_and_back(self):
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.wait(lambda: len(self.app.log) == 1)
+        stamp = self.app._stamp()
+        self.app.coretest.result = {"made": "for the normal model"}
+        self.use_mobile()
+        self.assertEqual(Fake.ranges, [None])          # the phone file only: the helper is there
+        m = self.models()
+        self.assertEqual((m["active"], m[MOBILE]["ready"], m[MOBILE]["on_card"] > len(PHONE)),
+                         (MOBILE, True, True))
+        self.assertIsNone(self.app.coretest.result)
+        self.assertEqual((stamp[-1], self.app._stamp()[-1]), (D, MOBILE))
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(self.ask("hi")[0], 200)
+            self.wait(lambda: len(self.app.log) == 2 and not self.app.engine.busy)
+        self.assertEqual([e["model"] for e in self.app.log], [D, MOBILE])
+        line = [c.args[0] for c in printed.call_args_list if str(c.args[0]).startswith("answer ")][0]
+        self.assertEqual(json.loads(line[7:])["model"], MOBILE)
+        self.assertEqual(debuglog.numbers_only(self.app.debug_start())[0]["model"], MOBILE)
+        # back: both are on the card, so it is at once
+        self.assertEqual(self.post("/api/model/use", {"model": D})[0], 200)
+        self.tick_until(lambda: self.app.engine.args[2].endswith("gemma.sme"))
+        self.assertEqual(Fake.ranges, [None])
+
+    def test_speeds_and_prices_of_the_model_in_use(self):
+        self.use_mobile()
+        self.app.settings.set({"power_price": 0.36})
+        entry = {"t": 1, "read": 100, "read_s": 1, "written": 10, "write_s": 1}
+        self.app.log.clear()
+        self.app.log.extend([dict(entry), dict(entry, model=MOBILE, written=20)])
+        watts = 5 / 1000 / 3600 * 0.36
+        self.assertEqual(self.app.word_prices()[1], cost.plain(watts / 20))
+        got = json.loads(self.request(self.port, "/api/state", None)[1])["cost"]
+        self.assertAlmostEqual(got["write"]["both"], 10 ** 6 / 20 * watts, 12)
+        self.assertEqual(self.post("/api/model/use", {"model": D})[0], 200)
+        self.assertEqual(self.app.word_prices()[1], cost.plain(watts / 10))
+
+    def test_failed_conversion_keeps_the_present_model(self):
+        with mock.patch.dict(os.environ, FAKE_CONVERT_FAIL="1"):
+            self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
+            self.tick_until(lambda: self.app.converters[MOBILE].error)
+        s = json.loads(self.request(self.port, "/api/state", None)[1])
+        self.assertIn("no luck", s["model"]["convert"]["error"])
+        self.assertEqual((s["models"]["active"], s["engine"]["state"]), (D, "ready"))
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.assertEqual(self.post("/api/convert/start", {})[0], 200)
+        self.tick_until(lambda: self.runs(MOBILE + ".sme"))
+
+    def test_failed_download_keeps_the_present_model(self):
+        Fake.sha = "0" * 64
+        self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
+        self.tick_until(lambda: self.app.downloader.state == "error")
+        s = json.loads(self.request(self.port, "/api/state", None)[1])
+        self.assertIn("damaged", s["model"]["download"]["error"])
+        self.assertEqual((s["models"]["active"], s["models"]["wanted"]), (D, MOBILE))
+        self.assertEqual(self.ask("hi")[0], 200)
+
+    def test_not_enough_space(self):
+        self.disk.return_value = namedtuple("u", "total used free")(0, 0, 500 * 10 ** 6)
+        status, data = self.post("/api/model/use", {"model": MOBILE})
+        self.assertEqual(status, 400)
+        self.assertIn("1.3 GB is missing", data["error"])
+        self.assertGreater(self.models()[MOBILE]["short"], 10 ** 9)
+        self.assertEqual((self.models()["wanted"], Fake.ranges), (D, []))
+        for bad in ({}, {"model": "x"}, {"model": 1}):
+            self.assertEqual(self.post("/api/model/use", bad)[0], 400, bad)
+            self.assertEqual(self.post("/api/model/remove", bad)[0], 400, bad)
+
+    def test_remove_from_the_card(self):
+        status, data = self.post("/api/model/remove", {"model": D})
+        self.assertEqual(status, 400)
+        self.assertIn("in use", data["error"])
+        self.use_mobile()
+        self.assertEqual(self.post("/api/model/remove", {"model": MOBILE})[0], 400)
+        freed = self.models()[D]["on_card"]
+        self.assertEqual(freed, sum(os.path.getsize(os.path.join(self.dir, "model", n))
+                                    for n in (download.GGUF, "gemma.sme")))
+        self.assertEqual(self.post("/api/model/remove", {"model": D})[0], 200)
+        left = os.listdir(os.path.join(self.dir, "model"))
+        self.assertIn(download.HELPER, left)
+        self.assertNotIn(download.GGUF, left)
+        self.assertNotIn("gemma.sme", left)
+        m = self.models()
+        self.assertEqual((m["active"], m[MOBILE]["ready"], m[D]["on_card"]), (MOBILE, True, 0))
+        self.assertEqual(m[D]["missing"], self.files[0][2])
+        # word lists are built from the helper now
+        self.assertEqual(self.app.gguf(), os.path.join(self.dir, "model", download.HELPER))
+        with open(os.path.join(self.dir, "model", "model.json")) as f:
+            self.assertIn(STORED, json.load(f))
+
+    def test_remove_the_chosen_model_that_is_not_ready(self):
+        with mock.patch.dict(os.environ, FAKE_CONVERT_FAIL="1"):
+            self.post("/api/model/use", {"model": MOBILE})
+            self.tick_until(lambda: self.app.converters[MOBILE].error)
+        self.assertEqual(self.post("/api/model/remove", {"model": MOBILE})[0], 200)
+        self.assertEqual((self.models()["wanted"], self.models()[MOBILE]["on_card"]), (D, 0))
+
+    def test_choice_stays_when_another_option_changes(self):
+        options = os.path.join(self.dir, "options.json")
+
+        def configure(**values):
+            with open(options, "w") as f:
+                json.dump(values, f)
+
+        configure(model=D, reserve_mb=700)
+        self.app.settings.set({"model": MOBILE})
+        configure(model=D, reserve_mb=800)
+        self.assertEqual(self.app.wanted(), MOBILE)
+        self.app.settings.set({"reserve_mb": 900})
+        self.assertEqual(self.app.wanted(), MOBILE)
+        configure(model=MOBILE, reserve_mb=800)
+        self.assertEqual(self.app.wanted(), MOBILE)
+        self.app.settings.set({"model": D})
+        self.assertEqual(self.app.wanted(), D)
+        configure(model=D, reserve_mb=800)          # the configuration page changed it
+        self.assertEqual(self.app.wanted(), D)
+
+    def test_delete_all(self):
+        self.use_mobile()
+        self.assertEqual(self.post("/api/model/delete", {})[0], 200)
+        left = os.listdir(os.path.join(self.dir, "model"))
+        self.assertFalse([n for n in left if not n.endswith(".log")], left)
+
+    def test_back_after_three_failed_starts(self):
+        crash = MOBILE + ".sme"
+        with mock.patch.dict(os.environ, FAKE_CRASH=crash), mock.patch("builtins.print"):
+            self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
+            self.tick_until(lambda: self.app.wanted() == D and self.app.model_problem)
+            self.tick_until(lambda: self.runs("gemma.sme") and self.app.engine.status()["state"] == "ready")
+        m = self.models()
+        self.assertEqual((m["wanted"], m["active"], m[MOBILE]["ready"]), (D, D, True))
+        for part in ("Gemma 4 E2B Mobile", "3 times", "Gemma 4 E2B (4-bit)", "code 4"):
+            self.assertIn(part, m["problem"])
+        self.assertEqual(self.ask("hi")[0], 200)
+        # choosing again clears the message and tries again
+        self.use_mobile()
+        self.assertEqual((self.models()["problem"], self.models()["active"]), ("", MOBILE))
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.assertIsNone(self.app._previous)          # it answered: the change is good
+
+    def test_later_crashes_do_not_change_the_model(self):
+        self.use_mobile()
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.wait(lambda: self.app.log and not self.app.engine.busy)
+        self.app.engine.fails = 5
+        self.app.tick()
+        self.assertEqual((self.app.wanted(), self.app.model_problem), (MOBILE, ""))
+
+    def test_one_more_entry_in_the_table(self):
+        third = dict(catalog.MODELS[MOBILE], name="Third", stored="third.safetensors", prepared="third.sme")
+        with mock.patch.dict(catalog.MODELS, {"third": third}):
+            app = state.App(self.dir, sme=FAKE, files={D: self.files, "third": (
+                ("e/f", "third.safetensors", len(PHONE), "model.safetensors"), self.files[1])})
+            self.assertEqual(list(app.models_status()["all"]), [D, MOBILE, "third"])
+            with open(os.path.join(app.folder, "third.safetensors"), "wb") as f:
+                f.write(PHONE)
+            self.assertEqual(app.models_status()["all"]["third"]["on_card"], len(PHONE))
+            app.remove_model("third")
+            self.assertFalse(os.path.exists(os.path.join(app.folder, "third.safetensors")))
+            self.assertTrue(os.path.exists(os.path.join(app.folder, download.HELPER)))
+
+    def test_table_config_and_docs_agree(self):
+        root = os.path.join(HERE, "..")
+        with open(os.path.join(root, "small_moe", "config.yaml")) as f:
+            config = f.read()
+        self.assertIn("model: list(%s)" % "|".join(catalog.MODELS), config)
+        self.assertIn("  model: %s\n" % catalog.DEFAULT, config)
+        for doc in ("README.md", os.path.join("small_moe", "DOCS.md")):
+            with open(os.path.join(root, doc), encoding="utf-8") as f:
+                text = f.read()
+            for m in catalog.MODELS.values():
+                self.assertIn(m["link"], text)
+                self.assertIn(m["name"].split(" (")[0], text)
+
+    def test_word_table_is_read_once(self):
+        words = self.app.wordlists
+        gguf_vocab(os.path.join(self.app.folder, download.HELPER), VOCAB, TYPES)
+        with mock.patch.object(state.download.Downloader, "complete", return_value=True), \
+                mock.patch.object(wordlist, "read_vocab", wraps=wordlist.read_vocab) as read:
+            self.wait(lambda: words.status()["scripts"])
+            found = words.status()
+            self.assertEqual((found["total"], found["scripts"][0]["id"]), (len(VOCAB), "latin"))
+            again = wordlists.Wordlists(words.folder, words.gguf, vocabulary=words.vocabulary)
+            self.assertEqual(again.status()["scripts"], found["scripts"])
+            self.assertEqual(read.call_count, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

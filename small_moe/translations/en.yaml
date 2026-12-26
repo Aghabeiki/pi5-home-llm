@@ -1,0 +1,45 @@
+configuration:
+  idle_minutes:
+    name: Quiet after (minutes)
+    description: Without requests for this long, the model's memory is given back, but only if the free room is less than twice "Memory left free".
+  reserve_mb:
+    name: Memory left free (MB)
+    description: Below this much free room, the model's memory is given back between requests.
+  read_cores:
+    name: Cores for reading
+    description: 1 to 4, or 0 for automatic.
+  write_cores:
+    name: Cores for writing
+    description: 1 to 4, or 0 for automatic.
+  context:
+    name: Longest chat (words)
+    description: How much text the engine can keep in mind. More needs more memory.
+  keep_tool_list:
+    name: Keep the tool list
+    description: Saves what the model read of a long tool list, so that it need not read it again.
+  debug_log:
+    name: Debug log
+    description: Writes many numbers about speed and memory to the log page, never text. Turns itself off after 24 hours.
+  power_price:
+    name: Price of 1 kWh
+    description: For the cost of the answers. 0 = not filled in.
+  power_watts:
+    name: Extra watts while the model works
+    description: A guess is 5. A smart plug tells you, watts while it answers minus watts at rest.
+  device_price:
+    name: Price of the Pi
+    description: With card and power supply, for the wear in the cost of the answers. 0 = not filled in.
+  device_years:
+    name: Years the Pi should last
+    description: The price of the Pi is spread over this time.
+  currency:
+    name: Currency
+    description: Up to 3 letters or a sign. Only shown, nothing is converted.
+  model:
+    name: Model
+    description: Which model answers. A model that is not on the card is downloaded only after a click on the dashboard.
+  short_answer:
+    name: Short answer after a home command
+    description: What the app answers if the model writes nothing after an action that worked. Empty means only what the model writes.
+network:
+  8080/tcp: OpenAI-style chat API, no key (empty = not published)

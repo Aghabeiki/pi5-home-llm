@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.o
+small_moe/engine/pibench
+small_moe/engine/kcheck
+*.gguf
+*.part
+*.sme
+small_moe/engine/sme
+*.safetensors

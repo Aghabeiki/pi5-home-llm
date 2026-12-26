@@ -1,0 +1,689 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const gb = (b) => (b / 1e9).toFixed(2) + " GB";
+const gb1 = (b) => (b / 1e9).toFixed(1) + " GB";
+const NAMES = {
+  ok: "OK", working: "OK", quiet: "Quiet", pressure: "Low", danger: "Very low",
+};
+const ENGINE = {
+  no_model: "No model", converting: "Preparing", starting: "Starting", ready: "Ready", busy: "Answering",
+  quiet: "Quiet", restarting: "Restarting",
+};
+let data = null;
+let formLoaded = false;
+let messages = [];
+let answering = false;
+let halt = null;        // stops the running answer
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function table(head, rows) {
+  const t = el("table");
+  for (const [i, row] of [head, ...rows].entries()) {
+    const tr = el("tr");
+    for (const v of row) tr.append(el(i ? "td" : "th", v === undefined || v === null ? "–" : String(v)));
+    t.append(tr);
+  }
+  const wrap = el("div", undefined, "scroll");
+  wrap.append(t);
+  return wrap;
+}
+
+function showProblem(text) {
+  $("problem").hidden = !text;
+  $("problem").textContent = text || "";
+}
+
+// onProblem(text): shows an error next to the button instead of at the top of the page
+async function post(path, body, onProblem = showProblem) {
+  try {
+    const r = await fetch(path, {
+      method: "POST",
+      headers: { "X-Small-Moe": "1", "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    const answer = await r.json();
+    if (!r.ok) throw new Error(answer.error || r.status);
+    await refresh();
+    return answer;
+  } catch (e) {
+    onProblem("That did not work: " + e.message);
+    return null;
+  }
+}
+
+function drawTiles(d) {
+  const m = d.memory, p = d.pi;
+  $("version").textContent = d.version;
+  $("demo").hidden = !d.demo;
+  $("t-engine").textContent = ENGINE[d.engine.state] || d.engine.state;
+  $("t-state").textContent = NAMES[m.state] || m.state;
+  $("t-room").textContent = gb(m.room);
+  $("t-model").textContent = gb(m.model_resident);
+  const clock = p.mhz === null ? "" : " · " + p.mhz + " MHz";
+  $("t-temp").textContent = (p.temp_c === null ? "–" : p.temp_c.toFixed(1) + " °C") + clock;
+  drawSpeed(d.requests.filter((r) => !d.models || (r.model || d.models.default) === d.models.active));
+  $("ha").hidden = !d.api_host;
+  $("api-url").textContent = d.api_host ? "http://" + d.api_host + ":8080/v1" : "";
+  const parts = [p.model, p.cores + " cores"];
+  parts.push("load " + p.load);
+  if (p.throttled) parts.push("slowed down by heat or weak power (code " + p.throttled.toString(16) + ")");
+  $("pi").textContent = parts.join(" · ");
+}
+
+// Averages of the last answers; only what was measured.
+function drawSpeed(requests) {
+  const last = requests.slice(0, 10);
+  const sum = (key) => last.reduce((s, r) => s + r[key], 0);
+  const rate = (words, seconds) => (words > 0 && seconds > 0 ? (words / seconds).toFixed(1) + " /s" : "–");
+  $("t-read").textContent = rate(sum("read"), sum("read_s"));
+  $("t-write").textContent = rate(sum("written"), sum("write_s"));
+  const tried = sum("draft_n");
+  $("t-guess").textContent = tried ? Math.round(100 * sum("draft_ok") / tried) + " %" : "–";
+}
+
+function drawMemory(m) {
+  const reserve = Math.max(0, Math.min(m.reserve, m.room));
+  const own = Math.min(m.engine_own, m.total - m.available);
+  const items = [
+    ["k-other", "Other apps", m.total - m.available - own],
+    ["k-kept", "Engine", own],
+    ["k-move", "Model (can be given back)", m.model_resident],
+    ["k-reserve", "Reserve", reserve],
+    ["k-free", "Free", Math.max(0, m.room - reserve)],
+  ];
+  $("bar").replaceChildren(...items.filter((i) => i[2] > 0).map(([cls, name, v]) => {
+    const e = el("div", undefined, cls);
+    e.style.flex = v / m.total + " 1 0";
+    e.title = name + ": " + gb(v);
+    return e;
+  }));
+  $("legend").replaceChildren(...items.map(([cls, name, v]) => {
+    const li = el("li");
+    li.append(el("i", undefined, cls), name + " " + gb(v));
+    return li;
+  }));
+}
+
+let choice = null;          // picked in the list but not confirmed yet
+let removing = null;        // the model whose removal is being asked about
+
+function modelName(id) {
+  const m = data.models;
+  id = id || (m && m.default);
+  return m && m.all[id] ? m.all[id].name : id;
+}
+
+// The list and the rows below it come from the app's table of models.
+function drawChoice(d) {
+  const m = d.models;
+  if (!m) return;
+  const list = $("m-choice"), ids = Object.keys(m.all);
+  if (list.options.length !== ids.length) {
+    list.replaceChildren(...ids.map((id) => {
+      const o = el("option", m.all[id].name);
+      o.value = id;
+      return o;
+    }));
+  }
+  if (choice === m.wanted || !m.all[choice]) choice = null;
+  const picked = choice || m.wanted, info = m.all[picked];
+  list.value = picked;
+  list.disabled = d.demo;
+  $("m-facts").textContent = "Download " + gb1(info.download) + " · on the card " + gb1(info.card)
+    + " · RAM " + gb1(info.ram);
+  $("m-problem").hidden = !m.problem;
+  $("m-problem").textContent = m.problem;
+  let use = m.all[m.active].ready ? "In use: " + m.all[m.active].name + "." : "";
+  if (m.wanted !== m.active) {
+    use += " " + m.all[m.wanted].name + " takes over when it is downloaded and prepared.";
+  }
+  $("m-use").textContent = use.trim();
+  // Ask before anything is switched or downloaded.
+  const ask = picked !== m.active && !info.downloading && !info.preparing && !(info.ready && picked === m.wanted);
+  $("m-ask").hidden = !ask;
+  if (ask) {
+    let text = info.name + " is on the card. It takes over at once.";
+    let button = "Use it";
+    if (!info.downloaded) {
+      text = "This downloads " + gb(info.missing) + ". The card has " + gb(m.free) + " free. "
+        + (info.short ? "That is not enough: " + gb(info.short) + " is missing."
+          : "The present model keeps answering until the new one is ready.");
+      button = "Download " + gb(info.missing);
+    }
+    $("m-ask-text").textContent = text;
+    $("b-get").textContent = button;
+    $("b-get").disabled = d.demo || (!info.downloaded && info.short > 0);
+    $("b-cancel").hidden = picked === m.wanted;
+  }
+  if (removing === m.active || !(m.all[removing] || {}).on_card) removing = null;
+  onChange("others", [m, removing, d.demo], () => drawOthers(m, d.demo));
+}
+
+// "Remove from the card" for every model on the card that is not in use.
+function drawOthers(m, demo) {
+  const button = (text, click) => {
+    const b = el("button", text);
+    b.type = "button";
+    b.addEventListener("click", click);
+    return b;
+  };
+  const out = [];
+  for (const [id, info] of Object.entries(m.all)) {
+    if (id === m.active || !info.on_card) continue;
+    if (id !== removing) {
+      const p = el("p");
+      const b = button("Remove " + info.name + " from the card", () => {
+        removing = id;
+        drawChoice(data);
+      });
+      b.disabled = demo || info.preparing;
+      p.append(b);
+      out.push(p);
+      continue;
+    }
+    const ask = el("div", undefined, "ask"), row = el("p");
+    row.append(button("Remove", async () => {
+      await post("api/model/remove", { model: id });
+      removing = null;
+      drawChoice(data);
+    }), " ", button("Cancel", () => {
+      removing = null;
+      drawChoice(data);
+    }));
+    ask.append(el("p", "Remove the files of " + info.name + "? This frees " + gb(info.on_card)
+      + ". It can be downloaded again."), row);
+    out.push(ask);
+  }
+  $("m-others").replaceChildren(...out);
+}
+
+function drawModel(model, engine, demo) {
+  const d = model.download, c = model.convert;
+  const busy = ["checking", "downloading", "verifying"].includes(d.state);
+  $("m-files").textContent = model.files.map((f) => f.name + " (" + gb(f.size) + ")").join(", ")
+    + " from Hugging Face";
+  $("m-progress").value = model.size ? d.done / model.size : 0;
+  let text = {
+    idle: "Not downloaded.",
+    checking: "Asking the server…",
+    verifying: "Checking a file…",
+    done: "Downloaded and checked.",
+    stopped: "Stopped at " + gb(d.done) + ". Download goes on from there.",
+    error: d.error,
+  }[d.state];
+  if (d.state === "downloading") {
+    text = gb(d.done) + " of " + gb(model.size) + " · " + (d.speed / 1e6).toFixed(1) + " MB/s";
+    if (d.eta_s !== null) text += " · " + Math.ceil(d.eta_s / 60) + " min left";
+  }
+  if (d.state === "done") {
+    if (c.running) text += " Preparing it for the engine, this takes some minutes…";
+    else if (c.ready) text += " Ready for the engine.";
+  }
+  const problem = c.error || engine.error;
+  $("m-engine").hidden = !problem;
+  $("m-engine").textContent = problem;
+  $("m-text").textContent = text;
+  $("m-text").className = d.state === "error" ? "error" : "";
+  $("b-start").disabled = demo || busy || d.state === "done";
+  $("b-stop").disabled = demo || !busy;
+  $("b-convert").hidden = !c.error;
+  $("b-delete").disabled = demo || c.running || d.state === "idle";
+}
+
+function drawKept(k) {
+  $("kept").hidden = !k || !k.on;
+  if (!k || !k.on) return;
+  let text = "Tool list: none kept yet.";
+  if (k.words) {
+    const age = k.age_s < 3600 ? Math.round(k.age_s / 60) + " min" : (k.age_s / 3600).toFixed(1) + " h";
+    text = "Tool list kept: " + k.words + " words (pieces), " + (k.bytes / 1e6).toFixed(0) + " MB, " + age + " old.";
+  }
+  if (k.reading) text += " Reading it now.";
+  if (k.problem) text = k.problem;
+  $("kept").textContent = text;
+}
+
+function drawLayers(shares) {
+  $("x-none").hidden = !!shares;
+  $("x-map").hidden = !shares;
+  if (!shares) return;
+  $("layers").replaceChildren(...shares.map((v, i) => {
+    const where = v >= 0.95 ? "in RAM" : v <= 0.05 ? "on the card" : Math.round(100 * v) + " % in RAM";
+    const li = el("li", String(i + 1), v >= 0.95 ? "k-ram" : v <= 0.05 ? "k-card" : "k-part");
+    li.title = "Layer " + (i + 1) + ": " + where;
+    li.setAttribute("aria-label", li.title);
+    return li;
+  }));
+}
+
+function drawRequests(list) {
+  if (!list.length) {
+    $("requests").replaceChildren(el("p", "No requests yet.", "note"));
+    return;
+  }
+  const rate = (n, s) => (s > 0 && n > 0 ? (n / s).toFixed(1) : "–");
+  $("requests").replaceChildren(table(
+    ["Time", "From", "Model", "Read", "Read/s", "Written", "Written/s", "Guesses right"],
+    list.map((r) => [new Date(r.t * 1000).toLocaleTimeString(), r.from, modelName(r.model), r.read, rate(r.read, r.read_s),
+      r.written, rate(r.written, r.write_s), r.draft_n ? Math.round(100 * r.draft_ok / r.draft_n) + " %" : "–"])));
+}
+
+// Money values are often far below a cent: two figures that count, never an exponent.
+function money(v) {
+  if (!(v > 0)) return "0";
+  return v.toFixed(Math.min(12, Math.max(2, 1 - Math.floor(Math.log10(v)))));
+}
+
+function drawCost(c) {
+  if (!c) return;
+  $("cost-ask").hidden = c.filled;
+  $("cost-shown").hidden = !c.filled;
+  if (!c.filled) return;
+  const since = new Date(c.since * 1000).toLocaleDateString();
+  const row = (name, v) => [name, ...["power", "wear", "both"].map((k) => (v ? money(v[k]) : "–"))];
+  $("cost-table").replaceChildren(table(["In " + c.currency, "Electricity", "Wear", "Together"], [
+    row("1 million words read", c.read), row("1 million words written", c.write),
+    row("Last answer", c.last), row("Everything since " + since, c.total)]));
+  const hours = c.hours < 10 ? c.hours.toFixed(2) : c.hours.toFixed(1);
+  $("cost-note").textContent = c.answers + " answers, " + hours
+    + " hours of work. Only the time the engine works is counted, not the Pi at rest. A word here is a word piece.";
+  $("b-zero").disabled = data.demo;
+}
+
+// One box for every writing system in the word table; Latin is ticked at first.
+function drawScripts(w) {
+  const box = $("scripts");
+  const ticked = new Set([...box.querySelectorAll("input:checked")].map((b) => b.value));
+  const first = !box.querySelector("input");
+  const out = [box.querySelector("legend")];
+  for (const s of w.scripts) {
+    const label = el("label", undefined, "check");
+    const input = el("input");
+    input.type = "checkbox";
+    input.value = s.id;
+    input.checked = first ? s.id === "latin" : ticked.has(s.id);
+    label.append(input, s.name + " (" + s.words.toLocaleString() + ")");
+    out.push(label);
+  }
+  if (!w.scripts.length) out.push(el("p", w.scanning ? "Reading the word table…" : "Shown when a model is downloaded.", "note"));
+  box.replaceChildren(...out);
+}
+
+let listShown, buildProblem = "";
+
+function drawLists(w, chosen) {
+  const select = $("use-list").elements.word_list;
+  // a list that was just put to use is shown, else what the user is choosing now
+  const before = chosen !== listShown ? chosen : select.value || chosen;
+  listShown = chosen;
+  const options = [["all", "All words"], ...w.lists.map((l) => [l.name, l.name + " (" + l.words + " words)"])];
+  select.replaceChildren(...options.map(([value, text]) => {
+    const o = el("option", text);
+    o.value = value;
+    return o;
+  }));
+  select.value = options.some((o) => o[0] === before) ? before : "all";
+  drawScripts(w);
+  $("b-build").disabled = data.demo || w.building || !w.scripts.length;
+  let note = w.building ? "Building…" : w.error;
+  if (!note && w.last) {
+    note = "Done: “" + w.last.name + "” keeps " + w.last.words + " of " + w.total + " words. "
+      + (w.last.name === chosen ? "It is in use now." : "Choose it above to use it.");
+    buildProblem = "";
+  }
+  $("build-note").textContent = buildProblem || note || "";
+}
+
+function rows(results, name, ...keys) {
+  return results.filter((r) => r.test === name && !r.error).map((r) => keys.map((k) => r[k]));
+}
+
+function best(list, value) {
+  return list.reduce((a, b) => (b[value] > a[value] ? b : a));
+}
+
+function drawCores(c) {
+  if (!c) return;
+  const name = (n) => (n ? String(n) : "Auto");
+  $("b-cores").disabled = data.demo || c.running || !["ready", "quiet"].includes(data.engine.state);
+  $("cores-now").textContent = c.running ? "Running: " + c.progress : "";
+  $("cores-problem").hidden = !c.problem;
+  $("cores-problem").textContent = c.problem;
+  const r = c.result, out = [];
+  if (r) {
+    const cell = (x) => x ? x.rate + (x.runs ? " (" + x.runs.join(" / ") + ")" : "") + (x.best ? " ★" : "") : "–";
+    const rows = r.write.map((w) => [name(w.cores), cell(r.read.find((x) => x.cores === w.cores)), cell(w)]);
+    out.push(table(["Cores", "Reading, words/s", "Writing, words/s"], rows));
+    out.push(el("p", "★ fastest. In brackets: the two runs, when they differ by more than 10 %.", "note"));
+    for (const note of r.notes) out.push(el("p", note));
+    out.push(el("p", "“Use these” sets reading to " + name(r.use.read) + " and writing to " + name(r.use.write) + "."));
+  }
+  $("cores-result").replaceChildren(...out);
+  $("b-use").hidden = !r;
+  $("b-use").disabled = data.demo;
+}
+
+function drawDebug(d) {
+  if (!d) return;
+  $("debug-on").checked = d.on;
+  $("debug-on").disabled = data.demo;
+  $("debug-left").textContent = d.on ? "On. Turns itself off in " + Math.ceil(d.left_s / 3600) + " h." : "Off.";
+}
+
+function drawTests(t) {
+  $("b-test").disabled = data.demo || t.running;
+  $("test-now").textContent = t.running ? "Running: " + t.progress : "";
+  const r = t.results, out = [];
+  const add = (title, meaning, head, body) => {
+    if (body.length) out.push(el("h3", title), el("p", meaning, "note"), table(head, body));
+  };
+  for (const e of r.filter((x) => x.error)) out.push(el("p", e.error, "error"));
+  const ram = rows(r, "ram_read", "threads", "gbs");
+  if (ram.length) {
+    add("Memory reading", "Best with " + best(ram, 1)[0] + " core(s). This limits how fast words can be written.",
+      ["Cores", "GB/s"], ram);
+  }
+  for (const [name, bits] of [["write_q4", 4], ["write_q3", 3]]) {
+    const list = rows(r, name, "threads", "gbs", "gmacs");
+    if (list.length) {
+      add("Writing, " + bits + "-bit model", "Best with " + best(list, 2)[0] + " core(s): "
+        + best(list, 2)[2] + " billion multiply-adds a second.", ["Cores", "GB/s", "GMAC/s"], list);
+    }
+  }
+  const tile = rows(r, "tile_q4", "kb", "threads", "gmacs");
+  if (tile.length) {
+    const top = best(tile, 2);
+    add("Reading in tiles", "Pieces of " + top[0] + " KB on " + top[1]
+      + " core(s) were fastest in this test.",
+      ["KB", "Cores", "GMAC/s"], tile);
+  }
+  const pre = rows(r, "prefetch", "bytes", "gbs");
+  if (pre.length) {
+    add("Loading ahead", "Asking for data " + best(pre, 1)[0] + " bytes early was fastest.",
+      ["Bytes ahead", "GB/s"], pre);
+  }
+  const sd = rows(r, "sd_read", "kb", "mbs", "ms", "source");
+  if (sd.length) {
+    add("Card reading", "Getting one piece of " + sd[0][0] + " KB back from the card takes " + sd[0][2]
+      + " ms.", ["KB", "MB/s", "ms", "From"], sd);
+  }
+  $("results").replaceChildren(...out);
+}
+
+function svg(tag, attrs, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function chart(box, points, unit, digits) {
+  const list = points.filter((p) => p[1] !== null);
+  if (list.length < 2) {
+    box.replaceChildren(el("p", "Not enough data yet.", "note"));
+    return;
+  }
+  const W = Math.max(box.clientWidth, 240), H = 140, L = 40, R = 8, T = 8, B = 20;
+  const values = list.map((p) => p[1]);
+  let lo = Math.min(...values), hi = Math.max(...values);
+  const pad = Math.max((hi - lo) * 0.1, unit === "GB" ? 0.1 : 1);
+  lo -= pad;
+  hi += pad;
+  const now = list[list.length - 1][0];
+  const span = Math.max(now - list[0][0], 60);
+  const x = (t) => L + (W - L - R) * (1 - (now - t) / span);
+  const y = (v) => T + (H - T - B) * (hi - v) / (hi - lo);
+  const root = svg("svg", { viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": "Line chart, " + unit });
+  for (const v of [lo, (lo + hi) / 2, hi]) {
+    root.append(svg("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), class: "grid" }),
+      svg("text", { x: L - 6, y: y(v) + 4, "text-anchor": "end" }, v.toFixed(digits)));
+  }
+  root.append(svg("line", { x1: L, x2: W - R, y1: H - B, y2: H - B, class: "axis" }),
+    svg("text", { x: L, y: H - 5 }, Math.round(span / 60) + " min ago"),
+    svg("text", { x: W - R, y: H - 5, "text-anchor": "end" }, "now"),
+    svg("path", { class: "line", d: "M" + list.map((p) => x(p[0]) + " " + y(p[1])).join("L") }));
+  const cross = svg("line", { y1: T, y2: H - B, class: "cross", visibility: "hidden" });
+  const dot = svg("circle", { r: 4, visibility: "hidden" });
+  const label = svg("text", { x: W - R, y: T + 10, "text-anchor": "end" });
+  root.append(cross, dot, label);
+  const show = (e) => {
+    const r = root.getBoundingClientRect();
+    const px = (e.clientX - r.left) * W / r.width;
+    const p = list.reduce((a, b) => (Math.abs(x(b[0]) - px) < Math.abs(x(a[0]) - px) ? b : a));
+    for (const [n, v] of [["x1", x(p[0])], ["x2", x(p[0])]]) cross.setAttribute(n, v);
+    dot.setAttribute("cx", x(p[0]));
+    dot.setAttribute("cy", y(p[1]));
+    cross.setAttribute("visibility", "visible");
+    dot.setAttribute("visibility", "visible");
+    label.textContent = p[1].toFixed(digits) + " " + unit + ", " + Math.round((now - p[0]) / 60) + " min ago";
+  };
+  root.addEventListener("pointermove", show);
+  root.addEventListener("pointerdown", show);
+  box.replaceChildren(root);
+}
+
+function drawHistory(h) {
+  chart($("c-room"), h.map((p) => [p.t, p.room / 1e9]), "GB", 2);
+  chart($("c-temp"), h.map((p) => [p.t, p.temp_c]), "°C", 1);
+  const lines = h.map((p) => [new Date(p.t * 1000).toLocaleTimeString(), (p.room / 1e9).toFixed(2),
+    (p.model_resident / 1e9).toFixed(2), p.temp_c]).reverse();
+  $("h-table").replaceChildren(table(["Time", "Free GB", "Model GB", "°C"], lines));
+}
+
+let drawn = {};
+function onChange(key, value, draw) {
+  // Redraw a part only when its data changed, so hover and scrolling stay.
+  const text = JSON.stringify(value) + window.innerWidth;
+  if (drawn[key] === text) return;
+  drawn[key] = text;
+  draw();
+}
+
+function canChat() {
+  return data && !answering && (data.demo || ["ready", "busy", "quiet"].includes(data.engine.state));
+}
+
+function draw() {
+  const d = data;
+  drawTiles(d);
+  drawMemory(d.memory);
+  drawModel(d.model, d.engine, d.demo);
+  drawChoice(d);
+  drawKept(d.toollist);
+  drawDebug(d.debug);
+  $("b-send").disabled = !canChat();
+  onChange("layers", d.layers, () => drawLayers(d.layers));
+  onChange("cost", [d.cost, d.demo], () => drawCost(d.cost));
+  // Demo times move with the clock; only the values matter there.
+  onChange("requests", d.demo ? d.requests.length : d.requests, () => drawRequests(d.requests));
+  onChange("lists", [d.wordlists, d.demo, d.settings.word_list], () => drawLists(d.wordlists, d.settings.word_list));
+  onChange("cores", [d.cores, d.demo, d.engine.state], () => drawCores(d.cores));
+  onChange("tests", [d.tests, d.demo], () => drawTests(d.tests));
+  onChange("history", d.demo ? d.history.map((p) => p.room) : d.history, () => drawHistory(d.history));
+  if (!formLoaded) {
+    for (const form of [$("settings"), $("use-list")]) {
+      for (const [k, v] of Object.entries(d.settings)) {
+        if (form.elements[k]) form.elements[k].value = v;
+      }
+    }
+    $("build-list").elements.extra.value = d.wordlists.extra;
+    formLoaded = true;
+  }
+}
+
+async function refresh() {
+  try {
+    const r = await fetch("api/state");
+    if (!r.ok) throw new Error(r.status);
+    data = await r.json();
+    showProblem("");
+    draw();
+  } catch (e) {
+    showProblem("No connection to the app (" + e.message + ").");
+  }
+}
+
+function bubble(who, text) {
+  const e = el("p", text, who);
+  e.dir = "auto";
+  $("chat").append(e);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return e;
+}
+
+async function send(question) {
+  answering = true;
+  $("b-send").disabled = true;
+  $("chat-note").textContent = "Reading…";
+  messages.push({ role: "user", content: question });
+  halt = new AbortController();
+  $("b-halt").hidden = false;
+  const mine = messages;
+  bubble("user", question);
+  const out = bubble("model", "");
+  let text = "", error = "", done = false;
+  const take = (line) => {
+    const item = JSON.parse(line);
+    if (item.text !== undefined) text += item.text;
+    if (item.error !== undefined) error = item.error;
+    if (item.done !== undefined) done = true;
+  };
+  try {
+    const r = await fetch("api/chat", {
+      method: "POST",
+      headers: { "X-Small-Moe": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ messages: mine }),
+      signal: halt.signal,
+    });
+    if (!r.ok) throw new Error((await r.json()).error || r.status);
+    const reader = r.body.getReader(), decoder = new TextDecoder();
+    let rest = "";
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      const lines = (rest + decoder.decode(part.value, { stream: true })).split("\n");
+      rest = lines.pop();
+      lines.forEach(take);
+      out.textContent = text;
+      if (text) $("chat-note").textContent = "";
+      $("chat").scrollTop = $("chat").scrollHeight;
+    }
+    if (!done && !error) error = "The answer broke off.";
+  } catch (e) {
+    error = e.message;
+  }
+  if (halt.signal.aborted) error = "";      // what was written so far stays
+  $("b-halt").hidden = true;
+  if (error) {
+    mine.pop();
+    bubble("error", "That did not work: " + error);
+  } else {
+    mine.push({ role: "assistant", content: text });
+  }
+  $("chat-note").textContent = "";
+  answering = false;
+  await refresh();
+}
+
+$("ask").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const question = $("question").value.trim();
+  if (!question || !canChat()) return;
+  $("question").value = "";
+  send(question);
+});
+$("question").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    $("ask").requestSubmit();
+  }
+});
+// Opening the chat box starts loading before the question is finished.
+$("question").addEventListener("focus", () => {
+  if (data && data.engine.state === "quiet") post("api/wake");
+});
+$("b-halt").addEventListener("click", () => halt && halt.abort());
+$("b-new").addEventListener("click", () => {
+  if (halt) halt.abort();
+  messages = [];
+  $("chat").replaceChildren();
+});
+$("b-start").addEventListener("click", () => post("api/download/start"));
+$("b-stop").addEventListener("click", () => post("api/download/stop"));
+$("b-convert").addEventListener("click", () => post("api/convert/start"));
+$("b-delete").addEventListener("click", () => {
+  if (window.confirm("Delete all downloaded model files?")) post("api/model/delete");
+});
+$("m-choice").addEventListener("change", (e) => {
+  choice = e.target.value;
+  drawChoice(data);
+});
+$("b-cancel").addEventListener("click", () => {
+  choice = null;
+  drawChoice(data);
+});
+$("b-get").addEventListener("click", async () => {
+  if (await post("api/model/use", { model: $("m-choice").value })) {
+    choice = null;
+    drawChoice(data);
+  }
+});
+$("b-test").addEventListener("click", () => post("api/test/start"));
+$("b-zero").addEventListener("click", () => {
+  if (window.confirm("Count the cost from zero again?")) post("api/cost/reset");
+});
+$("debug-on").addEventListener("change", (e) => post("api/debug", { on: e.target.checked }));
+$("b-cores").addEventListener("click", () => {
+  $("cores-used").textContent = "";
+  post("api/cores/test");
+});
+$("b-use").addEventListener("click", async () => {
+  if (!(await post("api/cores/use"))) return;
+  $("cores-used").textContent = "Saved.";
+  formLoaded = false;                   // the settings form shows the new values
+});
+$("settings").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = {};
+  for (const input of e.target.querySelectorAll("input, select")) {
+    const text = input.value.trim();
+    if (input.name === "currency" || input.name === "short_answer") {
+      body[input.name] = text;
+    } else if ("decimal" in input.dataset) {
+      // a comma or a point; anything else is sent as text, which the app refuses
+      const number = text.replace(",", ".");
+      body[input.name] = /^(\d+(\.\d*)?|\.\d+)$/.test(number) ? Number(number) : text;
+    } else {
+      body[input.name] = Number(input.value);
+    }
+  }
+  const answer = await post("api/settings", body);
+  $("saved").textContent = answer ? "Saved." : "";
+});
+$("use-list").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const answer = await post("api/settings", { word_list: e.target.elements.word_list.value });
+  $("list-saved").textContent = answer ? "Saved. The engine starts again." : "";
+});
+$("build-list").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const scripts = [...$("scripts").querySelectorAll("input:checked")].map((b) => b.value);
+  buildProblem = "";
+  $("build-note").textContent = "Building…";
+  const answer = await post("api/wordlist/build", { scripts, extra: e.target.elements.extra.value, use: true },
+    (problem) => { buildProblem = problem; });
+  if (!answer) $("build-note").textContent = buildProblem;
+});
+window.addEventListener("resize", () => data && draw());
+
+async function loop() {
+  await refresh();
+  setTimeout(loop, 3000);
+}
+loop();

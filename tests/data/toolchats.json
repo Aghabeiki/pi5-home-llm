@@ -1,0 +1,506 @@
+[
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Turn on the kitchen light"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "HassTurnOn",
+     "description": "Turns on a device",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string",
+        "description": "Device name"
+       },
+       "area": {
+        "type": "string"
+       },
+       "domain": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "light",
+          "switch"
+         ]
+        }
+       }
+      }
+     }
+    }
+   }
+  ],
+  "prompt": "<|turn>system\n<|tool>declaration:HassTurnOn{description:<|\"|>Turns on a device<|\"|>,parameters:{properties:{area:{type:<|\"|>STRING<|\"|>},domain:{items:{enum:[<|\"|>light<|\"|>,<|\"|>switch<|\"|>],type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},name:{description:<|\"|>Device name<|\"|>,type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nTurn on the kitchen light<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You control a home.\n"
+   },
+   {
+    "role": "user",
+    "content": "Dim the desk lamp to 30 percent"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "HassLightSet",
+     "description": "Sets a light",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "Brightness": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "description": "percent"
+       },
+       "color": {
+        "type": "string",
+        "enum": [
+         "red",
+         "blue"
+        ]
+       },
+       "temperature": {
+        "type": "number"
+       },
+       "flash": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "name"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "GetTime",
+     "description": "The time now"
+    }
+   }
+  ],
+  "prompt": "<|turn>system\nYou control a home.<|tool>declaration:HassLightSet{description:<|\"|>Sets a light<|\"|>,parameters:{properties:{Brightness:{description:<|\"|>percent<|\"|>,type:<|\"|>INTEGER<|\"|>},color:{enum:[<|\"|>red<|\"|>,<|\"|>blue<|\"|>],type:<|\"|>STRING<|\"|>},flash:{type:<|\"|>BOOLEAN<|\"|>},name:{type:<|\"|>STRING<|\"|>},temperature:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:GetTime{description:<|\"|>The time now<|\"|>}<tool|><turn|>\n<|turn>user\nDim the desk lamp to 30 percent<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Home."
+   },
+   {
+    "role": "user",
+    "content": "Turn on the light"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "HassTurnOn",
+       "arguments": "{\"name\": \"desk\", \"domain\": [\"light\"]}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "{\"ok\": true}"
+   },
+   {
+    "role": "assistant",
+    "content": "Done."
+   },
+   {
+    "role": "user",
+    "content": "Thanks"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "HassTurnOn",
+     "description": "Turns on a device",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string",
+        "description": "Device name"
+       },
+       "area": {
+        "type": "string"
+       },
+       "domain": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "light",
+          "switch"
+         ]
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "HassLightSet",
+     "description": "Sets a light",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "Brightness": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "description": "percent"
+       },
+       "color": {
+        "type": "string",
+        "enum": [
+         "red",
+         "blue"
+        ]
+       },
+       "temperature": {
+        "type": "number"
+       },
+       "flash": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "name"
+      ]
+     }
+    }
+   }
+  ],
+  "prompt": "<|turn>system\nHome.<|tool>declaration:HassTurnOn{description:<|\"|>Turns on a device<|\"|>,parameters:{properties:{area:{type:<|\"|>STRING<|\"|>},domain:{items:{enum:[<|\"|>light<|\"|>,<|\"|>switch<|\"|>],type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},name:{description:<|\"|>Device name<|\"|>,type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:HassLightSet{description:<|\"|>Sets a light<|\"|>,parameters:{properties:{Brightness:{description:<|\"|>percent<|\"|>,type:<|\"|>INTEGER<|\"|>},color:{enum:[<|\"|>red<|\"|>,<|\"|>blue<|\"|>],type:<|\"|>STRING<|\"|>},flash:{type:<|\"|>BOOLEAN<|\"|>},name:{type:<|\"|>STRING<|\"|>},temperature:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nTurn on the light<turn|>\n<|turn>model\n<|tool_call>call:HassTurnOn{domain:[<|\"|>light<|\"|>],name:<|\"|>desk<|\"|>}<tool_call|><|tool_response>response:HassTurnOn{value:<|\"|>{\"ok\": true}<|\"|>}<tool_response|>Done.<turn|>\n<|turn>user\nThanks<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "چراغ را روشن کن"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "c1",
+      "type": "function",
+      "function": {
+       "name": "HassLightSet",
+       "arguments": "{\"name\": \"چراغ\", \"Brightness\": 30, \"temperature\": 21.5, \"flash\": true, \"color\": null}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c1",
+    "content": "انجام شد"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "HassLightSet",
+     "description": "Sets a light",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "Brightness": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "description": "percent"
+       },
+       "color": {
+        "type": "string",
+        "enum": [
+         "red",
+         "blue"
+        ]
+       },
+       "temperature": {
+        "type": "number"
+       },
+       "flash": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "name"
+      ]
+     }
+    }
+   }
+  ],
+  "prompt": "<|turn>system\n<|tool>declaration:HassLightSet{description:<|\"|>Sets a light<|\"|>,parameters:{properties:{Brightness:{description:<|\"|>percent<|\"|>,type:<|\"|>INTEGER<|\"|>},color:{enum:[<|\"|>red<|\"|>,<|\"|>blue<|\"|>],type:<|\"|>STRING<|\"|>},flash:{type:<|\"|>BOOLEAN<|\"|>},name:{type:<|\"|>STRING<|\"|>},temperature:{type:<|\"|>NUMBER<|\"|>}},required:[<|\"|>name<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nچراغ را روشن کن<turn|>\n<|turn>model\n<|tool_call>call:HassLightSet{Brightness:30,color:null,flash:true,name:<|\"|>چراغ<|\"|>,temperature:21.5}<tool_call|><|tool_response>response:HassLightSet{value:<|\"|>انجام شد<|\"|>}<tool_response|>"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Both please"
+   },
+   {
+    "role": "assistant",
+    "content": "Sure. ",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "HassTurnOn",
+       "arguments": "{\"name\": \"one\"}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "GetTime",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "ok"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": " 12:00 "
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "HassTurnOn",
+     "description": "Turns on a device",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "name": {
+        "type": "string",
+        "description": "Device name"
+       },
+       "area": {
+        "type": "string"
+       },
+       "domain": {
+        "type": "array",
+        "items": {
+         "type": "string",
+         "enum": [
+          "light",
+          "switch"
+         ]
+        }
+       }
+      }
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "GetTime",
+     "description": "The time now"
+    }
+   }
+  ],
+  "prompt": "<|turn>system\n<|tool>declaration:HassTurnOn{description:<|\"|>Turns on a device<|\"|>,parameters:{properties:{area:{type:<|\"|>STRING<|\"|>},domain:{items:{enum:[<|\"|>light<|\"|>,<|\"|>switch<|\"|>],type:<|\"|>STRING<|\"|>},type:<|\"|>ARRAY<|\"|>},name:{description:<|\"|>Device name<|\"|>,type:<|\"|>STRING<|\"|>}},type:<|\"|>OBJECT<|\"|>}}<tool|><|tool>declaration:GetTime{description:<|\"|>The time now<|\"|>}<tool|><turn|>\n<|turn>user\nBoth please<turn|>\n<|turn>model\n<|tool_call>call:HassTurnOn{name:<|\"|>one<|\"|>}<tool_call|><|tool_call>call:GetTime{}<tool_call|><|tool_response>response:HassTurnOn{value:<|\"|>ok<|\"|>}<tool_response|><|tool_response>response:GetTime{value:<|\"|> 12:00 <|\"|>}<tool_response|>Sure.<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "n",
+      "type": "function",
+      "function": {
+       "name": "Nested",
+       "arguments": "{\"opts\": {\"b\": \"q\", \"a\": 1}, \"list\": [{\"x\": \"y\"}]}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "n",
+    "content": "fine"
+   },
+   {
+    "role": "user",
+    "content": "again"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "Nested",
+     "description": "Has an object",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "opts": {
+        "type": "object",
+        "properties": {
+         "a": {
+          "type": "integer"
+         },
+         "b": {
+          "type": "string",
+          "nullable": true
+         }
+        },
+        "required": [
+         "a"
+        ]
+       },
+       "list": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "x": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "x"
+         ]
+        }
+       }
+      },
+      "required": [
+       "opts"
+      ]
+     }
+    }
+   }
+  ],
+  "prompt": "<|turn>system\n<|tool>declaration:Nested{description:<|\"|>Has an object<|\"|>,parameters:{properties:{list:{items:{properties:{x:{type:<|\"|>STRING<|\"|>}},required:[<|\"|>x<|\"|>],type:<|\"|>OBJECT<|\"|>},type:<|\"|>ARRAY<|\"|>},opts:{properties:{a:{type:<|\"|>INTEGER<|\"|>},b:{nullable:true,type:<|\"|>STRING<|\"|>}},required:[<|\"|>a<|\"|>],type:<|\"|>OBJECT<|\"|>}},required:[<|\"|>opts<|\"|>],type:<|\"|>OBJECT<|\"|>}}<tool|><turn|>\n<|turn>user\nx<turn|>\n<|turn>model\n<|tool_call>call:Nested{list:[{x:<|\"|>y<|\"|>}],opts:{a:1,b:<|\"|>q<|\"|>}}<tool_call|><|tool_response>response:Nested{value:<|\"|>fine<|\"|>}<tool_response|><turn|>\n<|turn>user\nagain<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "t"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "t",
+      "type": "function",
+      "function": {
+       "name": "GetTime",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "t",
+    "content": "noon"
+   },
+   {
+    "role": "assistant",
+    "content": "It is noon."
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ],
+  "tools": [],
+  "prompt": "<|turn>user\nt<turn|>\n<|turn>model\n<|tool_call>call:GetTime{}<tool_call|><|tool_response>response:GetTime{value:<|\"|>noon<|\"|>}<tool_response|>It is noon.<turn|>\n<|turn>user\nok<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "t"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "t",
+      "type": "function",
+      "function": {
+       "name": "GetTime",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": "never mind"
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "GetTime",
+     "description": "The time now"
+    }
+   }
+  ],
+  "prompt": "<|turn>system\n<|tool>declaration:GetTime{description:<|\"|>The time now<|\"|>}<tool|><turn|>\n<|turn>user\nt<turn|>\n<|turn>model\n<|tool_call>call:GetTime{}<tool_call|><|tool_response><|turn>user\nnever mind<turn|>\n<|turn>model\n"
+ }
+]

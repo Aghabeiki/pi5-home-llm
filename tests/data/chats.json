@@ -1,0 +1,194 @@
+[
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "prompt": "<|turn>user\nHi<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a helpful home assistant."
+   },
+   {
+    "role": "user",
+    "content": "Turn on the light."
+   }
+  ],
+  "prompt": "<|turn>system\nYou are a helpful home assistant.<turn|>\n<|turn>user\nTurn on the light.<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Wat is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4."
+   },
+   {
+    "role": "user",
+    "content": "En maal 3?"
+   }
+  ],
+  "prompt": "<|turn>user\nWat is 2+2?<turn|>\n<|turn>model\n4.<turn|>\n<|turn>user\nEn maal 3?<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "  Answer in Persian.\n\n"
+   },
+   {
+    "role": "user",
+    "content": "\n  سلام، حالت چطور است؟  \n"
+   },
+   {
+    "role": "assistant",
+    "content": "سلام! خوبم.\n"
+   },
+   {
+    "role": "user",
+    "content": "می‌خواهم چای بنوشم"
+   }
+  ],
+  "prompt": "<|turn>system\nAnswer in Persian.<turn|>\n<|turn>user\nسلام، حالت چطور است؟<turn|>\n<|turn>model\nسلام! خوبم.<turn|>\n<|turn>user\nمی‌خواهم چای بنوشم<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Be short."
+   },
+   {
+    "role": "user",
+    "content": "One"
+   },
+   {
+    "role": "assistant",
+    "content": "Two"
+   },
+   {
+    "role": "user",
+    "content": "Three"
+   },
+   {
+    "role": "assistant",
+    "content": "Four"
+   },
+   {
+    "role": "user",
+    "content": "Five"
+   }
+  ],
+  "prompt": "<|turn>system\nBe short.<turn|>\n<|turn>user\nOne<turn|>\n<|turn>model\nTwo<turn|>\n<|turn>user\nThree<turn|>\n<|turn>model\nFour<turn|>\n<|turn>user\nFive<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": [
+     {
+      "type": "text",
+      "text": " Rule one. "
+     },
+     {
+      "type": "text",
+      "text": "Rule two."
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": " first "
+     },
+     {
+      "type": "text",
+      "text": " second "
+     }
+    ]
+   }
+  ],
+  "prompt": "<|turn>system\nRule one. Rule two. <turn|>\n<|turn>user\nfirstsecond<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "think"
+   },
+   {
+    "role": "assistant",
+    "content": "<|channel>thought\nsecret<channel|>The answer."
+   },
+   {
+    "role": "user",
+    "content": "again"
+   }
+  ],
+  "prompt": "<|turn>user\nthink<turn|>\n<|turn>model\nThe answer.<turn|>\n<|turn>user\nagain<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": "part one "
+   },
+   {
+    "role": "assistant",
+    "content": " part two"
+   },
+   {
+    "role": "user",
+    "content": "b"
+   }
+  ],
+  "prompt": "<|turn>user\na<turn|>\n<|turn>model\npart onepart two<turn|>\n<|turn>user\nb<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "user",
+    "content": "x"
+   },
+   {
+    "role": "user",
+    "content": "y"
+   }
+  ],
+  "prompt": "<|turn>user\nx<turn|>\n<|turn>user\ny<turn|>\n<|turn>model\n"
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": " 　 spaced  "
+   },
+   {
+    "role": "assistant",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "code:\n\n```\n  indented\n```"
+   }
+  ],
+  "prompt": "<|turn>system\n<turn|>\n<|turn>user\nspaced<turn|>\n<|turn>model\n<turn|>\n<|turn>user\ncode:\n\n```\n  indented\n```<turn|>\n<|turn>model\n"
+ }
+]

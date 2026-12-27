@@ -137,6 +137,8 @@ function drawChoice(d) {
   list.disabled = d.demo;
   $("m-facts").textContent = "Download " + gb1(info.download) + " · on the card " + gb1(info.card)
     + " · RAM " + gb1(info.ram);
+  $("m-note").textContent = info.note;
+  showWarning($("m-room"), info, d.settings.context);
   $("m-problem").hidden = !m.problem;
   $("m-problem").textContent = m.problem;
   let use = m.all[m.active].ready ? "In use: " + m.all[m.active].name + "." : "";
@@ -163,6 +165,19 @@ function drawChoice(d) {
   }
   if (removing === m.active || !(m.all[removing] || {}).on_card) removing = null;
   onChange("others", [m, removing, d.demo], () => drawOthers(m, d.demo));
+}
+
+// The app's sentence if a model may not fit this Pi with chats of that length.
+function showWarning(line, info, words) {
+  const text = info.warnings[words] || "";
+  line.hidden = !text;
+  line.textContent = text;
+}
+
+// The same below the list of lengths, for the length shown in it.
+function drawContextWarning() {
+  const m = data.models;
+  showWarning($("c-warn"), m.all[m.wanted], $("settings").elements.context.value);
 }
 
 // The lengths of a chat the chosen model can take. A length from before that is
@@ -284,7 +299,7 @@ function drawRequests(list) {
   $("requests").replaceChildren(table(
     ["Time", "From", "Model", "Read", "Read/s", "Written", "Written/s", "Guesses right"],
     list.map((r) => [new Date(r.t * 1000).toLocaleTimeString(), r.from, modelName(r.model), r.read, rate(r.read, r.read_s),
-      r.written, rate(r.written, r.write_s), r.draft_n ? Math.round(100 * r.draft_ok / r.draft_n) + " %" : "–"])));
+      r.thought ? r.written + " (" + r.thought + " thought)" : r.written, rate(r.written, r.write_s), r.draft_n ? Math.round(100 * r.draft_ok / r.draft_n) + " %" : "–"])));
 }
 
 // Money values are often far below a cent: two figures that count, never an exponent.
@@ -524,13 +539,18 @@ function draw() {
   if (!formLoaded) {
     for (const form of [$("settings"), $("use-list")]) {
       for (const [k, v] of Object.entries(d.settings)) {
-        if (form.elements[k]) form.elements[k].value = v;
+        const input = form.elements[k];
+        if (input && input.type === "checkbox") input.checked = v;
+        else if (input) input.value = v;
       }
     }
     $("build-list").elements.extra.value = d.wordlists.extra;
     formLoaded = true;
   }
+  drawContextWarning();
 }
+
+$("settings").elements.context.addEventListener("change", drawContextWarning);
 
 async function refresh() {
   try {
@@ -562,10 +582,24 @@ async function send(question) {
   const mine = messages;
   bubble("user", question);
   const out = bubble("model", "");
-  let text = "", error = "", done = false;
+  let text = "", thought = "", error = "", done = false, thoughts = null;
+  // The thoughts, closed, above the answer.
+  const showThoughts = (running) => {
+    if (!thought) return;
+    if (!thoughts) {
+      thoughts = el("details", undefined, "thoughts");
+      const p = el("p");
+      p.dir = "auto";
+      thoughts.append(el("summary"), p);
+      out.before(thoughts);
+    }
+    thoughts.firstChild.textContent = running && !text ? "Thinking…" : "Thoughts";
+    thoughts.lastChild.textContent = thought;
+  };
   const take = (line) => {
     const item = JSON.parse(line);
     if (item.text !== undefined) text += item.text;
+    if (item.thought !== undefined) thought += item.thought;
     if (item.error !== undefined) error = item.error;
     if (item.done !== undefined) done = true;
   };
@@ -586,7 +620,8 @@ async function send(question) {
       rest = lines.pop();
       lines.forEach(take);
       out.textContent = text;
-      if (text) $("chat-note").textContent = "";
+      showThoughts(true);
+      if (text || thought) $("chat-note").textContent = "";
       $("chat").scrollTop = $("chat").scrollHeight;
     }
     if (!done && !error) error = "The answer broke off.";
@@ -595,6 +630,7 @@ async function send(question) {
   }
   if (halt.signal.aborted) error = "";      // what was written so far stays
   $("b-halt").hidden = true;
+  showThoughts(false);
   if (error) {
     mine.pop();
     bubble("error", "That did not work: " + error);
@@ -668,7 +704,9 @@ $("settings").addEventListener("submit", async (e) => {
   const body = {};
   for (const input of e.target.querySelectorAll("input, select")) {
     const text = input.value.trim();
-    if (input.name === "currency" || input.name === "short_answer") {
+    if (input.type === "checkbox") {
+      body[input.name] = input.checked;
+    } else if (input.name === "currency" || input.name === "short_answer") {
       body[input.name] = text;
     } else if ("decimal" in input.dataset) {
       // a comma or a point; anything else is sent as text, which the app refuses

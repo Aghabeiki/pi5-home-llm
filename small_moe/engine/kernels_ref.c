@@ -189,15 +189,15 @@ void k_add(float *y, const float *x, int n)
 }
 
 void k_sketch(int ngroup, const uint8_t *bits, int nh, const uint8_t *tab,
-              uint16_t *out)
+              uint16_t *out, int places)
 {
     for (long g = 0; g < ngroup; g++) {
-        const uint8_t *group = bits + g * K_PLACES * 16;
+        const uint8_t *group = bits + g * places * 16;
         for (int h = 0; h < nh; h++) {
-            const uint8_t *table = tab + (long)h * K_PLACES * 16;
+            const uint8_t *table = tab + (long)h * places * 16;
             uint16_t *sum = out + (h * (long)ngroup + g) * K_GROUP;
             memset(sum, 0, K_GROUP * sizeof *sum);
-            for (int j = 0; j < K_PLACES; j++)
+            for (int j = 0; j < places; j++)
                 for (int i = 0; i < 16; i++) {
                     int byte = group[16 * j + i];
                     sum[i] = (uint16_t)(sum[i] + table[16 * j + (byte & 15)]);
@@ -219,21 +219,21 @@ static void hadamard512(float *x)
             }
 }
 
-void k_turn(float *x, const float *sign1, const float *sign2)
+void k_turn(float *x, const float *sign1, const float *sign2, int parts)
 {
-    float y[1536];
-    for (int i = 0; i < 1536; i++)
+    float y[K_MAX_WIDTH];
+    for (int i = 0; i < 512 * parts; i++)
         x[i] *= sign1[i];
-    for (int p = 0; p < 3; p++)
+    for (int p = 0; p < parts; p++)
         hadamard512(x + 512 * p);
     for (int i = 0; i < 512; i++)
-        for (int p = 0; p < 3; p++)
-            y[3 * i + p] = x[512 * p + i];
-    for (int i = 0; i < 1536; i++)
+        for (int p = 0; p < parts; p++)
+            y[parts * i + p] = x[512 * p + i];
+    for (int i = 0; i < 512 * parts; i++)
         y[i] *= sign2[i];
-    for (int p = 0; p < 3; p++)
+    for (int p = 0; p < parts; p++)
         hadamard512(y + 512 * p);
-    for (int i = 0; i < 1536; i++)
+    for (int i = 0; i < 512 * parts; i++)
         x[i] = y[i] * (1.0f / 512.0f);
 }
 

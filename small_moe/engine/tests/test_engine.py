@@ -3,6 +3,7 @@
 
   python3 tests/test_engine.py --sme ./sme [--model gemma.sme] [--only refs,save]
   python3 tests/test_engine.py --sme ./sme --arm ./sme-arm     # plus qemu
+  python3 tests/test_engine.py --sme ./sme --model gemma-4-e4b.sme --data tests/data/e4b
 
 The saved answers come from tests/data/make_refs.py with
 llama-server --no-repack --cache-ram 0 -c 4096 -np 1 --port 8094.
@@ -32,7 +33,7 @@ def check(ok, what):
 
 
 def ref(name):
-    with open(os.path.join(DATA, name + ".json"), encoding="utf-8") as f:
+    with open(os.path.join(ARGS.data, name + ".json"), encoding="utf-8") as f:
         r = json.load(f)
     while r["tokens"] and r["tokens"][-1] in (1, 50, 106):     # the engine does not send the end word
         r["tokens"].pop()
@@ -416,6 +417,23 @@ def test_stop():
     s.close()
 
 
+def test_think():
+    """Thoughts are counted, nothing else: the engine never ends or changes them."""
+    s = Sme([ARGS.sme])
+    start = "<bos><|turn>system\n<|think|>\n<turn|>\n<|turn>user\nHow many legs do three cats have?<turn|>\n<|turn>model\n"
+    a = s.ask(text=start, max=400, draft=0)
+    thought, _, answer = a["text"].partition("<channel|>")
+    check(thought.startswith("<|channel>thought\n") and a["think_n"] > 20 and "12" in answer,
+          "think: %d words of thought, answer %r" % (a.get("think_n", 0), answer[:60]))
+    b = s.ask(text=start, max=400, draft=4)
+    check((b["text"], b["think_n"]) == (a["text"], a["think_n"]), "think: the same with the helper")
+    inside = s.ask(text=start + "<|channel>thought\nThree cats.", max=5, draft=0)
+    check(inside["think_n"] == 5, "think: a text that ends inside a thought")
+    off = s.ask(text=start.replace("<|think|>\n", ""), max=30, draft=0)
+    check("think_n" not in off, "think: nothing without thoughts")
+    s.close()
+
+
 def test_choices():
     s = Sme([ARGS.sme])
     choices = [[{"text": '{"tool":"'}, {"one_of": ["HassTurnOn", "HassTurnOff"]}, {"text": '","name":"'},
@@ -717,7 +735,7 @@ def test_phone_rest():
     normal, ARGS.model, phone_running = ARGS.model, path, True
     ARGS.list_from = source_of(normal)
     try:
-        for name in ("helper", "reuse", "ring", "two", "two-stop", "two-save", "save", "quiet", "list", "stop", "choices", "cores", "debug"):
+        for name in ("helper", "reuse", "ring", "two", "two-stop", "two-save", "save", "quiet", "list", "stop", "think", "choices", "cores", "debug"):
             print("-- phone: " + name)
             globals()["test_" + name.replace("-", "_")]()
     finally:
@@ -754,8 +772,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("--sme", default=os.path.join(HERE, "..", "sme"))
     p.add_argument("--arm")
+    p.add_argument("--data", default=DATA, help="the saved answers of this model")
     p.add_argument("--model", default=os.environ.get("SME_MODEL"), help="default: $SME_MODEL")
-    p.add_argument("--only", default="refs,full,helper,reuse,ring,two,two-stop,two-save,two-limits,two-room,save,quiet,list,stop,choices,cores,debug,phone-states,phone-words,phone-rest,arm")
+    p.add_argument("--only", default="refs,full,helper,reuse,ring,two,two-stop,two-save,two-limits,two-room,save,quiet,list,stop,think,choices,cores,debug,phone-states,phone-words,phone-rest,arm")
     ARGS = p.parse_args()
     if not ARGS.model:
         sys.exit("no model: give --model gemma.sme or set SME_MODEL")

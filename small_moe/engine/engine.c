@@ -855,7 +855,12 @@ typedef struct {
     Text out;
     Form form;
     int forced_on, max, count, forced_n, done, stop;
+    // thoughts: the model writes them between two control words, before the answer
+    int think_open, think_close, thinking, think_n;      // only counted
 } Answer;
+
+#define THINK_OPEN "<|channel>"
+#define THINK_CLOSE "<channel|>"
 
 static int is_end(const Tok *tok, int word)
 {
@@ -910,6 +915,9 @@ static void emit(Answer *a, int word)
         }
     }
     a->count++;
+    a->think_n += a->thinking;
+    if (word == a->think_open || word == a->think_close)
+        a->thinking = word == a->think_open;
     say(e, &a->out, word, a->count >= a->max);
     if (a->out.stopped || a->count >= a->max)
         a->done = 1;
@@ -939,6 +947,13 @@ static int forced(Answer *a, int *words, int max)
 }
 
 // ---- the two chats ----
+// the number of a control word, -1 without one
+static int control(const Engine *e, const char *text)
+{
+    int word[2];
+    return model_tok(e->m) && tok_encode(model_tok(e->m), text, 1, word, 2) == 1 ? word[0] : -1;
+}
+
 // the words of a text, as a request reads them
 static int encode(const Engine *e, const char *text, int **words)
 {
@@ -1047,6 +1062,13 @@ static void generate(Engine *e, const J *q)
             e->lex = lex_build(model_tok(m));
     }
     double max_d = num(q, "max", 200);
+    a.think_open = control(e, THINK_OPEN);
+    a.think_close = control(e, THINK_CLOSE);
+    for (int i = n - 1; i >= 0 && a.think_open >= 0 && words[i] != a.think_close; i--)
+        if (words[i] == a.think_open) {     // the text ends inside a thought
+            a.thinking = 1;
+            break;
+        }
     a.max = max_d < 1 ? 1 : max_d > e->context - n ? e->context - n : (int)max_d;
     int most = (int)num(q, "draft", e->most);
     most = most < 0 ? 0 : most > MAX_GUESS ? MAX_GUESS : most;
@@ -1228,6 +1250,8 @@ static void generate(Engine *e, const J *q)
     printf(",");
     print_parts("write", parts_write, write_s);
     printf("}");
+    if (a.think_n)
+        printf(",\"think_n\":%d", a.think_n);
     if (a.forced_on)
         printf(",\"forced_n\":%d,\"complete\":%s", a.forced_n,
                form_complete(&a.form) ? "true" : "false");

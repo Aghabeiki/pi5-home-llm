@@ -1,4 +1,4 @@
-"""Gemma 4 chat text, as the template inside the GGUF writes it with thinking off.
+"""Gemma 4 chat text, as the template inside the GGUF writes it, with thinking on or off.
 
 Text messages, tool calls and tool answers. No images or sound.
 tests/test_app.py compares it with llama.cpp's /apply-template.
@@ -70,21 +70,23 @@ def response(name, body):
     return "<|tool_response>response:%s{value:%s}<tool_response|>" % (name, tools.value(body))
 
 
-# Behind a long system text the model often writes about a tool instead of calling
-# it. One line at the end of each user message brings it back (tested with 11,000
-# words of system text and tools). Plain words work best: "do not write the call as
-# text" made it do just that. Every user message has the line, so the start of a
-# chat stays the same.
-LONG = 12000            # letters of system text and tools, about 3,000 words
-REMINDER = "\n\nUse a tool if one fits."
+THOUGHT, THOUGHT_END = "<|channel>thought\n", "<channel|>"
 
 
-def beginning(messages, tool_list):
+def thoughts(message):
+    """What the model thought before this message, if the program sent it back."""
+    text = message.get("reasoning") or message.get("reasoning_content")
+    return text if isinstance(text, str) else ""
+
+
+def beginning(messages, tool_list, thinking=False):
     """The part of the prompt before the first message of the chat: system text and tools."""
     out = ["<bos>"]
     system = messages[0]["role"] in ("system", "developer")
-    if system or tool_list:
+    if system or tool_list or thinking:
         out.append("<|turn>system\n")
+        if thinking:
+            out.append("<|think|>\n")
         if system:
             content = messages[0].get("content")
             if isinstance(content, str):
@@ -96,14 +98,14 @@ def beginning(messages, tool_list):
     return "".join(out)
 
 
-def render(messages, tool_list=()):
+def render(messages, tool_list=(), thinking=False):
     """The whole prompt, ready for the model's next answer."""
     check(messages)
-    out = [beginning(messages, tool_list)]
-    remind = bool(tool_list) and len(out[0]) >= LONG
+    out = [beginning(messages, tool_list, thinking)]
     rest = messages[1:] if messages[0]["role"] in ("system", "developer") else messages
     previous = None         # role of the last message that was not a tool answer
     open_call = None        # "call" or "response" after the last message
+    asked = max((i for i, m in enumerate(rest) if m["role"] == "user"), default=-1)
     for i, m in enumerate(rest):
         if m["role"] == "tool":
             continue
@@ -111,6 +113,8 @@ def render(messages, tool_list=()):
         model = m["role"] == "assistant"
         if not (model and previous == "assistant"):
             out.append("<|turn>%s\n" % ("model" if model else m["role"]))
+        if thinking and thoughts(m) and (i > asked or m.get("tool_calls")):     # not of finished answers
+            out.append(THOUGHT + thoughts(m) + "\n" + THOUGHT_END)
         calls = [(c.get("id"),) + arguments(c) for c in m.get("tool_calls") or []]
         for _, name, args in calls:
             out.append("<|tool_call>call:%s{%s}<tool_call|>" % (name, ",".join(
@@ -131,8 +135,6 @@ def render(messages, tool_list=()):
         clean = strip_thinking if model else str.strip
         content = "".join(clean(t) for t in parts(m.get("content")))
         out.append(content)
-        if remind and m["role"] == "user" and content:
-            out.append(REMINDER)
         following = next((x["role"] for x in rest[i + 1:] if x["role"] != "tool"), None)
         if calls and not answered:
             out.append("<|tool_response>")
@@ -144,4 +146,6 @@ def render(messages, tool_list=()):
         previous = m["role"]
     if open_call is None:
         out.append("<|turn>model\n")
+    elif open_call == "response" and thinking:
+        out.append(THOUGHT)
     return "".join(out)

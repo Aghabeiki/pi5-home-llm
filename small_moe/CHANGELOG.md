@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.4.0
+
+- The model can think before it answers, and does so from now on. In our test of 48 home
+  jobs with a long system text and 19 tools (on a PC), E2B did 43 right with thinking and
+  12 without. It takes longer: about 600 words of thoughts for a job. Switch it off with
+  **Think before answering**, or for one request (see the documentation).
+- The app no longer steers the model. It adds no line to your messages in long chats, does
+  not change or repeat a tool call, and always uses the model's own standard temperature.
+  Your program gets each call as the model wrote it, also for a tool that you did not offer.
+- A third model to choose: Gemma 4 E4B (4-bit). In the same test it did 46 of 48 right with
+  thinking and 31 without. It is about half as fast as E2B by our calculation (not
+  measured on a Pi yet) and needs about 3.1 GB of memory and about 8.3 GB on the card.
+  E2B stays the default. Nothing is downloaded until you choose it and press Download.
+- What the engine remembers of a long chat was a little too coarse. It is now closer to
+  the original model, in the same memory. The engine reads your long chat once again after
+  the update.
+- The dashboard says when a model and a full chat may be too much for the memory that
+  the rest of the system leaves.
+
 ## 0.3.3
 
 - Long chats use their tools again. Behind a long system text the model often wrote

@@ -3,7 +3,8 @@
 
 It writes what it was told into <out file>.log. Word "CRASH" in a request ends
 it, "FAIL" gives an error line, "LONG" writes until stopped, "CALL" calls a tool,
-"QUIET" writes nothing, "TIMES" adds "cap" and "parts". "SLOWLIST" reads for a long time when asked for one word
+"QUIET" writes nothing, "THINK" thinks before the answer unless it is held to a form
+("NOCLOSE": and never closes the thought; "LETTERS": one letter a word), "TIMES" adds "cap" and "parts". "SLOWLIST" reads for a long time when asked for one word
 (as the app does before it saves a tool list). "save" writes a file, "load"
 reads it. Like the real engine it holds two chats, and "held" says what
 they have of a text ("NOHELD" in it: the answer of an engine without "held").
@@ -30,11 +31,12 @@ WRITE_SPEED = {1: 5, 2: 10, 3: 9, 4: 8, 0: 9.9}
 def convert(gguf, helper, out):
     if os.environ.get("FAKE_CONVERT_FAIL"):
         sys.exit("convert: no luck")
-    layers, table_off = 35, 1024
+    layers, table_off = (42 if "E4B" in os.path.basename(gguf) else 35), 1024
     head = struct.pack("<8s16I4f6Q", b"SMEG4v2", layers, layers, *[0] * 14, *[0.0] * 4,
                        table_off, 0, 0, 0, 0, os.path.getsize(gguf))
     with open(out, "wb") as f:
-        f.write(head.ljust(table_off, b"\0"))
+        names = json.dumps([os.path.basename(gguf), os.path.basename(helper)]).encode()
+        f.write((head.ljust(512, b"\0") + names).ljust(table_off, b"\0"))     # the tests read the names
         for i in range(layers):
             f.write(struct.pack("<48s4I2Q", b"%d.attn_q" % i, 1, 4, 32, 0, 16384 * (i + 1), 16384))
         f.truncate(16384 * (layers + 1))
@@ -141,13 +143,30 @@ def run(path, options):
         words = ["Hello", " there", " سلام", "<turn|>"][:item["max"]]
         if "QUIET" in text:         # nothing to say
             words = []
-        if "BADCALL" in text:       # wrong when written freely, right in the forced form
+        if "BADCALL" in text:       # does not fit the tool's schema
             words = ["Ok. ", "<|tool_call>", "call:light{level:999}", "<tool_call|>"]
-            if "choices" in item:
-                words = ["<|tool_call>", "call:light{name:<|\"|>a\\nb<|\"|>}", "<tool_call|>"]
         elif "CALL" in text:          # a tool call, cut into pieces
             words = ["Sure. ", "<|tool_call>", "call:light{name:<|\"|>desk", "<|\"|>,level:30}",
                      "<tool_call|>"]
+        more = {}
+        if "THINK" in text and "choices" not in item:
+            thought = ["<|channel>", "thought\n", "Let me", " see.", "\n", "<channel|>"]
+            if "NOCLOSE" in text:
+                thought = thought[:4]
+            if text.endswith("<|channel>thought\n"):    # the prompt has opened it
+                thought = thought[2:]
+            words = thought + words
+            if "LETTERS" in text:
+                controls = ("<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<turn|>")
+                words = [x for w in words for x in ([w] if w in controls else w)]
+            words = words[:item["max"]]
+            # counted as the engine does: the words after the opening one, the closing one too
+            thinking, count = text.rfind("<|channel>") > text.rfind("<channel|>"), 0
+            for w in words:
+                count += thinking
+                if w in ("<|channel>", "<channel|>"):
+                    thinking = w == "<|channel>"
+            more = {"think_n": count}
         if "LONG" in text:          # writes until told to stop
             count = 0
             while count < 200:
@@ -165,9 +184,8 @@ def run(path, options):
             continue
         for n, word in enumerate(words):
             say(id=number, token=106 if word == "<turn|>" else 1000 + n, text=word)
-        more = {}
         if "TIMES" in text:         # what a newer engine adds, with things that must not be logged
-            more = {"cap": 2, "parts": {"read": {"matrix": 3.5, "note": "text"}, "write": {"attention": 1},
+            more = {**more, "cap": 2, "parts": {"read": {"matrix": 3.5, "note": "text"}, "write": {"attention": 1},
                                         "other": {"x": 1}}}
         say(**more, id=number, done=True, prompt_n=size(text), cached_n=5, n=len(words), read_s=0.5, write_s=0.25,
             passes=3, draft_n=4, draft_ok=2)

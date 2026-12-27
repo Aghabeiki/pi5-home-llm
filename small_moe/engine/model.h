@@ -27,6 +27,7 @@ typedef struct {
     uint64_t table_off, tok_off, tok_size;
     uint64_t emb_off, ple_off, gguf_size;   // Q6_K tables inside the GGUF
     char gguf[512];                         // the source file of the two tables
+    uint32_t n_kv, spare;                   // key/value heads, also of the helper; 0 (older files): 1
 } SmeHead;
 
 int sme_convert(const char *gguf, const char *helper, const char *out);

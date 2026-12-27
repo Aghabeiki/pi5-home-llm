@@ -13,7 +13,7 @@ configuration:
     description: 1 to 4, or 0 for automatic.
   context:
     name: Longest chat (context window, in words)
-    description: Question, chat so far and answer together. A full chat of 8192 words needs about 70 MB, one of 131072 about 770 MB.
+    description: Question, chat so far and answer together. A full chat of 8192 words needs about 70 MB with Gemma 4 E2B and 190 MB with E4B; one of 131072 words about 770 MB and 1.8 GB.
   keep_tool_list:
     name: Keep the tool list
     description: Saves what the model read of a long tool list, so that it need not read it again.
@@ -37,7 +37,10 @@ configuration:
     description: Up to 3 letters or a sign. Only shown, nothing is converted.
   model:
     name: Model
-    description: Which model answers. A model that is not on the card is downloaded only after a click on the dashboard.
+    description: Which model answers. E2B is the best start; E2B Mobile is the smallest; E4B is a little better, but slower and larger. A model that is not on the card is downloaded only after a click on the dashboard.
+  thinking:
+    name: Think before answering
+    description: Better with tools and harder questions, but the answer takes longer. A program can switch it for one request.
   short_answer:
     name: Short answer after a home command
     description: What the app answers if the model writes nothing after an action that worked. Empty means only what the model writes.

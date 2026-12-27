@@ -1,7 +1,7 @@
 """Fetch the files of a model from Hugging Face. Only starts when asked.
 
-Each model (catalog.py) needs its own file and the same helper file. They
-share one folder, so each model has its own Downloader.
+Each model (catalog.py) needs its own file and a helper file, which some
+models share. They are all in one folder; each model has its own Downloader.
 """
 import hashlib
 import http.client
@@ -16,10 +16,6 @@ import urllib.request
 import catalog
 
 HOST = "https://huggingface.co"
-FILES = catalog.files(catalog.DEFAULT)
-GGUF, HELPER = FILES[0][1], FILES[1][1]
-# Room that stays free: the prepared file and about 1 GB to spare.
-SPARE = catalog.MODELS[catalog.DEFAULT]["prepared_size"] + 9 * 10 ** 8
 RETRIES = 3
 CHUNK = 1 << 20
 
@@ -34,10 +30,10 @@ class Stopped(Exception):
 
 class Downloader:
     """Fetches the files one after the other. A file gets its final name only
-    after its checksum was right. The first file is the model, the others are
-    shared with the other model."""
+    after its checksum was right. The first file is the model, the other its
+    helper, which another model may use too."""
 
-    def __init__(self, folder, host=HOST, files=FILES, pause=5, spare=SPARE):
+    def __init__(self, folder, host, files, pause=5, spare=catalog.spare(catalog.DEFAULT)):
         self.folder, self.host, self.pause, self.spare = folder, host, pause, spare
         os.makedirs(folder, exist_ok=True)
         self.lock = threading.Lock()
@@ -58,7 +54,7 @@ class Downloader:
             return {}
 
     def refresh(self):
-        """Look at the files again: the other model's download may have fetched
+        """Look at the files again: another model's download may have fetched
         the shared one. Nothing to do while this download runs."""
         if self.busy():
             return

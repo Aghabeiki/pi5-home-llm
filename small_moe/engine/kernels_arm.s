@@ -1283,12 +1283,14 @@ func k_top_of
 endfunc k_top_of
 
 // ---- the sketch of the output list ------------------------------------------
-// k_sketch(x0 ngroup, x1 bits, w2 nh, x3 tab, x4 out)
+// k_sketch(x0 ngroup, x1 bits, w2 nh, x3 tab, x4 out, w5 places)
 // Two places a step: their bytes are split into nibbles once (v0..v3), then per
-// state four TBL look-ups, the two places added in 8 bits (127 + 127 fits) and
-// widened into the 16-bit sums, which stay in registers for all 384 places.
+// state four TBL look-ups, the two places added in 8 bits (127 + 127 fits; with
+// 640 places entries are at most 102) and widened into the 16-bit sums, which
+// stay in registers for all places (384 or 640, at most 65,280).
 // Sums: state 0 v16..v19, 1 v20..v23, 2 v24..v27, 3 v28..v31, 4 v8..v11
-// (words 0-7, 8-15, 16-23, 24-31). Table pointers x5..x9, nibble mask v12.
+// (words 0-7, 8-15, 16-23, 24-31). Table pointers x5..x9, nibble mask v12,
+// x13 bytes of one table or group, x14 steps of a group (places / 2).
 
         .macro  sketchstate ptr, s0, s1, s2, s3
         ldp     q4, q5, [\ptr], #32
@@ -1336,7 +1338,7 @@ endfunc k_top_of
         add     x9, x8, x13
         zero4   v8, v9, v10, v11
         .endif
-        mov     x11, #192
+        mov     x11, x14
         .p2align 5
 2:      ldp     q0, q2, [x1], #32
         prfm    pldl1strm, [x1, x13]            // one group ahead
@@ -1387,7 +1389,9 @@ func k_sketch
         cmp     x0, #0
         b.le    9f
         lsl     x10, x0, #6                     // bytes of one state's sums
-        mov     x13, #384 * 16                  // bytes of one table, one group
+        sxtw    x13, w5                         // before x5 is used for a table
+        lsl     x13, x13, #4                    // bytes of one table, one group
+        lsr     x14, x13, #5                    // two places a step
         movi    v12.16b, #0x0f
         cmp     w2, #2
         b.eq    20f
@@ -1411,8 +1415,8 @@ func k_sketch
 endfunc k_sketch
 
 // ---- the rotation -----------------------------------------------------------
-// k_turn(x0 x, x1 sign1, x2 sign2). The additions are the ones of the C code in
-// the same order, so the results are the same to the last bit.
+// k_turn(x0 x, x1 sign1, x2 sign2, w3 parts). The additions are the ones of the
+// C code in the same order, so the results are the same to the last bit.
 
         .macro  bf a, b, sum, dif
         fadd    v\sum\().4s, v\a\().4s, v\b\().4s
@@ -1428,9 +1432,10 @@ endfunc k_sketch
         fmla    v\r\().4s, v\t\().4s, v25.4s
         .endm
 
-// 1536 values, x14 -> x16, times the signs at x15: stages 1..16 in blocks of 32
+// 512 * x3 values, x14 -> x16, times the signs at x15: stages 1..16 in blocks of
+// 32 (x3 = 3 or 5 pieces of 512)
 turn_first:
-        mov     x17, #48
+        lsl     x17, x3, #4                     // 16 blocks a piece
 1:      ldp     q0, q1, [x14], #32
         ldp     q2, q3, [x14], #32
         ldp     q4, q5, [x14], #32
@@ -1475,9 +1480,9 @@ turn_first:
         b.ne    1b
         ret
 
-// stages 32..256 of the three pieces at x14, then times the f32 bits in w10
+// stages 32..256 of the x3 pieces at x14, then times the f32 bits in w10
 turn_rest:
-        mov     x16, #3
+        mov     x16, x3
 1:      mov     x17, #8
 2:      .irp    m, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
         ldr     q\m, [x14, #128 * \m]
@@ -1533,8 +1538,10 @@ func k_turn
         stp     d10, d11, [sp, #32]
         stp     d12, d13, [sp, #48]
         stp     d14, d15, [sp, #64]
-        sub     sp, sp, #4096                   // y: 6144 bytes
-        sub     sp, sp, #2048
+        mov     x29, sp
+        sxtw    x3, w3                          // parts; nothing below changes x3
+        lsl     x9, x3, #11
+        sub     sp, sp, x9                      // y: 6144 or 10240 bytes, written
         movz    w9, #0x3f80, lsl #16            // 1.0
         movz    w10, #0xbf80, lsl #16           // -1.0
         dup     v24.4s, w9
@@ -1550,7 +1557,9 @@ func k_turn
         mov     x14, x0
         movz    w10, #0x3f80, lsl #16
         bl      turn_rest
-        mov     x9, x0                          // y[3i + p] = x[512p + i]
+        mov     x9, x0                          // y[parts * i + p] = x[512p + i]
+        cmp     x3, #5
+        b.eq    2f
         add     x10, x0, #2048
         add     x11, x0, #4096
         mov     x12, sp
@@ -1561,6 +1570,22 @@ func k_turn
         st3     {v0.4s, v1.4s, v2.4s}, [x12], #48
         subs    x13, x13, #1
         b.ne    1b
+        b       4f
+2:      mov     x12, sp                         // five pieces: i, i+1, i+2, i+3
+        mov     x13, #128
+3:      ldr     q0, [x9]
+        ldr     q1, [x9, #2048]
+        ldr     q2, [x9, #4096]
+        ldr     q3, [x9, #6144]
+        ldr     q4, [x9, #8192]
+        add     x9, x9, #16
+        .irp    l, 0,1,2,3
+        st4     {v0.s, v1.s, v2.s, v3.s}[\l], [x12], #16
+        st1     {v4.s}[\l], [x12], #4
+        .endr
+        subs    x13, x13, #1
+        b.ne    3b
+4:
         movz    w9, #0x3f80, lsl #16            // turn_rest used v24, v25
         movz    w10, #0xbf80, lsl #16
         dup     v24.4s, w9
@@ -1576,8 +1601,7 @@ func k_turn
         mov     x14, x0
         movz    w10, #0x3b00, lsl #16           // 1/512
         bl      turn_rest
-        add     sp, sp, #4096
-        add     sp, sp, #2048
+        mov     sp, x29
         ldp     d8, d9, [sp, #16]
         ldp     d10, d11, [sp, #32]
         ldp     d12, d13, [sp, #48]

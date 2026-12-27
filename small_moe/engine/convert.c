@@ -14,17 +14,21 @@
 #include "convert.h"
 #include "kernels.h"
 
-// basis.bin: the 32 main directions of the final states, 32 x 1536 f16. It is
-// put into the program, so that "sme convert" needs no other file.
+// The 32 main directions of the final states, 32 x width f16: basis.bin for
+// E2B (width 1536), basis_e4b.bin for E4B (2560). They are put into the
+// program, so that "sme convert" needs no other file.
 __asm__(".pushsection .rodata\n"
         ".balign 16\n"
         ".global sme_basis\n"
         "sme_basis:\n"
         ".incbin \"basis.bin\"\n"
+        ".global sme_basis_e4b\n"
+        "sme_basis_e4b:\n"
+        ".incbin \"basis_e4b.bin\"\n"
         ".global sme_basis_end\n"
         "sme_basis_end:\n"
         ".popsection\n");
-extern const uint8_t sme_basis[], sme_basis_end[];
+extern const uint8_t sme_basis[], sme_basis_e4b[], sme_basis_end[];
 
 // ---- reading GGUF ----
 static const uint8_t *take(Gguf *g, uint64_t n)
@@ -291,15 +295,19 @@ static void w_i8(Out *o, const Gguf *g, const char *name, int type, const char *
 
 void w_sketch(Out *o, int width, int n, row_fn row_of, void *from)
 {
-    if (width != 1536 || n % K_GROUP || sme_basis_end - sme_basis != SK_DIM * 1536 * 2)
-        die("basis.bin or the output list has another shape");
+    const uint8_t *basis = width == 1536 ? sme_basis : sme_basis_e4b;
+    if ((width != 1536 && width != 2560) || n % K_GROUP ||
+        sme_basis_e4b - sme_basis != SK_DIM * 1536 * 2 ||
+        sme_basis_end - sme_basis_e4b != SK_DIM * 2560 * 2)
+        die("the output list or a basis file has another shape");
+    int places = width / 4;
 
     float *u = malloc((size_t)SK_DIM * width * 4), *sign = malloc((size_t)2 * width * 4);
     for (int d = 0; d < SK_DIM; d++) {          // f16 -> float, at right angles again
         float *a = u + (size_t)d * width;
         for (int i = 0; i < width; i++) {
             float16 h;
-            memcpy(&h, sme_basis + 2 * ((size_t)d * width + i), 2);
+            memcpy(&h, basis + 2 * ((size_t)d * width + i), 2);
             a[i] = k_f16_to_f32(h);
         }
         for (int e = 0; e <= d; e++) {
@@ -331,7 +339,7 @@ void w_sketch(Out *o, int width, int n, row_fn row_of, void *from)
     for (int i = 0; i < width; i++)
         mean[i] = (float)(sum[i] / n);
 
-    uint8_t *bits = calloc((size_t)n / K_GROUP, K_PLACES * 16);
+    uint8_t *bits = calloc((size_t)n / K_GROUP, (size_t)places * 16);
     uint8_t *p = calloc((size_t)n / 4, 72);
     float *f = malloc((size_t)n * 4);
     for (int w = 0; w < n; w++) {
@@ -348,9 +356,9 @@ void w_sketch(Out *o, int width, int n, row_fn row_of, void *from)
             for (int i = 0; i < width; i++)
                 x[i] -= along[d] * a[i];
         }
-        k_turn(x, sign, sign + width);
+        k_turn(x, sign, sign + width, width / 512);
         double abs = 0;
-        uint8_t *group = bits + (size_t)(w / K_GROUP) * K_PLACES * 16;
+        uint8_t *group = bits + (size_t)(w / K_GROUP) * places * 16;
         int in = w % K_GROUP;
         for (int i = 0; i < width; i++) {
             abs += fabsf(x[i]);
@@ -385,8 +393,8 @@ void w_sketch(Out *o, int width, int n, row_fn row_of, void *from)
     put(o, sign, (size_t)2 * width * 4);
     end_entry(o, e);
     pad_to(o, SME_ALIGN);
-    e = entry(o, "sk.bits", T_RAW, n / K_GROUP, K_PLACES * 16);
-    put(o, bits, (size_t)n / K_GROUP * K_PLACES * 16);
+    e = entry(o, "sk.bits", T_RAW, n / K_GROUP, places * 16);
+    put(o, bits, (size_t)n / K_GROUP * places * 16);
     end_entry(o, e);
     e = entry(o, "sk.p", T_Q4, n, SK_DIM);
     put(o, p, (size_t)n / 4 * 72);
@@ -512,9 +520,11 @@ int sme_convert(const char *source, const char *helper, const char *out)
     h.a_width = (uint32_t)key_num(&a, "embedding_length");
     h.a_head = (uint32_t)key_num(&a, "attention.head_count");
     h.a_sliding_mask = (uint32_t)key_mask(&a, "attention.sliding_window_pattern");
-    if (key_num(&g, "attention.head_count_kv") != 1 || key_num(&a, "attention.head_count_kv") != 1 ||
-        h.n_layer > 64)
+    h.n_kv = (uint32_t)key_num(&g, "attention.head_count_kv");
+    if (h.n_kv < 1 || h.n_kv > 2 || h.n_layer > 64)
         die("this model shape is not supported");
+    if (key_num(&a, "attention.head_count_kv") != h.n_kv || key_num(&a, "embedding_length_out") != h.width)
+        die("%s is the helper of another model", helper);
 
     const GTensor *emb = find(&g, "token_embd.weight", G_Q6_K);
     const GTensor *ple = find(&g, "per_layer_token_embd.weight", G_Q6_K);

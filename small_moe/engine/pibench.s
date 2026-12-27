@@ -454,6 +454,7 @@ sketch_job:
         get     x2, sk_nh
         addr    x3, sk_tab
         mov     x0, x9
+        mov     w5, #384                        // places
         b       k_sketch
 
 // ---- threads ----

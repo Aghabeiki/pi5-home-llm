@@ -91,11 +91,16 @@ DATA = os.urandom(3 * MB + 123)
 
 
 HELP = os.urandom(MB // 2 + 7)
-FILES = (("a/b", download.GGUF, len(DATA)), ("c/d", download.HELPER, len(HELP)))
+D, MOBILE, E4B = catalog.DEFAULT, "gemma-4-e2b-mobile", "gemma-4-e4b"
+GGUF, HELPER = catalog.MODELS[D]["stored"], catalog.MODELS[D]["helper"][1]
+FILES = (("a/b", GGUF, len(DATA)), ("c/d", HELPER, len(HELP)))
 
 
 PHONE = os.urandom(MB + 5)
 STORED = "gemma-4-e2b-mobile.safetensors"
+BIG, BIG_HELP = os.urandom(MB + 77), os.urandom(MB // 4 + 3)
+BIG_STORED, BIG_HELPER = catalog.MODELS[E4B]["stored"], catalog.MODELS[E4B]["helper"][1]
+SERVED = {"/e/f/": ("model.safetensors", PHONE), "/g/h/": (BIG_STORED, BIG), "/i/j/": (BIG_HELPER, BIG_HELP)}
 
 
 class Fake(BaseHTTPRequestHandler):
@@ -108,16 +113,16 @@ class Fake(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/api/"):
-            name, data = (download.GGUF, DATA) if "/a/b/" in self.path else (download.HELPER, HELP)
-            if "/e/f/" in self.path:
-                name, data = "model.safetensors", PHONE
+            name, data = (GGUF, DATA) if "/a/b/" in self.path else (HELPER, HELP)
+            for part, served in SERVED.items():
+                if part in self.path:
+                    name, data = served
             body = json.dumps([{"path": name, "size": len(data),
                                 "lfs": {"oid": Fake.sha or hashlib.sha256(data).hexdigest()}}]).encode()
             self.send_response(200)
         else:
             data = DATA if self.path.startswith("/a/b/") else HELP
-            if self.path.startswith("/e/f/"):
-                data = PHONE
+            data = SERVED.get(self.path[:5], (None, data))[1]
             rng = self.headers.get("Range")
             Fake.ranges.append(rng)
             start = int(rng[6:-1]) if rng else 0
@@ -162,7 +167,7 @@ class DownloadTest(unittest.TestCase):
         d.thread.join(20)
         return d
 
-    def content(self, d, name=download.GGUF):
+    def content(self, d, name=GGUF):
         with open(d.path(name), "rb") as f:
             return f.read()
 
@@ -176,14 +181,14 @@ class DownloadTest(unittest.TestCase):
         d = self.run_download()
         self.assertEqual((d.state, d.sha_ok), ("done", True), d.error)
         self.assertEqual(self.content(d), DATA)
-        self.assertEqual(self.content(d, download.HELPER), HELP)
+        self.assertEqual(self.content(d, HELPER), HELP)
         again = self.downloader()
         self.assertEqual((again.state, again.done), ("done", len(DATA) + len(HELP)))
         self.assertTrue(again.delete())
         self.assertEqual(os.listdir(self.dir), [])
 
     def test_resume_part_file(self):
-        with open(os.path.join(self.dir, download.GGUF + ".part"), "wb") as f:
+        with open(os.path.join(self.dir, GGUF + ".part"), "wb") as f:
             f.write(DATA[:MB])
         d = self.run_download()
         self.assertEqual(Fake.ranges, ["bytes=%d-" % MB, None])
@@ -282,13 +287,14 @@ class ServerTest(unittest.TestCase):
         for key in ("version", "demo", "engine", "pi", "memory", "model", "layers", "tests",
                     "settings", "history", "requests", "wordlists"):
             self.assertIn(key, s)
-        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.3", None, []))
+        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.4.0", None, []))
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
                                          "context": 8192, "word_list": "all",
                                          "keep_tool_list": True, "debug_log": False, "short_answer": "Done.",
                                          "power_price": 0, "power_watts": 5, "device_price": 0,
-                                         "device_years": 5, "currency": "€", "model": "gemma-4-e2b"})
+                                         "device_years": 5, "currency": "€", "model": "gemma-4-e2b",
+                                         "thinking": True})
         for path in ("/", "//app.js", "/style.css"):
             self.assertEqual(self.call(port, "GET", path)[0], 200)
         self.assertEqual(self.call(port, "GET", "/../server.py")[0], 404)
@@ -314,6 +320,9 @@ class ServerTest(unittest.TestCase):
         m = s["memory"]
         self.assertEqual(m["available"], m["room"] + m["model_resident"])
         self.assertEqual(len(s["layers"]), 35)
+        self.assertEqual(list(s["models"]["all"]), list(catalog.MODELS))
+        self.assertEqual(s["models"]["all"][E4B]["download"], 5154941280 + 59678240)
+        self.assertEqual(s["models"]["all"][E4B]["warnings"], {})     # the demo's Pi has 8 GB
         self.assertTrue(s["cost"]["filled"])                    # made-up prices
         self.assertGreater(s["cost"]["total"]["both"], 0)
         self.assertGreater(s["settings"]["device_price"], 0)
@@ -323,6 +332,7 @@ class ServerTest(unittest.TestCase):
             self.assertEqual((status, json.loads(data)["ok"]), (200, False))
         data = self.post(port, "/api/chat", '{"messages": []}')[1]
         self.assertIn(b"demo data", data)
+        self.assertIn(b'"thought"', data)
 
     def test_pi_test_reads_json_lines(self):
         fake = os.path.join(self.dir, "pibench")
@@ -427,9 +437,6 @@ class WordlistTest(unittest.TestCase):
                 wordlist.read_vocab(out)
 
 
-D, MOBILE = catalog.DEFAULT, "gemma-4-e2b-mobile"
-
-
 class EngineBase(unittest.TestCase):
     """The whole app with the fake engine program."""
 
@@ -437,11 +444,11 @@ class EngineBase(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         folder = os.path.join(self.dir, "model")
         os.makedirs(folder)
-        gguf_vocab(os.path.join(folder, download.GGUF), VOCAB, TYPES)
-        with open(os.path.join(folder, download.HELPER), "wb") as f:
+        gguf_vocab(os.path.join(folder, GGUF), VOCAB, TYPES)
+        with open(os.path.join(folder, HELPER), "wb") as f:
             f.write(b"helper")
         self.files = tuple(("a/b", n, os.path.getsize(os.path.join(folder, n)))
-                           for n in (download.GGUF, download.HELPER))
+                           for n in (GGUF, HELPER))
         self.app = state.App(self.dir, sme=FAKE, files=dict({D: self.files}, **self.more_files()),
                              pauses=(0.05, 0.1), **self.more())
         self.servers = []
@@ -513,13 +520,19 @@ class EngineTest(EngineBase):
         self.assertEqual(r["usage"], {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24,
                                          "prompt_tokens_details": {"cached_tokens": 5}})
         sent = self.told()[-1]
-        self.assertEqual(sent["text"], "<bos><|turn>user\nhi<turn|>\n<|turn>model\n")
+        self.assertEqual(sent["text"], "<bos><|turn>system\n<|think|>\n<turn|>\n"
+                                       "<|turn>user\nhi<turn|>\n<|turn>model\n")
         self.assertEqual((sent["temp"], sent["top_k"], sent["top_p"], sent["max"], sent["stop"]),
-                         (0, 64, 0.95, 1024, ["x"]))
+                         (0, 64, 0.95, 4096, ["x"]))
         entry = self.app.log[-1]
         self.assertEqual((entry["from"], entry["read"], entry["written"], entry["draft_ok"]), ("api", 15, 4, 2))
         with open(os.path.join(self.dir, "requests.json")) as f:
             self.assertNotIn("Hello", f.read())
+
+    def test_temperature_nobody_asked_for(self):
+        for more, want in (({}, 1.0), ({"tools": [LIGHT]}, 1.0), ({"tools": [LIGHT], "temperature": 0.8}, 0.8)):
+            self.assertEqual(self.ask("hi", **more)[0], 200)
+            self.assertEqual(self.told()[-1]["temp"], want, more)
 
     def test_api_without_v1(self):
         port = self.server(server.Api)
@@ -918,39 +931,10 @@ class ToolsTest(unittest.TestCase):
                 name, ",".join("%s:%s" % (k, tools.value(v)) for k, v in tools.pairs(args)))
             self.assertTrue(self.allowed(made, text), text)
             self.assertEqual(tools.parse_calls(text, {name})[1], [(name, args)])
-            self.assertTrue(tools.valid(name, args, body["tools"]), text)
         for bad in ("light__HassLightSet{brightness:101}", "light__HassLightSet{domain:[%sfan%s]}" % (q, q),
                     "intent__HassSetPosition{}", "media_player__HassSetVolumeRelative{volume_step:%sx%s}" % (q, q),
                     "climate__HassClimateSetTemperature{name:%sa%s}" % (q, q), "unknown{}"):
             self.assertFalse(self.allowed(made, "<|tool_call>call:%s<tool_call|>" % bad), bad)
-
-    def test_mend(self):
-        lists = {"type": "array", "items": {"type": "string", "enum": ["fan", "tv"]}}
-        t = [tool("off", {"name": {"type": "string"}, "area": {"type": "string"}, "device_class": lists,
-                          "level": {"type": "integer", "maximum": 9}})]
-        self.assertEqual(tools.mend("off", {"name": "a", "device_class": ["light"]}, t), {"name": "a"})
-        self.assertEqual(tools.mend("off", {"area": "a", "device_class": ["x", "tv"]}, t),
-                         {"area": "a", "device_class": ["tv"]})
-        d = [tool("off", {"area": {"type": "string"}, "domain": {"type": "array", "items": {"type": "string"}},
-                          "device_class": lists})]
-        self.assertEqual(tools.mend("off", {"area": "a", "domain": ["light"], "device_class": ["light"]}, d),
-                         {"area": "a", "domain": ["light"]})
-        self.assertIsNone(tools.mend("off", {"area": "a", "domain": ["cover"], "device_class": ["roller"]}, d))
-        for args in ({"area": "a", "device_class": ["light"]},      # would turn off the whole area
-                     {"name": "a", "level": 10}, {"name": "a", "other": 1}):
-            self.assertIsNone(tools.mend("off", args, t), args)
-
-    def test_second_try_keeps_the_tool(self):
-        asked = []
-
-        def again(before, name):
-            asked.append((before, name))
-            return "<|tool_call>call:light{name:<|\"|>a<|\"|>}<tool_call|>"
-
-        calls = server.Calls({"light", "other"}, False, [LIGHT, tool("other", {})], again)
-        calls.feed("Ok <|tool_call>call:light{level:999}<tool_call|>")
-        rest, made = calls.end()
-        self.assertEqual((asked, made[0]["function"]["name"]), ([("Ok ", "light")], "light"))
 
     def test_too_complex(self):
         for schema in ({"type": "object"}, {"anyOf": []}, {"anyOf": [{"type": "object"}]}, {"type": "array", "items": {"type": "array"}}, {}):
@@ -963,10 +947,7 @@ class ToolsTest(unittest.TestCase):
         with self.assertRaises(tools.TooComplex):
             tools.choices_json({"type": "string"})
 
-    def test_valid_and_escapes(self):
-        self.assertTrue(tools.valid("light", {"name": "a", "level": 3}, [LIGHT]))
-        for args in ({"level": 3}, {"name": "a", "level": 101}, {"name": "a", "x": 1}, {"name": 5}):
-            self.assertFalse(tools.valid("light", args, [LIGHT]), args)
+    def test_escapes(self):
         q = tools.Q
         text = "<|tool_call>call:f{a:%ssay \\\"hi\\\"%s}<tool_call|>" % (q, q)
         self.assertEqual(tools.parse_calls(text, {"f"}, True)[1], [("f", {"a": 'say "hi"'})])
@@ -980,17 +961,10 @@ class ToolsTest(unittest.TestCase):
         for bad in ("<|tool_call>call:g{}<tool_call|>", "<|tool_call>call:f{a:", "<|tool_call>x"):
             self.assertEqual(tools.parse_calls(bad, {"f"}), (bad, []))
 
-    def test_reminder_behind_a_long_beginning(self):
-        user, long = {"role": "user", "content": "Hi"}, {"role": "system", "content": "x " * chat.LONG}
-        done = {"role": "assistant", "content": "Yes"}
-        text = chat.render([long, user, done, user], [LIGHT])
-        self.assertEqual(text.count("Hi" + chat.REMINDER + "<turn|>\n"), 2)
-        self.assertEqual(text.count(chat.REMINDER), 2)
-        self.assertTrue(text.startswith(chat.render([long, user], [LIGHT])))    # nothing is read again
-        self.assertTrue(text.startswith(chat.beginning([long, user], [LIGHT])))
-        for messages, tool_list in (([long, user], ()), ([user], [LIGHT]),
-                                    ([{"role": "system", "content": "short"}, user], [LIGHT])):
-            self.assertNotIn(chat.REMINDER, chat.render(messages, tool_list))
+    def test_nothing_added_behind_a_long_beginning(self):
+        system = {"role": "system", "content": "x " * 10000}
+        text = chat.render([system, {"role": "user", "content": "Hi"}], [LIGHT])
+        self.assertTrue(text.endswith("<|turn>user\nHi<turn|>\n<|turn>model\n"), text[-100:])
 
     def test_parse_normal_quotes(self):
         # in long chats the model sometimes writes JSON's quotes, not its own sign
@@ -1035,17 +1009,15 @@ class ToolApiTest(EngineBase):
         self.assertEqual(json.loads(call["function"]["arguments"]), {"name": "desk", "level": 30})
         sent = self.told()[-1]
         self.assertIn("<|tool>declaration:light{", sent["text"])
-        self.assertNotIn("choices", sent)       # auto: free, and the call fits: no second try
+        self.assertNotIn("choices", sent)       # auto: written freely
         self.assertEqual(len([x for x in self.told() if "text" in x]), 1)
 
-    def test_wrong_call_is_asked_again_in_the_form(self):
+    def test_a_wrong_call_is_handed_over_as_written(self):
         ask = {"messages": [{"role": "user", "content": "BADCALL"}], "tools": [LIGHT]}
         for stream in (False, True):
+            before = len([x for x in self.told() if "text" in x])
             data = self.post(dict(ask, stream=stream))
-            first, second = [x for x in self.told() if "text" in x][-2:]
-            self.assertNotIn("choices", first)
-            self.assertEqual(len(second["choices"]), 1)
-            self.assertEqual(second["text"], first["text"] + "Ok. ")
+            self.assertEqual(len([x for x in self.told() if "text" in x]), before + 1)    # asked once
             if stream:
                 chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
                 deltas = [c["choices"][0]["delta"] for c in chunks]
@@ -1054,7 +1026,20 @@ class ToolApiTest(EngineBase):
             else:
                 message = json.loads(data)["choices"][0]["message"]
                 args, content = message["tool_calls"][0]["function"]["arguments"], message["content"]
-            self.assertEqual((json.loads(args), content), ({"name": "a\nb"}, "Ok. "))
+            self.assertEqual((json.loads(args), content), ({"level": 999}, "Ok. "))
+
+    def test_a_tool_nobody_offered_is_passed_on(self):
+        text = 'Let me look. <|tool_call>call:web_search{query:%s}<tool_call|>'
+        for q in ('"news"', '<|"|>news<|"|>'):
+            calls = server.Calls({"light"})
+            shown = calls.feed(text % q)
+            plain, found = calls.end()
+            self.assertEqual(shown + plain, "Let me look. ")
+            self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in found],
+                             [("web_search", {"query": "news"})])
+        calls = server.Calls({"light"})
+        calls.feed(text.split("}")[0] % '"news"')       # cut off: stays text
+        self.assertEqual(calls.end(), ('<|tool_call>call:web_search{query:"news"', []))
 
     def test_tool_calls_streamed(self):
         data = self.post(self.body(stream=True, tool_choice="required"))
@@ -1153,6 +1138,230 @@ class ToolApiTest(EngineBase):
         self.assertEqual(list(self.app.engine.follow(first))[-1][0], "done")
         self.assertEqual([x["text"] for x in self.told() if "text" in x], ["LONG"])
         self.assertEqual(self.stops(), [{"cmd": "stop", "id": first.fields["id"]}])
+
+
+class ThoughtsTest(unittest.TestCase):
+    """The split of the model's text into thoughts and answer."""
+
+    def split(self, pieces, inside=False, calls=True):
+        t = server.Thoughts(inside, calls)
+        got = [t.feed(p) for p in pieces] + [t.feed("", True)]
+        return "".join(a for a, _ in got), "".join(b for _, b in got)
+
+    def test_whole_and_in_pieces(self):
+        o, c = chat.THOUGHT, chat.THOUGHT_END
+        call = "<|tool_call>call:light{}<tool_call|>"
+        for text, inside, want in (
+                ("Hello <b> there <", False, ("", "Hello <b> there <")),
+                (o + "a\nb\n" + c + "\n\nHi\n", False, ("a\nb", "Hi\n")),
+                ("a\n" + c + "Hi", True, ("a", "Hi")),
+                (c + "Hi", True, ("", "Hi")),
+                (o + c + "Hi", False, ("", "Hi")),
+                (o + "a\n" + c + o + "b\n" + c + "Hi", False, ("a\nb", "Hi")),
+                ("One." + o + "a" + c + "\nTwo.", False, ("a", "One.\nTwo.")),
+                ("a\n" + call, True, ("a", call)),
+                (o + "a" + call, False, ("a", call)),
+                (o + "half a thought\n", False, ("half a thought\n", "")),
+                ("stray" + c + " end", False, ("", "stray end")),
+                ("<|channel>thought\n" + "a" + c + "b", True, ("a", "b"))):
+            for pieces in ([text], list(text), [text[i:i + 3] for i in range(0, len(text), 3)]):
+                self.assertEqual(self.split(pieces, inside), want, (text, pieces))
+
+    def test_without_tools_a_call_in_a_thought_is_thought(self):
+        self.assertEqual(self.split(["<|tool_call>x"], True, False), ("<|tool_call>x", ""))
+
+    def test_text_is_not_held_longer_than_needed(self):
+        t = server.Thoughts(True)
+        self.assertEqual(t.feed("a b\n"), ("a b", ""))
+        self.assertEqual(t.feed("c <ch"), ("\nc ", ""))
+        self.assertEqual(t.feed("x"), ("<chx", ""))
+
+
+class ThinkingTest(EngineBase):
+    def post(self, text="THINK", **more):
+        status, data = self.ask(text, **more)
+        self.assertEqual(status, 200, data)
+        return data
+
+    def message(self, text="THINK", **more):
+        return json.loads(self.post(text, **more))["choices"][0]
+
+    def streamed(self, text="THINK", **more):
+        data = self.post(text, stream=True, stream_options={"include_usage": True}, **more)
+        chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
+        deltas = [c["choices"][0]["delta"] for c in chunks if c["choices"]]
+        finish = [c["choices"][0]["finish_reason"] for c in chunks if c["choices"]][-1]
+        return deltas, finish, chunks[-1]["usage"]
+
+    def sent(self):
+        return [x for x in self.told() if "text" in x][-1]
+
+    def after_tool(self, question="THINK", **more):
+        call = {"id": "1", "type": "function", "function": {"name": "light", "arguments": '{"name": "desk"}'}}
+        body = dict({"tools": [LIGHT], "messages": [
+            {"role": "user", "content": question}, {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "1", "content": '{"success": true}'}]}, **more)
+        status, data = self.request(self.server(server.Api), "/v1/chat/completions", body)
+        self.assertEqual(status, 200, data)
+        return data
+
+    def test_setting(self):
+        options = self.app.settings.options_file
+        self.assertIs(self.app.settings.get()["thinking"], True)
+        with open(options, "w") as f:
+            json.dump({"thinking": False}, f)
+        self.assertIs(self.app.settings.get()["thinking"], False)
+        port = self.server(server.Dashboard)
+        post = lambda body: self.request(port, "/api/settings", body, {"X-Small-Moe": "1"})[0]
+        self.assertEqual(post({"thinking": True}), 200)
+        self.assertIs(self.app.settings.get()["thinking"], True)
+        self.app.settings.set({"reserve_mb": 900})         # another change keeps it
+        self.assertIs(self.app.settings.get()["thinking"], True)
+        for bad in ("yes", 1, None):
+            self.assertEqual(post({"thinking": bad}), 400, bad)
+        with open(options, "w") as f:                      # the configuration page is newer
+            json.dump({"thinking": False, "reserve_mb": 800}, f)
+        self.assertIs(self.app.settings.get()["thinking"], False)
+        with open(os.path.join(HERE, "..", "small_moe", "config.yaml")) as f:
+            config = f.read()
+        self.assertIn("\n  thinking: true\n", config)
+        self.assertIn("\n  thinking: bool\n", config)
+
+    def test_request_fields(self):
+        def check(more, want, setting=True):
+            with open(self.app.settings.options_file, "w") as f:
+                json.dump({"thinking": setting}, f)
+            self.post("hi", **more)
+            sent = self.sent()
+            self.assertEqual("<|think|>" in sent["text"], want, more)
+            self.assertEqual(sent["max"], 4096 if want else 1024, more)
+            self.assertNotIn("think", sent)         # no limit for thoughts
+
+        check({}, True)
+        check({}, False, False)
+        for word in ("none", "minimal"):
+            check({"reasoning_effort": word}, False)
+            check({"reasoning": {"effort": word}}, False)
+        for word in ("low", "medium", "high", "xhigh"):
+            check({"reasoning_effort": word}, True, False)
+            check({"reasoning": {"effort": word}}, True, False)
+        for on in (True, False):
+            check({"reasoning": {"enabled": on}}, on, not on)
+            check({"chat_template_kwargs": {"enable_thinking": on}}, on, not on)
+        # the order: reasoning_effort, reasoning, chat_template_kwargs
+        off = {"chat_template_kwargs": {"enable_thinking": False}}
+        check(dict(off, reasoning_effort="high"), True)
+        check(dict(off, reasoning={"enabled": True}), True)
+        check({"reasoning_effort": "none", "reasoning": {"enabled": True}}, False)
+        for unknown in ({"reasoning_effort": "huge"}, {"reasoning_effort": []}, {"reasoning": "no"},
+                        {"reasoning": {"effort": {}, "enabled": 0}}, {"chat_template_kwargs": []},
+                        {"chat_template_kwargs": {"enable_thinking": "false"}}):
+            check(unknown, True)
+            check(unknown, False, False)
+
+    def test_only_max_tokens_ends_an_answer(self):
+        for limit in (1, 100, 5000):
+            self.post("hi", max_tokens=limit)
+            self.assertEqual(self.sent()["max"], limit)
+            self.assertNotIn("think", self.sent())
+        self.app.settings.set({"context": 2048})
+        self.post("hi")
+        self.assertEqual(self.sent()["max"], 2048)
+
+    def test_a_form_has_no_thought(self):
+        closed = chat.THOUGHT + chat.THOUGHT_END
+        schema = {"type": "json_schema", "json_schema": {"schema": {
+            "type": "object", "properties": {"ok": {"type": "boolean"}}}}}
+        for more in ({"response_format": schema}, {"tools": [LIGHT], "tool_choice": "required"}):
+            self.post("THINK", **more)
+            sent = self.sent()
+            self.assertTrue(sent["text"].endswith("<|turn>model\n" + closed), sent["text"])
+            self.assertIn("<|think|>", sent["text"])        # the start stays the same
+            self.assertNotIn("think", sent)
+        self.after_tool(tool_choice="required")             # the prompt has opened the thought
+        text = self.sent()["text"]
+        self.assertTrue(text.endswith("<tool_response|>" + closed), text)
+        self.assertEqual(text.count("<|channel>"), 1)
+        self.post("hi", response_format=schema, reasoning_effort="none")
+        self.assertNotIn("<|channel>", self.sent()["text"])
+
+    def test_answer_usage_and_log(self):
+        for text in ("THINK", "THINK LETTERS"):
+            r = json.loads(self.post(text))
+            message = r["choices"][0]["message"]
+            self.assertEqual(message, {"role": "assistant", "content": "Hello there سلام",
+                                       "reasoning_content": "Let me see."})
+            n = r["usage"]["completion_tokens_details"]["reasoning_tokens"]
+            self.assertEqual(n, 5 if text == "THINK" else len("thought\nLet me see.\n") + 1)
+            self.assertEqual(self.app.log[-1]["thought"], n)
+            deltas, finish, usage = self.streamed(text)
+            self.assertEqual("".join(d.get("content", "") for d in deltas), "Hello there سلام")
+            self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "Let me see.")
+            self.assertEqual((finish, usage["completion_tokens_details"]), ("stop", {"reasoning_tokens": n}))
+            kinds = [k for d in deltas for k in d if k in ("content", "reasoning_content") and d[k]]
+            self.assertEqual(kinds, sorted(kinds, reverse=True))      # thoughts first
+        r = json.loads(self.post("hi"))
+        self.assertNotIn("reasoning_content", r["choices"][0]["message"])
+        self.assertNotIn("completion_tokens_details", r["usage"])
+        self.assertEqual(self.app.log[-1]["thought"], 0)
+        self.assertNotIn("reasoning_content", self.message(include_reasoning=False)["message"])
+        deltas, _, _ = self.streamed(include_reasoning=False)
+        self.assertFalse(any("reasoning_content" in d for d in deltas))
+
+    def test_tool_call_after_and_inside_a_thought(self):
+        for text in ("THINK CALL", "THINK CALL NOCLOSE", "THINK CALL NOCLOSE LETTERS"):
+            r = self.message(text, tools=[LIGHT])
+            self.assertEqual(r["finish_reason"], "tool_calls", text)
+            # what was written before the call of an unclosed thought belongs to the thought
+            content, thought = (None, "Let me see.Sure. ") if "NOCLOSE" in text else ("Sure. ", "Let me see.")
+            self.assertEqual((r["message"]["content"], r["message"]["reasoning_content"]),
+                             (content, thought), text)
+            self.assertEqual(json.loads(r["message"]["tool_calls"][0]["function"]["arguments"]),
+                             {"name": "desk", "level": 30})
+            deltas, finish, _ = self.streamed(text, tools=[LIGHT])
+            self.assertEqual(("".join(d.get("content", "") for d in deltas), finish), (content or "", "tool_calls"))
+
+    def test_confirm_after_a_thought(self):
+        for text in ("THINK QUIET", "THINK QUIET LETTERS"):
+            message = json.loads(self.after_tool(text))["choices"][0]["message"]
+            self.assertTrue(self.sent()["text"].endswith(chat.THOUGHT))
+            self.assertEqual((message["content"], message["reasoning_content"]), ("Done.", "Let me see."))
+            data = self.after_tool(text, stream=True)
+            chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
+            deltas = [c["choices"][0]["delta"] for c in chunks]
+            self.assertEqual("".join(d.get("content", "") for d in deltas), "Done.")
+            self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "Let me see.")
+
+    def test_limit_inside_a_thought(self):
+        r = self.message(max_tokens=3)
+        self.assertEqual((r["finish_reason"], r["message"]["content"], r["message"]["reasoning_content"]),
+                         ("length", "", "Let me"))
+        deltas, finish, _ = self.streamed(max_tokens=3)
+        self.assertEqual(("".join(d.get("content", "") for d in deltas), finish), ("", "length"))
+        message = json.loads(self.after_tool("THINK QUIET", max_tokens=1))["choices"][0]
+        self.assertEqual((message["finish_reason"], message["message"]["content"]), ("length", ""))
+
+    def test_model_list(self):
+        about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
+        for name in ("reasoning", "reasoning_effort", "include_reasoning"):
+            self.assertIn(name, about["supported_parameters"])
+
+    def test_chat_box(self):
+        port = self.server(server.Dashboard)
+
+        def lines(**more):
+            body = dict({"messages": [{"role": "user", "content": "THINK LETTERS"}]}, **more)
+            data = self.request(port, "/api/chat", body, {"X-Small-Moe": "1"})[1]
+            return [json.loads(x) for x in data.splitlines()]
+
+        got = lines(reasoning_effort="none")            # the dashboard follows the setting
+        self.assertEqual("".join(x.get("thought", "") for x in got), "Let me see.")
+        self.assertEqual("".join(x.get("text", "") for x in got), "Hello there سلام")
+        self.assertIn("done", got[-1])
+        self.assertIn("<|think|>", self.sent()["text"])
+        self.app.settings.set({"thinking": False})
+        lines()
+        self.assertNotIn("<|think|>", self.sent()["text"])
 
 
 def list_tool(mark="", size=2000):
@@ -1292,7 +1501,7 @@ class KeptListTest(EngineBase):
         self.use()
         self.wait(self.saved)
         read, save = self.told()[-2:]
-        head = chat.beginning([{"role": "user", "content": "hi"}], [list_tool()])
+        head = chat.beginning([{"role": "user", "content": "hi"}], [list_tool()], True)
         self.assertEqual((read["text"], read["max"], save["cmd"]), (head, 1, "save"))
         self.assertEqual(save["file"], self.app.keeper.part)
         self.assertFalse(os.path.exists(self.app.keeper.part))
@@ -1304,19 +1513,19 @@ class KeptListTest(EngineBase):
         m = len(self.told())
         self.use()
         time.sleep(0.4)
-        self.assertEqual(self.since(m), [1024])         # held already: no load, no new save
+        self.assertEqual(self.since(m), [4096])         # held already: no load, no new save
 
         self.chat("x")                                  # the second chat: the list stays
         m = len(self.told())
         self.use()
         time.sleep(0.4)
-        self.assertEqual(self.since(m), [1024])
+        self.assertEqual(self.since(m), [4096])
 
         self.chat("FORGET")                             # the engine lost it
         m = len(self.told())
         self.use()
         time.sleep(0.4)
-        self.assertEqual(self.since(m), ["load", 1024])
+        self.assertEqual(self.since(m), ["load", 4096])
 
     def chat(self, text):
         list(self.app.engine.follow(self.app.ask({"messages": [{"role": "user", "content": text}]},
@@ -1368,7 +1577,7 @@ class KeptListTest(EngineBase):
         with patch:
             self.use(question="NOHELD")
             self.wait(lambda: lines)
-        self.assertEqual(self.since(m), [1024])         # answered, nothing loaded
+        self.assertEqual(self.since(m), [4096])         # answered, nothing loaded
         self.assertEqual((lines[0]["held"], lines[0]["common"], lines[0]["loaded"]), (-1, -1, False))
 
     def test_warm_up_for_a_new_engine_stops_for_a_request(self):
@@ -1494,7 +1703,7 @@ class CoreTestTest(EngineBase):
             status = self.finish()
         self.assertIn("question", status["problem"])
         self.assertIsNone(status["result"])
-        self.assertEqual([x["text"].split("\n")[1][:4] for x in self.runs()], ["LONG", "hi<t"])
+        self.assertEqual([x["text"].split("<|turn>user\n")[1][:4] for x in self.runs()], ["LONG", "hi<t"])
         self.assertEqual(self.runs()[-1]["try"], {"cap": 0, "read_cap": 0, "guess": -1, "debug": 0})
         self.assertIn("stop", [x.get("cmd") for x in self.told()])
         self.assertEqual(self.lines, [])
@@ -1854,7 +2063,7 @@ class CostAppTest(EngineBase):
 
 
 class ModelsTest(EngineBase):
-    """Two models: the default one is on the card, the Mobile one is on a server."""
+    """The default model is on the card, the Mobile one and E4B are on a server."""
     PAGE = {"X-Small-Moe": "1"}
 
     def more(self):
@@ -1867,7 +2076,8 @@ class ModelsTest(EngineBase):
         return {"host": "http://127.0.0.1:%d" % self.web.server_port}
 
     def more_files(self):
-        return {MOBILE: (("e/f", STORED, len(PHONE), "model.safetensors"), self.files[1])}
+        return {MOBILE: (("e/f", STORED, len(PHONE), "model.safetensors"), self.files[1]),
+                E4B: (("g/h", BIG_STORED, len(BIG)), ("i/j", BIG_HELPER, len(BIG_HELP)))}
 
     def setUp(self):
         super().setUp()
@@ -1993,17 +2203,17 @@ class ModelsTest(EngineBase):
         self.assertEqual(self.post("/api/model/remove", {"model": MOBILE})[0], 400)
         freed = self.models()[D]["on_card"]
         self.assertEqual(freed, sum(os.path.getsize(os.path.join(self.dir, "model", n))
-                                    for n in (download.GGUF, "gemma.sme")))
+                                    for n in (GGUF, "gemma.sme")))
         self.assertEqual(self.post("/api/model/remove", {"model": D})[0], 200)
         left = os.listdir(os.path.join(self.dir, "model"))
-        self.assertIn(download.HELPER, left)
-        self.assertNotIn(download.GGUF, left)
+        self.assertIn(HELPER, left)
+        self.assertNotIn(GGUF, left)
         self.assertNotIn("gemma.sme", left)
         m = self.models()
         self.assertEqual((m["active"], m[MOBILE]["ready"], m[D]["on_card"]), (MOBILE, True, 0))
         self.assertEqual(m[D]["missing"], self.files[0][2])
         # word lists are built from the helper now
-        self.assertEqual(self.app.gguf(), os.path.join(self.dir, "model", download.HELPER))
+        self.assertEqual(self.app.gguf(), os.path.join(self.dir, "model", HELPER))
         with open(os.path.join(self.dir, "model", "model.json")) as f:
             self.assertIn(STORED, json.load(f))
 
@@ -2070,13 +2280,112 @@ class ModelsTest(EngineBase):
         with mock.patch.dict(catalog.MODELS, {"third": third}):
             app = state.App(self.dir, sme=FAKE, files={D: self.files, "third": (
                 ("e/f", "third.safetensors", len(PHONE), "model.safetensors"), self.files[1])})
-            self.assertEqual(list(app.models_status()["all"]), [D, MOBILE, "third"])
+            self.assertEqual(list(app.models_status()["all"]), [D, MOBILE, E4B, "third"])
             with open(os.path.join(app.folder, "third.safetensors"), "wb") as f:
                 f.write(PHONE)
             self.assertEqual(app.models_status()["all"]["third"]["on_card"], len(PHONE))
             app.remove_model("third")
             self.assertFalse(os.path.exists(os.path.join(app.folder, "third.safetensors")))
-            self.assertTrue(os.path.exists(os.path.join(app.folder, download.HELPER)))
+            self.assertTrue(os.path.exists(os.path.join(app.folder, HELPER)))
+
+    def on_card(self):
+        return set(os.listdir(self.app.folder))
+
+    def use(self, name):
+        self.assertEqual(self.post("/api/model/use", {"model": name})[0], 200)
+        sme = catalog.MODELS[name]["prepared"]
+        self.tick_until(lambda: self.runs(sme) and self.app.engine.status()["state"] == "ready")
+
+    def converted_from(self, name):
+        with open(self.app.converters[name].out, "rb") as f:
+            return json.loads(f.read(1024)[512:].rstrip(b"\0"))
+
+    def test_each_model_has_its_helper(self):
+        app = state.App(self.dir, sme=FAKE)         # the lists of the table itself
+        listed = {n: [(f["repo"], f["remote"], f["size"]) for f in d.files] for n, d in app.downloaders.items()}
+        self.assertEqual(listed[E4B], [
+            ("google/gemma-4-E4B-it-qat-q4_0-gguf", "gemma-4-E4B_q4_0-it.gguf", 5154941280),
+            ("ggml-org/gemma-4-E4B-it-GGUF", "mtp-gemma-4-E4B-it-Q4_0.gguf", 59678240)])
+        self.assertEqual(listed[D][1], listed[MOBILE][1])
+        self.assertEqual(listed[D][1], ("ggml-org/gemma-4-E2B-it-GGUF", "mtp-gemma-4-E2B-it-Q4_0.gguf", 59235872))
+        self.assertEqual(app.downloaders[E4B].spare, 4 * 10 ** 9)
+        self.assertEqual(app.converters[E4B].out, os.path.join(app.folder, "gemma-4-e4b.sme"))
+
+    def test_update_of_a_card_with_e2b_downloads_nothing(self):
+        before = self.on_card()
+        for _ in range(3):
+            self.app.tick()
+        m = self.models()
+        self.assertEqual((m["active"], m[D]["ready"], m[D]["missing"]), (D, True, 0))
+        self.assertEqual((m[E4B]["missing"], m[E4B]["on_card"], m[E4B]["downloaded"]),
+                         (len(BIG) + len(BIG_HELP), 0, False))
+        self.assertEqual(Fake.ranges, [])
+        self.assertLessEqual(before, self.on_card())        # no file lost
+
+    def test_e4b_its_helper_and_42_layers(self):
+        self.use(E4B)
+        self.assertEqual(Fake.ranges, [None, None])         # the model and its own helper
+        self.assertEqual(self.converted_from(E4B), [BIG_STORED, BIG_HELPER])
+        self.assertEqual(self.converted_from(D), [GGUF, HELPER])
+        self.assertEqual((len(self.app.layers()), len(self.app.resident()[1])), (42, 42))
+        self.assertEqual(self.ask("hi")[0], 200)
+        # E2B goes: nothing else needs its helper, so that goes too
+        mine = sum(os.path.getsize(os.path.join(self.app.folder, n)) for n in (GGUF, "gemma.sme", HELPER))
+        self.assertEqual(self.models()[D]["on_card"], mine)
+        self.assertEqual(self.post("/api/model/remove", {"model": D})[0], 200)
+        self.assertFalse({GGUF, "gemma.sme", HELPER} & self.on_card())
+        self.assertLessEqual({BIG_STORED, BIG_HELPER, "gemma-4-e4b.sme"}, self.on_card())
+        self.assertEqual(self.models()[D]["missing"], self.files[0][2] + self.files[1][2])
+        self.assertEqual(self.models()[MOBILE]["on_card"], 0)
+        self.assertEqual(self.app.vocabulary(), len(BIG_HELP))
+
+    def test_removing_e4b_removes_only_its_helper(self):
+        self.use(E4B)
+        self.use(D)
+        self.assertEqual(self.post("/api/model/remove", {"model": E4B})[0], 200)
+        self.assertFalse({BIG_STORED, BIG_HELPER, "gemma-4-e4b.sme"} & self.on_card())
+        self.assertLessEqual({GGUF, "gemma.sme", HELPER}, self.on_card())
+        self.assertEqual(self.models()[E4B]["missing"], len(BIG) + len(BIG_HELP))
+        self.assertNotIn(BIG_HELPER, self.app.downloaders[E4B]._saved_meta())
+
+    def test_shared_helper_stays_while_one_e2b_needs_it(self):
+        self.use_mobile()
+        self.use(E4B)
+        self.assertEqual(self.post("/api/model/remove", {"model": D})[0], 200)
+        self.assertIn(HELPER, self.on_card())
+        self.assertEqual(self.post("/api/model/remove", {"model": MOBILE})[0], 200)
+        self.assertNotIn(HELPER, self.on_card())
+        self.assertIn(BIG_HELPER, self.on_card())
+
+    def test_delete_all_with_e4b(self):
+        self.use(E4B)
+        self.assertEqual(self.post("/api/model/delete", {})[0], 200)
+        self.assertFalse([n for n in self.on_card() if not n.endswith(".log")])
+
+    def test_contexts_of_e4b(self):
+        offered = dict(catalog.contexts(E4B))
+        self.assertEqual(list(offered), list(catalog.CONTEXTS))
+        self.assertEqual((offered[8192], offered[131072]), (80 * 10 ** 6 + 8192 * 13380, 1833743360))
+
+    def test_warning_when_the_pi_is_too_small(self):
+        def warnings(space, own=0):
+            with mock.patch.object(state, "meminfo", return_value=(8 * GB, space)), \
+                    mock.patch.object(state, "rss_anon", return_value=own):
+                return {n: m["warnings"] for n, m in self.app.models_status()["all"].items()}
+
+        small = warnings(4 * GB)    # E4B: 3.1 + 0.08 + words * 13380 bytes + 0.7 GB
+        self.assertEqual(sorted(small[E4B]), [16384, 32768, 65536, 131072])
+        self.assertIn("This may be too much for this Pi", small[E4B][16384])
+        self.assertIn("4.1 GB", small[E4B][16384])
+        self.assertEqual((small[D], small[MOBILE]), ({}, {}))
+        self.assertEqual(warnings(8 * GB)[E4B], {})
+        with mock.patch.object(self.app.engine, "pid", return_value=1):     # its own memory comes back
+            self.assertEqual(sorted(warnings(4 * GB, GB)[E4B]), [131072])
+        self.assertEqual(warnings(0)[E4B], {})              # size of the memory unknown
+        self.app.settings.set({"context": 12000, "reserve_mb": 3000})
+        self.assertIn(12000, warnings(6 * GB)[E4B])         # a length that is not in the list
+        # said, not forbidden
+        self.assertEqual(self.post("/api/model/use", {"model": E4B})[0], 200)
 
     def test_table_config_and_docs_agree(self):
         root = os.path.join(HERE, "..")
@@ -2093,7 +2402,7 @@ class ModelsTest(EngineBase):
 
     def test_word_table_is_read_once(self):
         words = self.app.wordlists
-        gguf_vocab(os.path.join(self.app.folder, download.HELPER), VOCAB, TYPES)
+        gguf_vocab(os.path.join(self.app.folder, HELPER), VOCAB, TYPES)
         with mock.patch.object(state.download.Downloader, "complete", return_value=True), \
                 mock.patch.object(wordlist, "read_vocab", wraps=wordlist.read_vocab) as read:
             self.wait(lambda: words.status()["scripts"])

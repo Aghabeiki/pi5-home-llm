@@ -56,6 +56,8 @@
     <h2>Model</h2>
     <label>Model<select id="m-choice"></select></label>
     <p id="m-facts" class="note"></p>
+    <p id="m-note" class="note"></p>
+    <p id="m-room" class="error" hidden></p>
     <p id="m-problem" class="error" hidden></p>
     <p id="m-use" class="note"></p>
     <div id="m-ask" class="ask" hidden>
@@ -167,8 +169,11 @@
       <label>Cores for reading<select name="read_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
       <label>Cores for writing<select name="write_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
       <label>Longest chat (context window, in words)<select name="context"></select></label>
+      <p id="c-warn" class="error" hidden></p>
       <p class="note">Question, chat so far and answer together. The list ends at what the model can take. The memory is for a full chat. Reading a long text takes time: about a minute for 8,000 words.</p>
       <label>Short answer after a home command, when the model writes nothing (empty field = only what the model writes)<input name="short_answer" type="text" maxlength="100" dir="auto" autocomplete="off"></label>
+      <p><label class="check"><input type="checkbox" name="thinking"> Think before answering</label></p>
+      <p class="note">Better with tools and harder questions, but the answer takes longer.</p>
       <h3>For the cost of the answers</h3>
       <label>Price of 1 kWh (0–5, 0 = not filled in)<input name="power_price" type="text" inputmode="decimal" autocomplete="off" data-decimal required></label>
       <label>Extra watts while the model works (0–50)<input name="power_watts" type="text" inputmode="decimal" autocomplete="off" data-decimal required></label>

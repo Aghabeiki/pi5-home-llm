@@ -26,8 +26,7 @@ import sdtest
 import tools
 import wordlists
 
-VERSION = "0.3.3"
-LAYERS = 35
+VERSION = "0.4.0"
 RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
           "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
 HISTORY_STEP, HISTORY_LEN = 30, 120
@@ -38,6 +37,8 @@ SETTLED = 120           # seconds the engine has to live before the change count
 SHORT = 100             # letters of the short answer after a home command
 LOG_LEN = 50
 MAX_TOKENS = 1024
+# what "reasoning_effort" means: the model can only think or not
+EFFORTS = {"none": False, "minimal": False, "low": True, "medium": True, "high": True, "xhigh": True}
 TRY = {"cap": (0, 4), "read_cap": (0, 4), "tile_kb": (16, 512), "prefetch": (0, 4096), "guess": (-1, 4), "exact": (0, 1)}
 
 
@@ -78,6 +79,8 @@ def clean_settings(values):
             out[key] = v
     if cost.good_currency(values.get("currency")):
         out["currency"] = values["currency"]
+    if type(values.get("thinking")) is bool:
+        out["thinking"] = values["thinking"]
     v = values.get("short_answer")
     if isinstance(v, str) and len(v) <= SHORT and v.isprintable():
         out["short_answer"] = v.strip()
@@ -85,7 +88,8 @@ def clean_settings(values):
 
 
 DEFAULTS = dict({k: r[2] for k, r in list(RANGES.items()) + list(cost.LIMITS.items())},
-                currency=cost.CURRENCY, model=catalog.DEFAULT, short_answer="Done.")
+                currency=cost.CURRENCY, model=catalog.DEFAULT, short_answer="Done.",
+                thinking=True)
 
 
 class Settings:
@@ -341,6 +345,21 @@ def rss_anon(pid):
     return 0
 
 
+def memory_warnings(name, chosen, space, reserve):
+    """{words: sentence} for the lengths of a chat (the offered ones and the
+    chosen one) with which the model may not fit into `space`, the bytes that
+    the rest of the system leaves. Only said, never forbidden."""
+    m, out = catalog.MODELS[name], {}
+    if not space:           # unknown
+        return out
+    for words in {chosen, *(n for n, _ in catalog.contexts(name))}:
+        need = m["ram"] + m["chat_ram"][0] + words * m["chat_ram"][1] + reserve
+        if need > space:
+            out[words] = ("This may be too much for this Pi: the model, a full chat and the memory "
+                          "left free need about %.1f GB; what else runs leaves %.1f GB." % (need / 1e9, space / 1e9))
+    return out
+
+
 class Converter:
     """Runs `sme convert` once, after the download. One per model."""
 
@@ -375,7 +394,7 @@ class Converter:
             if shutil.disk_usage(self.folder).free < need:
                 self.error = "Not enough free space to prepare the model: %.1f GB needed." % (need / 1e9)
                 return
-            helper = os.path.join(self.folder, download.HELPER)
+            helper = os.path.join(self.folder, catalog.MODELS[self.name]["helper"][1])
             p = subprocess.Popen([self.sme, "convert", self.source, helper, self.out],
                                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                  errors="replace")
@@ -404,15 +423,33 @@ def number_of(value, low, high, default, name, whole=False):
     return value
 
 
+def wants_thinking(body, default):
+    """What the request says about thinking; unknown values count as nothing said."""
+    def effort(v):
+        return EFFORTS.get(v) if isinstance(v, str) else None
+
+    def switch(d, key):
+        return d[key] if isinstance(d, dict) and type(d.get(key)) is bool else None
+
+    reasoning = body.get("reasoning")
+    for said in (effort(body.get("reasoning_effort")),
+                 effort(reasoning.get("effort")) if isinstance(reasoning, dict) else None,
+                 switch(reasoning, "enabled"),
+                 switch(body.get("chat_template_kwargs"), "enable_thinking")):
+        if said is not None:
+            return said
+    return default
+
+
 class Asked:
     """A request that was handed to the engine."""
 
-    def __init__(self, job, limit, fields, tool_list, forced, again, confirm=""):
-        self.job, self.limit, self.fields, self.tools = job, limit, fields, tool_list
+    def __init__(self, job, limit, fields, tool_list, forced, confirm="", inside=False):
+        self.job, self.limit, self.fields = job, limit, fields
         self.names = {t["function"]["name"] for t in tool_list}
         self.forced = forced        # the calls are written in the engine's form
-        self.again = again          # choices for a second try, or None
         self.confirm = confirm      # sentence for an empty answer after an action, or ""
+        self.inside = inside        # the prompt ends inside a thought
 
 
 class App:
@@ -425,10 +462,10 @@ class App:
         folder = os.path.join(data_dir, "model")
         self.folder = folder
         self.downloaders = {}
-        for name, m in catalog.MODELS.items():
+        for name in catalog.MODELS:
             self.downloaders[name] = download.Downloader(
                 folder, host=host, files=(files or {}).get(name) or catalog.files(name),
-                spare=m["prepared_size"] + 9 * 10 ** 8)
+                spare=catalog.spare(name))
         self.converters = {name: Converter(sme, folder, name) for name in catalog.MODELS}
         # the model in use, and the one before it while the change is on trial
         self.used_file = os.path.join(data_dir, "used-model.json")
@@ -465,7 +502,7 @@ class App:
         self._preloaded = False         # the model was asked for once after the start
         self.lock = threading.Lock()
 
-    # ---- the two models ----
+    # ---- the models ----
 
     def wanted(self):
         """The model the user chose."""
@@ -514,15 +551,22 @@ class App:
         for name, m in catalog.MODELS.items():
             if m["stored"].endswith(".gguf") and self.downloaders[name].complete():
                 return self.converters[name].source
-        helper = os.path.join(self.folder, download.HELPER)
-        return helper if any(d.complete() for d in self.downloaders.values()) else None
+        if any(d.complete() for d in self.downloaders.values()):
+            return self._any_helper()
+        return None
+
+    def _any_helper(self):
+        """The first helper file on the card (all have the same words), or None."""
+        for m in catalog.MODELS.values():
+            path = os.path.join(self.folder, m["helper"][1])
+            if os.path.isfile(path):
+                return path
+        return None
 
     def vocabulary(self):
-        """A number that stays while the words stay the same: the helper's size."""
-        try:
-            return os.path.getsize(os.path.join(self.folder, download.HELPER))
-        except OSError:
-            return 0
+        """A number that stays while the words stay the same: a helper's size."""
+        helper = self._any_helper()
+        return os.path.getsize(helper) if helper else 0
 
     def layers(self, name=None):
         """(offset, length) per layer of a converted file (without name: of the
@@ -542,7 +586,7 @@ class App:
         return info[1]
 
     def _stop_downloads(self, but, wait=0):
-        """Only one download at a time: they share the helper file."""
+        """Only one download at a time: some share a helper file."""
         for name, downloader in self.downloaders.items():
             if name != but and downloader.busy():
                 downloader.stop(wait=wait)
@@ -584,15 +628,35 @@ class App:
             if self.converters[name].error:
                 self.converters[name].error = ""     # try again
 
-    def model_bytes_on_card(self, name):
-        """What "Remove from the card" would free: not the shared helper."""
+    @staticmethod
+    def _bytes_of(paths):
+        """Bytes of these files and of their unfinished ".part" files."""
         total = 0
-        for path in (self.converters[name].source, self.converters[name].out):
+        for path in paths:
             for path in (path, path + ".part"):
                 try:
                     total += os.path.getsize(path)
                 except OSError:
                     pass
+        return total
+
+    def _own_bytes(self, name):
+        """Bytes of the files only this model has: not its helper."""
+        return self._bytes_of((self.converters[name].source, self.converters[name].out))
+
+    def helpers_in_use(self, but):
+        """Helper files that a model other than `but` needs: one that is on the
+        card or being downloaded."""
+        return {m["helper"][1] for name, m in catalog.MODELS.items()
+                if name != but and (self._own_bytes(name) or self.downloaders[name].busy())}
+
+    def model_bytes_on_card(self, name):
+        """What "Remove from the card" would free; the helper only if no other
+        model needs it."""
+        total = self._own_bytes(name)
+        helper = catalog.MODELS[name]["helper"][1]
+        if total and helper not in self.helpers_in_use(name):
+            total += self._bytes_of((os.path.join(self.folder, helper),))
         return total
 
     def remove_model(self, name):
@@ -606,7 +670,7 @@ class App:
             raise ValueError("This model is being prepared. Try again when it is done.")
         if self.wanted() == name:
             self.settings.set({"model": active})
-        if not self.downloaders[name].delete(keep=(download.HELPER,)):
+        if not self.downloaders[name].delete(keep=self.helpers_in_use(name)):
             return False
         for path in (converter.out, converter.out + ".part"):
             if os.path.exists(path):
@@ -615,6 +679,8 @@ class App:
         self._layers.pop(name, None)
 
     def models_status(self):
+        s, available, pid = self.settings.get(), meminfo()[1], self.engine.pid()
+        space = available + rss_anon(pid) if available and pid else available   # without the app itself
         out = {"wanted": self.wanted(), "active": self.active(), "default": catalog.DEFAULT,
                "free": shutil.disk_usage(self.folder).free, "problem": self.model_problem, "all": {}}
         for name, m in catalog.MODELS.items():
@@ -623,7 +689,8 @@ class App:
             missing = 0 if downloader.complete() else downloader.size - downloader.done
             out["all"][name] = {
                 "name": m["name"], "download": downloader.size, "card": downloader.size + m["prepared_size"],
-                "ram": m["ram"], "contexts": catalog.contexts(name),
+                "ram": m["ram"], "contexts": catalog.contexts(name), "note": m["note"],
+                "warnings": memory_warnings(name, s["context"], space, s["reserve_mb"] * 10 ** 6),
                 "ready": self.layers(name) is not None, "downloaded": downloader.complete(),
                 "missing": missing, "short": max(0, downloader.need() - out["free"]),
                 "on_card": self.model_bytes_on_card(name), "preparing": converter.running,
@@ -778,7 +845,7 @@ class App:
             self.settings.set({"word_list": name})      # other arguments: the engine starts again
 
     def delete_model(self):
-        """The dashboard's "Delete all": both models and the helper."""
+        """The dashboard's "Delete all": every model and helper."""
         if any(c.running for c in self.converters.values()):
             return False
         for downloader in self.downloaders.values():
@@ -823,10 +890,15 @@ class App:
                 raise tools.BadTools("Use tools or a json_schema, not both.")
             inner = form.get("json_schema")
             schema = inner.get("schema") if isinstance(inner, dict) else None
-        text = chat.render(body.get("messages"), tool_list)
-        most = self.settings.get()["context"]
+        settings = self.settings.get()
+        thinking = settings["thinking"]
+        if source == "api":
+            thinking = wants_thinking(body, thinking)
+        text = chat.render(body.get("messages"), tool_list, thinking)
+        most = settings["context"]
         limit = body.get("max_completion_tokens", body.get("max_tokens"))
-        limit = min(number_of(limit, 1, 10 ** 6, MAX_TOKENS, "max_tokens", whole=True), most)
+        default = MAX_TOKENS * 4 if thinking else MAX_TOKENS     # thoughts count too
+        limit = min(number_of(limit, 1, 10 ** 6, default, "max_tokens", whole=True), most)
         stop = body.get("stop") or []
         stop = [stop] if isinstance(stop, str) else stop
         if not (isinstance(stop, list) and len(stop) <= 4
@@ -839,47 +911,26 @@ class App:
         if "sme_try" in body:
             fields["try"] = engine_try(body["sme_try"])
         allowed = [t for t in tool_list if only in (None, t["function"]["name"])]
-        again = None
         if form["type"] == "json_schema":
             fields["choices"] = tools.choices_json(schema)
-        elif allowed and choice == "auto":
-            # The engine's forms have no free text, so the model writes freely.
-            # A call that does not fit its schema is asked again in the form.
-            try:
-                again = tools.choices_calls(allowed)
-            except tools.TooComplex:
-                pass
-        elif allowed:
+        elif allowed and choice != "auto":      # with "auto" the model writes freely
             fields["choices"] = tools.choices_calls(allowed)
+        if thinking and "choices" in fields:
+            # A form leaves no room for thoughts. The start stays as with thinking, so
+            # that nothing is read again, and the thought is closed at once.
+            fields["text"] += (chat.THOUGHT_END if text.endswith(chat.THOUGHT)
+                               else chat.THOUGHT + chat.THOUGHT_END)
         if self.memory_state == "danger":
             raise engine.Unavailable("Too little memory is free. Try again later.")
         forced = "choices" in fields and form["type"] == "text"
         confirm = ""
         if schema is None:
             confirm = answers.confirmation(body["messages"], self.settings.get()["short_answer"])
-        head = chat.beginning(body["messages"], tool_list) if tool_list else None
+        head = chat.beginning(body["messages"], tool_list, thinking) if tool_list else None
         self.coretest.stop()
         job = self.engine.submit(fields, source, head)
-        return Asked(job, limit, fields, allowed, forced, again, confirm)
-
-    def repair(self, asked, before, name, gone, spent):
-        """The call once more, in the forced form, after the text `before`. "" if that failed.
-        The seconds it took are added to the list `spent`."""
-        same = [c for c, t in zip(asked.again, asked.tools) if t["function"]["name"] == name]
-        fields = dict(asked.fields, text=asked.fields["text"] + before, choices=same or asked.again, stop=[])
-        fields.pop("id", None)
-        try:
-            job = self.engine.submit(fields, "api")
-        except engine.Unavailable:
-            return ""
-        out = []
-        for kind, value in self.engine.follow(job, gone):
-            if kind == "text":
-                out.append(value)
-            elif kind == "done":
-                spent.append(cost.seconds_of(value))
-                return "".join(out)
-        return ""
+        return Asked(job, limit, fields, allowed, forced, confirm,
+                     fields["text"].endswith(chat.THOUGHT))
 
     def _log(self, job, done):
         if job.source == "test":
@@ -889,7 +940,8 @@ class App:
             return v if type(v) in (int, float) and v >= 0 else 0
         entry = {"t": int(time.time()), "from": job.source, "model": self.running_model(),
                  "read": max(0, num("prompt_n") - num("cached_n")), "cached": num("cached_n"),
-                 "written": num("n"), "read_s": num("read_s"), "write_s": num("write_s"),
+                 "written": num("n"), "thought": num("think_n"),
+                 "read_s": num("read_s"), "write_s": num("write_s"),
                  "draft_n": num("draft_n"), "draft_ok": num("draft_ok")}
         m = self.memory_now()
         price = self.answer_cost(cost.seconds_of(entry))
@@ -1093,6 +1145,7 @@ class Demo:
 
     TOTAL = 7944 << 20
     ANSWER = "This is demo data. No model is running, so this text is not an answer."
+    THOUGHT = "A made-up thought, to show where the model's thoughts would be."
 
     def state(self, settings):
         if not cost.filled(settings):       # made-up prices, so that there is something to see
@@ -1101,8 +1154,10 @@ class Demo:
         history = [{"t": now - (119 - i) * HISTORY_STEP, "room": int(2.2e9 + 3e8 * ((i // 20) % 2)),
                     "model_resident": 14 * 10 ** 8, "temp_c": 52.0 + (i % 17) / 3} for i in range(120)]
         room = history[-1]["room"]
+        files = catalog.files(catalog.DEFAULT)
+        steps = catalog.MODELS[catalog.DEFAULT]["layers"]
         requests = [{"t": now - 60 * i, "from": "chat" if i % 2 else "api", "model": catalog.DEFAULT, "read": 120 + 7 * i, "cached": 300,
-                     "written": 40 + 11 * i, "read_s": 1.5, "write_s": 4.0 + i, "draft_n": 30, "draft_ok": 18}
+                     "written": 40 + 11 * i, "thought": 25 * i if settings["thinking"] else 0, "read_s": 1.5, "write_s": 4.0 + i, "draft_n": 30, "draft_ok": 18}
                     for i in range(1, 5)]
         total = {"read_s": 2900, "write_s": 9800, "words": 512000, "answers": 640, "since": now - 30 * 86400}
         return {"settings": settings, "cost": cost.summary(settings, requests, total),
@@ -1112,13 +1167,13 @@ class Demo:
                            "model_resident": 14 * 10 ** 8, "engine_own": 2 * 10 ** 8, "room": room,
                            "reserve": 7 * 10 ** 8, "psi_some10": 0.4, "state": "working"},
                 "engine": {"state": "ready", "error": "", "waiting": 0},
-                "model": {"files": [{"name": f[1], "size": f[2], "have": f[2]} for f in download.FILES],
-                          "size": sum(f[2] for f in download.FILES), "sha_ok": True,
-                          "download": {"state": "done", "done": sum(f[2] for f in download.FILES),
+                "model": {"files": [{"name": f[1], "size": f[2], "have": f[2]} for f in files],
+                          "size": sum(f[2] for f in files), "sha_ok": True,
+                          "download": {"state": "done", "done": sum(f[2] for f in files),
                                        "speed": 0, "eta_s": None, "error": ""},
                           "convert": {"running": False, "error": "", "ready": True}},
-                "models": demo_models(),
-                "layers": [1.0] * 25 + [0.5] * 4 + [0.0] * (LAYERS - 29),
+                "models": demo_models(settings),
+                "layers": [1.0] * 25 + [0.5] * 4 + [0.0] * (steps - 29),
                 "history": history, "requests": requests,
                 "debug": {"on": False, "left_s": 0},
                 "cores": {"running": False, "progress": "", "problem": "", "result": coretest.summary(
@@ -1134,13 +1189,16 @@ class Demo:
                 "tests": {"running": False, "progress": "", "results": demo_results()}}
 
 
-def demo_models():
+def demo_models(settings):
     out = {"wanted": catalog.DEFAULT, "active": catalog.DEFAULT, "default": catalog.DEFAULT,
            "free": 41 * 10 ** 9, "problem": "", "all": {}}
     for name, m in catalog.MODELS.items():
-        size, here = m["size"] + catalog.HELPER[2], name == catalog.DEFAULT
+        size, here = m["size"] + m["helper"][2], name == catalog.DEFAULT
         out["all"][name] = {"name": m["name"], "download": size, "card": size + m["prepared_size"],
-                            "ram": m["ram"], "contexts": catalog.contexts(name), "ready": here, "downloaded": here,
+                            "ram": m["ram"], "contexts": catalog.contexts(name), "note": m["note"],
+                            "warnings": memory_warnings(name, settings["context"], Demo.TOTAL,
+                                                        settings["reserve_mb"] * 10 ** 6),
+                            "ready": here, "downloaded": here,
                             "missing": 0 if here else m["size"], "short": 0,
                             "on_card": m["size"] + m["prepared_size"] if here else 0,
                             "preparing": False, "downloading": False}

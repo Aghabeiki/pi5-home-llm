@@ -14,6 +14,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import catalog
+import chat
 import cost
 import tools
 from engine import Unavailable
@@ -24,18 +25,90 @@ MODEL = "gemma-4-e2b"
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 FILES = {"/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
          "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
+CHANNEL = "<|channel>"          # opens a thought; chat.THOUGHT_END closes it
+
+
+class Thoughts:
+    """Splits the model's text, which comes in pieces, into thoughts and the answer."""
+
+    def __init__(self, inside=False, calls=False):
+        self.inside, self.calls = inside, calls     # calls: tools are offered
+        self.text = ""              # not sorted yet: it may be the start of a control word
+        self.name = False           # the channel's name may come next
+        self.thought = ""
+        self.answer = ""
+        self.thinks = self.gap = self.after = self.answered = False
+
+    def feed(self, piece, last=False):
+        """(new thought, new answer text). last: nothing more comes."""
+        self.text += piece
+        self.thought = self.answer = ""
+        while True:
+            if self.name:
+                if "thought\n".startswith(self.text) and self.text != "thought\n" and not last:
+                    break
+                self.text, self.name = self.text.removeprefix("thought\n"), False
+            marks = [chat.THOUGHT_END, CHANNEL]
+            if self.inside:         # the newline before the end is not part of the thought
+                marks.append("\n" + chat.THOUGHT_END)
+                if self.calls:      # the model forgot to close the thought
+                    marks += [tools.CALL, "\n" + tools.CALL]
+            found = [(self.text.find(m), m) for m in marks if m in self.text]
+            if not found:
+                hold = 0
+                if not last:
+                    hold = max((n for m in marks for n in range(1, len(m)) if self.text.endswith(m[:n])),
+                               default=0)
+                self._take(self.text[:len(self.text) - hold])
+                self.text = self.text[len(self.text) - hold:]
+                break
+            at, mark = min(found)
+            self._take(self.text[:at])
+            if mark.endswith(tools.CALL):       # the call stays: it is part of the answer
+                self.text = self.text[at:].lstrip("\n")
+                self._close()
+            else:
+                self.text = self.text[at + len(mark):]
+                if mark == CHANNEL:
+                    self.inside = self.name = True
+                elif self.inside:
+                    self._close()
+        return self.thought, self.answer
+
+    def _close(self):
+        self.inside, self.after, self.gap = False, True, self.thinks
+
+    def _take(self, text):
+        if self.inside:
+            if text:
+                self.thought += ("\n" if self.gap else "") + text
+                self.thinks, self.gap = True, False
+            return
+        if self.after and not self.answered:        # no empty lines before the answer
+            text = text.lstrip("\n")
+        self.answered = self.answered or bool(text)
+        self.answer += text
 
 
 class Calls:
-    """Holds back text that may be the start of a tool call."""
+    """Takes the thoughts out, and holds back text that may be the start of a tool call."""
 
-    def __init__(self, names, forced=False, tool_list=(), repair=None):
-        self.names, self.forced, self.tools, self.repair = names, forced, tool_list, repair
-        self.text, self.shown = "", 0
+    def __init__(self, names, forced=False, inside=False):
+        self.names, self.forced = names, forced
+        self.text, self.shown = "", 0               # the answer without thoughts
+        self.new = ""                               # thoughts not yet fetched
+        self.thoughts = Thoughts(inside, bool(names))
+
+    def thought(self):
+        """The thoughts that are new since the last call."""
+        out, self.new = self.new, ""
+        return out
 
     def feed(self, piece):
         """The new text that is safe to show."""
-        self.text += piece
+        thought, text = self.thoughts.feed(piece)
+        self.new += thought
+        self.text += text
         if not self.names:
             end = len(self.text)
         else:
@@ -51,22 +124,15 @@ class Calls:
 
     def end(self):
         """(the rest of the plain text, tool calls in OpenAI's shape)."""
+        thought, text = self.thoughts.feed("", True)
+        self.new += thought
+        self.text += text
         rest = self.text[self.shown:]
         if not self.names:
             return rest, []
-        forced, at = self.forced, rest.find(tools.CALL)
-        plain, calls = tools.parse_calls(rest, self.names, forced)
-        if self.repair and at >= 0:
-            good = [(n, m) for n, m in ((n, tools.mend(n, a, self.tools)) for n, a in calls) if m is not None]
-            if good:
-                calls, plain = good, plain.split(tools.CALL)[0]
-            else:                   # ask again, for the tool the model chose
-                chosen = re.match(r"call:([A-Za-z0-9_.-]+)", rest[at + len(tools.CALL):])
-                second = self.repair(self.text[:self.shown + at], chosen and chosen.group(1))
-                _, fixed = tools.parse_calls(second, self.names, True)
-                if fixed:
-                    plain, calls = rest[:at], fixed
-        rest = plain
+        # Every call that can be read goes to the program as the model wrote it, also one
+        # of a tool it did not offer: the program says so, and the model goes on.
+        rest, calls = tools.parse_calls(rest, None, self.forced)
         return rest, [{"id": "call_" + secrets.token_hex(12), "type": "function",
                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
                       for name, args in calls]
@@ -197,19 +263,35 @@ class Dashboard(Base):
 
         if self.app.demo:
             self.head(200, "application/x-ndjson")
+            if self.app.settings.get()["thinking"]:
+                line({"thought": self.app.demo.THOUGHT})
             line({"text": self.app.demo.ANSWER})
             return line({"done": {}})
         try:
-            job = self.app.ask({"messages": body.get("messages")}, "chat").job
+            asked = self.app.ask({"messages": body.get("messages")}, "chat")
         except ValueError as e:
             return self.fail(400, str(e))
         except Unavailable as e:
             return self.fail(503, str(e))
         self.head(200, "application/x-ndjson")
-        events = self.app.engine.follow(job, self.gone)
+        events = self.app.engine.follow(asked.job, self.gone)
+        calls = Calls(set(), inside=asked.inside)
+
+        def write(text):
+            thought = calls.thought()
+            if thought:
+                line({"thought": thought})
+            if text:
+                line({"text": text})
+
         try:
             for kind, value in events:
-                line({kind: value})
+                if kind == "text":
+                    write(calls.feed(value))
+                else:
+                    if kind == "done":
+                        write(calls.end()[0])
+                    line({kind: value})
         except OSError:
             pass        # the page was closed
         finally:
@@ -240,7 +322,8 @@ class Api(Base):
                 "top_provider": {"context_length": context, "max_completion_tokens": answer},
                 "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
                 "supported_parameters": ["max_tokens", "temperature", "top_p", "top_k", "stop",
-                                         "tools", "tool_choice", "response_format"]}
+                                         "tools", "tool_choice", "response_format",
+                                         "reasoning", "reasoning_effort", "include_reasoning"]}
         prices = self.app.word_prices()             # of one word; None without a price
         if prices:
             out["pricing"] = {"prompt": prices[0], "completion": prices[1], "input_cache_read": "0"}
@@ -274,19 +357,15 @@ class Api(Base):
         except Unavailable as e:
             return self.fail(503, str(e))
         events = self.app.engine.follow(asked.job, self.gone)
-        repair, spent = None, []
-        if asked.again:
-            def repair(before, name):
-                return self.app.repair(asked, before, name, self.gone, spent)
         try:
             self.answer(body, events, asked.job, asked.limit,
-                        Calls(asked.names, asked.forced, asked.tools, repair), asked.confirm, spent)
+                        Calls(asked.names, asked.forced, asked.inside), asked.confirm)
         except OSError:
             pass                # the client left
         finally:
             events.close()      # stops the engine if the answer is not finished
 
-    def answer(self, body, events, job, limit, calls, confirm, spent):
+    def answer(self, body, events, job, limit, calls, confirm):
         base = {"id": "chatcmpl-%d-%d" % (time.time(), job.fields["id"]),
                 "created": int(time.time()), "model": MODEL}
         context = self.app.settings.get()["context"]
@@ -295,7 +374,9 @@ class Api(Base):
             n, prompt = done.get("n", 0), done.get("prompt_n", 0)
             out = {"prompt_tokens": prompt, "completion_tokens": n, "total_tokens": prompt + n,
                    "prompt_tokens_details": {"cached_tokens": min(prompt, done.get("cached_n", 0))}}
-            price = self.app.answer_cost(cost.seconds_of(done) + sum(spent))
+            if done.get("think_n"):
+                out["completion_tokens_details"] = {"reasoning_tokens": done["think_n"]}
+            price = self.app.answer_cost(cost.seconds_of(done))
             if price is not None:
                 out["cost"] = price
             return out
@@ -304,11 +385,14 @@ class Api(Base):
             most = min(limit, context - done.get("prompt_n", 0))
             return "tool_calls" if called else "length" if done.get("n", 0) >= most else "stop"
 
+        show = body.get("include_reasoning") is not False
+
         if not body.get("stream"):
-            text = []
+            text, thoughts = [], []
             for kind, value in events:
                 if kind == "text":
                     text.append(calls.feed(value))
+                    thoughts.append(calls.thought())
                 elif kind == "error":
                     return self.fail(500, value)
                 else:
@@ -317,6 +401,9 @@ class Api(Base):
                     if not made and not content.strip() and reason(value, made) == "stop":
                         content = confirm or content
                     message = {"role": "assistant", "content": content}
+                    thought = "".join(thoughts) + calls.thought()
+                    if thought and show:
+                        message["reasoning_content"] = thought
                     if made:
                         message.update(content=content or None, tool_calls=made)
                     return self.reply(200, dict(base, object="chat.completion", usage=usage(value),
@@ -331,17 +418,24 @@ class Api(Base):
             event(dict(base, object="chat.completion.chunk",
                        choices=[{"index": 0, "delta": delta, "finish_reason": finish}]))
 
+        def think():
+            thought = calls.thought()
+            if thought and show:
+                chunk({"reasoning_content": thought})
+
         self.head(200, "text/event-stream")
         chunk({"role": "assistant", "content": ""})
         for kind, value in events:
             if kind == "text":
                 shown = calls.feed(value)
+                think()
                 if shown:
                     chunk({"content": shown})
             elif kind == "error":
                 event({"error": {"message": value, "type": "server_error"}})
             else:
                 rest, made = calls.end()
+                think()
                 if not made and not calls.text.strip() and reason(value, made) == "stop":
                     rest = confirm or rest
                 if rest:

@@ -1,7 +1,7 @@
 # Pi 5 Home LLM
 
 A language model on a Raspberry Pi 5, as a Home Assistant app: Google's Gemma 4 E2B
-with its own small engine in C and AArch64 assembly.
+(or E4B) with its own small engine in C and AArch64 assembly.
 
 **Status: early.** Version 0.3 has a chat box, an optional OpenAI-style API and a
 dashboard. **On one Raspberry Pi 5 (8 GB), version 0.2.2 wrote 10 to 13 words
@@ -11,23 +11,36 @@ dashboard. **On one Raspberry Pi 5 (8 GB), version 0.2.2 wrote 10 to 13 words
 
 You choose one on the dashboard. A model is downloaded only after you click.
 
-| | Gemma 4 E2B (4-bit), default | Gemma 4 E2B Mobile (2/4-bit) |
-|---|---|---|
-| Setting `model` | `gemma-4-e2b` | `gemma-4-e2b-mobile` |
-| Google's files | [4-bit version](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf) | [mobile version](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers) |
-| Download | 3.4 GB | 2.5 GB |
-| Size on the card, with the prepared file | 5.0 GB | 3.4 GB |
-| RAM (the prepared file, mapped) | 1.6 GB | 0.9 GB |
-| Home commands right, in our test of 15 | 15 | 15 |
-| Licence of the model | Apache 2.0 | Apache 2.0 |
+| | Gemma 4 E2B (4-bit), default | Gemma 4 E2B Mobile (2/4-bit) | Gemma 4 E4B (4-bit) |
+|---|---|---|---|
+| Setting `model` | `gemma-4-e2b` | `gemma-4-e2b-mobile` | `gemma-4-e4b` |
+| Google's files | [4-bit version](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf) | [mobile version](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers) | [4-bit version](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) |
+| Download | 3.4 GB | 2.5 GB | 5.2 GB |
+| Size on the card, with the prepared file | 5.0 GB | 3.4 GB | about 8.3 GB |
+| RAM (the prepared file, mapped) | 1.6 GB | 0.9 GB | about 3.1 GB |
+| Home commands right, in our test of 15 | 15 | 15 | not measured |
+| Licence of the model | Apache 2.0 | Apache 2.0 | Apache 2.0 |
+
+**Which one?**
+
+- **E2B**: the best start: small, and good with tools when it thinks first.
+- **E2B Mobile**: the smallest.
+- **E4B**: a little better still, about half as fast as E2B. It needs
+  about 3.1 GB of memory and about 8.3 GB on the card, and about 9.2 GB free to
+  download and prepare it. Its speed on a Pi is not measured yet.
 
 The Mobile version stores part of its numbers with 2 bits. On a PC it wrote
 faster (20 against 13 words a second, without guesses), but its answers are weaker:
 in a small test it translated "Thursday" with the wrong weekday, where the 4-bit
-version was right. Its speed on the Pi is not measured yet. Both use the same engine
-and the same small helper model
-([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), which is counted in
-the sizes above.
+version was right. Its speed on the Pi is not measured yet.
+
+All models can think before they answer. This is on by default; it makes them much better
+with tools, and slower. You can switch it off.
+
+All models use the same engine. Each uses a small helper model, counted in the sizes
+above: the two E2B models share one
+([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), E4B has its own
+([source](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)).
 
 ## What it cannot do yet
 
@@ -36,11 +49,13 @@ home through Assist is **not tested with a real Home Assistant yet**.
 
 ## What was tested
 
-Both models were tested a little with English, Dutch and Persian text, on a PC with
+The two E2B models were tested a little with English, Dutch and Persian text, on a PC with
 this engine. The ARM build ran in a processor emulator. Version 0.2.2 also ran on a
 Raspberry Pi 5, with the 4-bit version.
 
-- Home commands with a forced answer form: 15 of 15 right with both models, 5 in
+- 48 home jobs with a long system text and 19 tools, in a pretend home, with the same 4-bit
+  models in llama.cpp: E2B 43 right with thinking and 12 without, E4B 46 and 31.
+- Home commands with a forced answer form: 15 of 15 right with both E2B models, 5 in
   each language.
 - 4-bit version: answers follow those of llama.cpp with the same model in 7 of 8
   test prompts, up to places where two choices were nearly equal.
@@ -52,7 +67,8 @@ These are small tests. They do not show how good the answers are in general.
 ## Needs
 
 - Raspberry Pi 5 with 8 GB and Home Assistant OS (64-bit)
-- About 6 GB of free space (about 4.5 GB for the Mobile version alone)
+- About 6 GB of free space with the default model (about 4.5 GB for the Mobile version alone,
+  about 9.2 GB for E4B alone)
 
 ## Install
 

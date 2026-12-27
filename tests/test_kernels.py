@@ -43,6 +43,7 @@ def no_arm(*also):
  GELU_MUL, ATTN, SOFTMAX, ADD_VALUES, ROPE, ADD, SKETCH, TURN, BEST, HEADS,
  QUANT_FIXED, N4_GEMM, N2_GEMM, FIXED_OUT, FIXED_ROUND, N2_ROWS,
  MIX_HEADS, MIX_ROUND, TOP_OF) = range(28)
+SKETCH_PLACES = (384, 640)
 
 
 def run(command, **kw):
@@ -125,8 +126,8 @@ class Engine(unittest.TestCase):
             ADD_VALUES: ('k_add_values', [p, p, l, p, i, i], None),
             ROPE: ('k_rope', [p, p, p, i], None),
             ADD: ('k_add', [p, p, i], None),
-            SKETCH: ('k_sketch', [i, p, i, p, p], None),
-            TURN: ('k_turn', [p, p, p], None),
+            SKETCH: ('k_sketch', [i, p, i, p, p, i], None),
+            TURN: ('k_turn', [p, p, p, i], None),
             BEST: ('k_best', [p, i, i, p], i),
             HEADS: ('k_add_heads', [p, l, i, p, l, p, i, i], None),
             QUANT_FIXED: ('k_quant_fixed', [p, i, i, f, p, p], None),
@@ -516,57 +517,75 @@ class Engine(unittest.TestCase):
 
     # ---- the sketch of the output list ----
 
-    def sketch(self, rng, ngroup, nh, fill=None):
+    def sketch(self, rng, ngroup, nh, places, fill=None):
+        """fill: None (random), or (nibble byte of all words, entry of all tables)."""
         m = Memory(rng)
-        bits = rng.randbytes(ngroup * 6144) if fill is None else bytes([fill[0]]) * (ngroup * 6144)
-        tab = (bytes(v & 127 for v in rng.randbytes(nh * 6144)) if fill is None
-               else bytes([fill[1]]) * (nh * 6144))
-        args = [ngroup, m.add(bits, 1), nh, m.add(tab, 1), m.add(nh * ngroup * 64, 2)]
-        *_, got = self.both(SKETCH, args, m.done(), what='%d groups, nh %d' % (ngroup, nh))
+        most = entry_limit(places)
+        size = places * 16                      # of one group, and of one table
+        if fill is None:
+            bits = rng.randbytes(ngroup * size)
+            # random entries, with 0 and the largest one more often
+            values = list(range(most + 1)) + [0, most] * 8
+            tab = bytes(rng.choices(values, k=nh * size))
+        else:
+            bits, tab = bytes([fill[0]]) * (ngroup * size), bytes([fill[1]]) * (nh * size)
+        args = [ngroup, m.add(bits, 1), nh, m.add(tab, 1), m.add(nh * ngroup * 64, 2), places]
+        *_, got = self.both(SKETCH, args, m.done(),
+                            what='%d places, %d groups, nh %d' % (places, ngroup, nh))
         sums = struct.unpack_from('<%dH' % (nh * ngroup * 32), got, args[4])
         return bits, tab, sums
 
     def test_sketch(self):
         rng = random.Random(31)
-        for nh in (1, 2, 3, 4, 5):
-            for ngroup in (0, 1, 2, 7):
-                bits, tab, sums = self.sketch(rng, ngroup, nh)
-                if not ngroup:
-                    continue
-                for _ in range(20):             # the C reference against the layout
-                    h, g, w = rng.randrange(nh), rng.randrange(ngroup), rng.randrange(32)
-                    total = 0
-                    for j in range(384):
-                        byte = bits[(g * 384 + j) * 16 + w % 16]
-                        total += tab[(h * 384 + j) * 16 + (byte >> 4 if w >= 16 else byte & 15)]
-                    self.assertEqual(sums[(h * ngroup + g) * 32 + w], total)
+        for places in SKETCH_PLACES:
+            for nh in (1, 2, 3, 4, 5):
+                for ngroup in (0, 1, 3, 7):
+                    bits, tab, sums = self.sketch(rng, ngroup, nh, places)
+                    if not ngroup:
+                        continue
+                    for _ in range(20):         # the C reference against the layout
+                        h, g, w = rng.randrange(nh), rng.randrange(ngroup), rng.randrange(32)
+                        total = 0
+                        for j in range(places):
+                            byte = bits[(g * places + j) * 16 + w % 16]
+                            total += tab[(h * places + j) * 16
+                                         + (byte >> 4 if w >= 16 else byte & 15)]
+                        self.assertEqual(sums[(h * ngroup + g) * 32 + w], total)
 
     def test_sketch_largest(self):
         rng = random.Random(32)
-        for nh in (1, 5):
-            for nibbles in (0x00, 0xff, 0x5a):
-                *_, sums = self.sketch(rng, 3, nh, fill=(nibbles, 127))
-                self.assertEqual(set(sums), {48768})
+        self.assertEqual([entry_limit(p) for p in SKETCH_PLACES], [127, 102])
+        for places, most, total in ((384, 127, 48768), (640, 102, 65280)):
+            for nh in (1, 2, 3, 4, 5):
+                for ngroup in (0, 1, 3):
+                    for nibbles in (0x00, 0xff, 0x5a):
+                        *_, sums = self.sketch(rng, ngroup, nh, places, fill=(nibbles, most))
+                        self.assertEqual(set(sums), {total} if ngroup else set())
 
     def test_turn(self):
         rng = random.Random(33)
-        for case in range(12):
-            x = [single(rng.gauss(0, 10 ** rng.uniform(-3, 3))) for _ in range(1536)]
-            if case < 3:                        # one value only: every output is used
-                x = [0.0] * 1536
-                x[rng.randrange(1536)] = 1.0
-            one = [rng.choice((-1.0, 1.0)) for _ in range(1536)]
-            two = [rng.choice((-1.0, 1.0)) for _ in range(1536)]
-            m = Memory(rng)
-            args = [m.add(f32(x)), m.add(f32(one)), m.add(f32(two))]
-            *_, got, want = self.both(TURN, args, m.done(), what='turn')
-            self.assertEqual(got, want)         # to the last bit
-            y = struct.unpack_from('<1536f', got, args[0])
-            before, after = math.fsum(v * v for v in x), math.fsum(v * v for v in y)
-            self.assertLessEqual(abs(math.sqrt(after) - math.sqrt(before)), 1e-6 * math.sqrt(before))
-            if case < 1:
-                for v, w in zip(y, turn(x, one, two)):
-                    self.assertAlmostEqual(v, w, 7)
+        for parts in (3, 5):
+            width = 512 * parts
+            for case in range(12):
+                x = [single(rng.gauss(0, 10 ** rng.uniform(-3, 3))) for _ in range(width)]
+                if case < 3:                    # one value only: every output is used
+                    x = [0.0] * width
+                    x[rng.randrange(width)] = 1.0
+                one = [rng.choice((-1.0, 1.0)) for _ in range(width)]
+                two = [rng.choice((-1.0, 1.0)) for _ in range(width)]
+                m = Memory(rng)
+                args = [m.add(f32(x)), m.add(f32(one)), m.add(f32(two)), parts]
+                *_, got, want = self.both(TURN, args, m.done(), what='turn, %d parts' % parts)
+                self.assertEqual(got, want)     # to the last bit
+                y = struct.unpack_from('<%df' % width, got, args[0])
+                before, after = math.fsum(v * v for v in x), math.fsum(v * v for v in y)
+                self.assertLessEqual(abs(math.sqrt(after) - math.sqrt(before)),
+                                     1e-6 * math.sqrt(before))
+                if case in (0, 3):              # against the matrix itself
+                    exact = turn(x, one, two)
+                    close = 1e-6 * math.sqrt(before)
+                    for v, w in zip(y, exact):
+                        self.assertLessEqual(abs(v - w), close)
 
     def test_best(self):
         rng = random.Random(34)
@@ -859,17 +878,23 @@ def fixed(v):
     return round(max(-128.0, min(127.0, v)))
 
 
+def entry_limit(places):
+    """K_ENTRY(places) of kernels.h."""
+    return 127 if places <= 512 else 65535 // places
+
+
 def turn(x, one, two):
     """k_turn written with the matrix itself."""
+    parts = len(x) // 512
     def h(v):
         used = [(c, v[c]) for c in range(512) if v[c]]
         return [math.fsum(-a if bin(r & c).count('1') % 2 else a for c, a in used)
                 for r in range(512)]
 
     x = [v * s for v, s in zip(x, one)]
-    x = [v for p in range(3) for v in h(x[512 * p:512 * p + 512])]
-    y = [x[512 * p + i] * two[3 * i + p] for i in range(512) for p in range(3)]
-    return [v / 512 for p in range(3) for v in h(y[512 * p:512 * p + 512])]
+    x = [v for p in range(parts) for v in h(x[512 * p:512 * p + 512])]
+    y = [x[512 * p + i] * two[parts * i + p] for i in range(512) for p in range(parts)]
+    return [v / 512 for p in range(parts) for v in h(y[512 * p:512 * p + 512])]
 
 
 # ---- the thread pool and the half precision helpers, in C ----

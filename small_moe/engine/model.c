@@ -64,19 +64,34 @@ typedef struct { const uint8_t *w; int rows, cols, type; const float *f; float s
 // one scale per row; int8 rows, or (T_N2R) 2-bit rows of cols / 4 bytes
 typedef struct { const int8_t *w; const float *s; int rows, cols; } Rows;
 
+// Some places of the keys and values are always larger than others, and one
+// scale for a whole vector then leaves few steps for the small ones. So every
+// place is divided by its usual size before it is stored in 8 bits (`less`),
+// and the query or the result is multiplied by it (`more`). The usual size is
+// the length of that row of the matrix. The error of a score falls by a third.
+typedef struct { float *less, *more; } Even;    // [key/value heads][d]
+
 typedef struct {
     Mat q, k, v, o, gate, up, down, ig, proj;
     const float *attn_norm, *q_norm, *k_norm, *post_attn, *ffn_norm, *post_ffw, *post_norm;
+    Even even_k, even_v;        // of layers with an own chat memory
     float scale;
     int sliding, d;
 } Layer;
 
 typedef struct { int id, has_ple; float *emb, *ple; } Entry;
 
-typedef struct {                // chat memory of one layer
-    int d, sliding, cap;
+#define KV_HEADS 2              // most key/value heads
+
+typedef struct {                // one key/value head
     int8_t *k, *v;              // k: d per word, v: 2 * d (quant2)
     float *sk, *sv;
+} KvHead;
+
+typedef struct {                // chat memory of one layer
+    int d, sliding, cap, heads;
+    const Layer *l;
+    KvHead head[KV_HEADS];
 } Kv;
 
 struct Ctx {
@@ -93,6 +108,7 @@ struct Model {
     const SmeHead *h;
     const SmeTensor *tab;
     int gguf, width, vocab, n_layer, n_own, n_ple, n_head, a_layer, a_width, a_head;
+    int n_kv;                   // key/value heads; every one serves n_head / n_kv heads
     Layer layer[MAX_LAYER], a[A_LAYER];
     Mat a_pre, a_post, a_out;
     Rows ple_proj, out;
@@ -106,6 +122,7 @@ struct Model {
     const float *sk_basis, *sk_sign, *sk_f;
     Mat sk_p;
     const uint8_t *sk_bits;
+    int places;                 // width / 4
     int best;                   // words scored exactly after the sketch
     // the output states of the last model_pass
     const float *ph;
@@ -114,7 +131,7 @@ struct Model {
     int8_t *hi, *lo;            // [STATES][width]
     float hs[STATES];
     int32_t sum_hi[STATES], sum_lo[STATES];     // phone: of the values of hi and lo
-    uint8_t *sk_tab;            // [STATES][K_PLACES][16]
+    uint8_t *sk_tab;            // [STATES][places][16]
     float inv[STATES], off[STATES], up_s[STATES];
     int8_t up[STATES * SK_DIM]; // the state along the main directions
     Entry cache[CACHE];
@@ -421,7 +438,7 @@ static void rope_table(int pos, float theta_scale, const float *factor, int half
 typedef struct {
     Model *m;
     const Kv *kv;
-    int nw, nh, tw, th;         // tw words and th heads in one piece of work
+    int nw, nh, tw, th;         // tw words and th heads (of one key/value head) in one piece of work
     const int *lo, *hi;         // key positions of every word
     float *o;
 } Att;
@@ -469,6 +486,7 @@ static void att_item(void *arg, int item, int worker)
     const Kv *kv = a->kv;
     int heads = (a->nh + a->th - 1) / a->th;
     int t0 = item / heads * a->tw, h0 = item % heads * a->th;
+    const KvHead *mem = &kv->head[h0 / (a->nh / kv->heads)];
     int nt = a->nw - t0 < a->tw ? a->nw - t0 : a->tw;
     int nh = a->nh - h0 < a->th ? a->nh - h0 : a->th;
     int d = kv->d, step = ATT_BYTES / d, nq = a->nh * d;
@@ -494,13 +512,13 @@ static void att_item(void *arg, int item, int worker)
             int slot = kv->sliding ? from % RING : from;    // no wrap inside a step
             const int8_t *q = m->qq + 2 * (size_t)t * nq + (size_t)h0 * d;
             int32_t s[ATT_HEADS * (ATT_BYTES / 64)], l[ATT_HEADS * (ATT_BYTES / 64)];
-            k_attn_scores(q, nh, kv->k + (size_t)slot * d, d, n, d, s);
-            k_attn_scores(q + nq, nh, kv->k + (size_t)slot * d, d, n, d, l);
+            k_attn_scores(q, nh, mem->k + (size_t)slot * d, d, n, d, s);
+            k_attn_scores(q + nq, nh, mem->k + (size_t)slot * d, d, n, d, l);
             for (int h = 0; h < nh; h++) {
                 float sq = m->sq[t * a->nh + h0 + h] * (1.0f / 254.0f);
                 float *f = weight + (size_t)((t - t0) * nh + h) * row + (from - a->lo[t]);
                 for (int i = 0; i < n; i++)
-                    f[i] = (float)(254 * s[h * n + i] + l[h * n + i]) * (sq * kv->sk[slot + i]);
+                    f[i] = (float)(254 * s[h * n + i] + l[h * n + i]) * (sq * mem->sk[slot + i]);
             }
         }
     }
@@ -534,7 +552,7 @@ static void att_item(void *arg, int item, int worker)
                 int slot = kv->sliding ? from % RING : from;    // RING and steps: fours
                 int off = slot % 4;
                 float least = low && !m->phone ? ATT_LOW : ATT_TINY;    // for WHOLE
-                const int8_t *v = kv->v + (size_t)2 * slot * d + (low ? d : 0);
+                const int8_t *v = mem->v + (size_t)2 * slot * d + (low ? d : 0);
                 for (int h = 0; h < nh; h += 4) {
                     int four = nh - h < 4 ? nh - h : 4;
                     const float *f = weight + (size_t)((t - t0) * nh + h) * row + (from - a->lo[t]);
@@ -556,26 +574,32 @@ static void att_item(void *arg, int item, int worker)
                         nk = four > 2 && what[0] == what[1] ? four : four - k < 2 ? four - k : 2;
                         if (what[k / 2] == EXACT)
                             values_exact(y + (size_t)k * d, d, nk, v, f + (size_t)k * row, row,
-                                         kv->sv + slot, low, n);
+                                         mem->sv + slot, low, n);
                         else if (what[k / 2] == WHOLE)
                             values_whole(y + (size_t)k * d, d, nk, v - (size_t)2 * off * d,
-                                         f + (size_t)k * row, row, kv->sv + slot - off, low, off, n);
+                                         f + (size_t)k * row, row, mem->sv + slot - off, low, off, n);
                     }
                 }
             }
     }
+    const float *more = kv->l->even_v.more + (size_t)(mem - kv->head) * d;
+    for (int t = t0; t < t0 + nt; t++)
+        for (int h = h0; h < h0 + nh; h++) {
+            float *y = a->o + (size_t)t * nq + (size_t)h * d;
+            k_scale_mul(y, y, more, 1.0f, d);
+        }
 }
 
 static void attention(Model *m, const Kv *kv, int nw, int nh, const int *lo, const int *hi, float *o)
 {
     double since = clock_s();
-    Att a = { m, kv, nw, nh, 0, nh, lo, hi, o };
+    Att a = { m, kv, nw, nh, 0, nh / kv->heads, lo, hi, o };
     // Many words: pieces of some words with all heads. Fewer words than threads:
     // one word with two heads (the values of 4 heads at once are cheapest).
     a.tw = nw < m->threads ? 1 : (nw + 2 * m->threads - 1) / (2 * m->threads);
     if (a.tw > ATT_WORDS)
         a.tw = ATT_WORDS;
-    if (nw < m->threads && m->threads > 1)
+    if (nw < m->threads && m->threads > 1 && a.th > 2)
         a.th = 2;
     par(m, ((nw + a.tw - 1) / a.tw) * ((nh + a.th - 1) / a.th), att_item, &a);
     spent(m, PART_ATTENTION, since);
@@ -592,12 +616,14 @@ static void layer_run(Model *m, const Layer *l, float *x, int nw, const Rope *ro
 {
     int d = l->d, nq = nhead * d;
     float eps = m->h->eps;
+    const Kv *kv = own ? own : seen;
+    const Even *even_k = &kv->l->even_k, *even_v = &kv->l->even_v;
     for (int t = 0; t < nw; t++)
         norm(m->t1 + (size_t)t * width, x + (size_t)t * width, l->attn_norm, eps, width);
     quant(m, &l->q, m->t1, nw, width);
     mm(m, &l->q, nw, m->qr);
     if (own) {
-        mm(m, &l->k, nw, m->kr);
+        mm(m, &l->k, nw, m->kr);        // one key per key/value head
         mm(m, &l->v, nw, m->vr);
     }
     for (int t = 0; t < nw; t++) {
@@ -607,21 +633,26 @@ static void layer_run(Model *m, const Layer *l, float *x, int nw, const Rope *ro
             float *q = m->qr + (size_t)t * nq + (size_t)h * d;
             norm(q, q, l->q_norm, eps, d);
             k_rope(q, cs, sn, d);
+            k_scale_mul(q, q, even_k->more + (size_t)(h / (nhead / kv->heads)) * d, 1.0f, d);
             int8_t *qi = m->qq + 2 * (size_t)t * nq + (size_t)h * d;     // all hi, then all lo
             m->sq[t * nhead + h] = quant2(q, d, qi, qi + nq);
         }
-        if (own) {
+        for (int h = 0; own && h < own->heads; h++) {
+            KvHead *mem = &own->head[h];
             int slot = own->sliding ? (pos0 + t) % RING : pos0 + t;
-            float *k = m->kr + (size_t)t * d, *v = m->vr + (size_t)t * d;
+            size_t at = ((size_t)t * own->heads + h) * d;
+            float *k = m->kr + at, *v = m->vr + at;
             norm(k, k, l->k_norm, eps, d);
             k_rope(k, cs, sn, d);
-            own->sk[slot] = k_quant_vec(k, d, own->k + (size_t)slot * d);
+            k_scale_mul(k, k, even_k->less + (size_t)h * d, 1.0f, d);
+            mem->sk[slot] = k_quant_vec(k, d, mem->k + (size_t)slot * d);
             float r = k_rms(v, d);
-            int8_t *vq = own->v + (size_t)2 * slot * d;
-            own->sv[slot] = quant2(v, d, vq, vq + d) / sqrtf(r * r + eps);
+            k_scale_mul(v, v, even_v->less + (size_t)h * d, 1.0f, d);
+            int8_t *vq = mem->v + (size_t)2 * slot * d;
+            mem->sv[slot] = quant2(v, d, vq, vq + d) / sqrtf(r * r + eps);
         }
     }
-    attention(m, own ? own : seen, nw, nhead, lo, hi, m->o);
+    attention(m, kv, nw, nhead, lo, hi, m->o);
 
     quant(m, &l->o, m->o, nw, nq);
     mm(m, &l->o, nw, m->t1);
@@ -818,13 +849,16 @@ static void kv_room(Kv *kv, int need, int max)
     int cap = kv->sliding ? need : (need + GROW - 1) / GROW * GROW;
     cap = (cap + 3) & ~3;       // attention reads the values in fours
     int d = kv->d;
-    kv->k = realloc(kv->k, (size_t)cap * d);
-    kv->v = realloc(kv->v, (size_t)cap * 2 * d);
-    kv->sk = realloc(kv->sk, (size_t)cap * 4);
-    kv->sv = realloc(kv->sv, (size_t)cap * 4);
-    if (!kv->k || !kv->v || !kv->sk || !kv->sv) {
-        fprintf(stderr, "sme: no memory for the chat\n");
-        exit(1);
+    for (int h = 0; h < kv->heads; h++) {
+        KvHead *mem = &kv->head[h];
+        mem->k = realloc(mem->k, (size_t)cap * d);
+        mem->v = realloc(mem->v, (size_t)cap * 2 * d);
+        mem->sk = realloc(mem->sk, (size_t)cap * 4);
+        mem->sv = realloc(mem->sv, (size_t)cap * 4);
+        if (!mem->k || !mem->v || !mem->sk || !mem->sv) {
+            fprintf(stderr, "sme: no memory for the chat\n");
+            exit(1);
+        }
     }
     kv->cap = cap;
 }
@@ -838,6 +872,8 @@ Ctx *ctx_new(Model *m, int max_words)
     for (int l = 0; l < m->n_own; l++) {
         c->kv[l].d = m->layer[l].d;
         c->kv[l].sliding = m->layer[l].sliding;
+        c->kv[l].heads = m->n_kv;
+        c->kv[l].l = &m->layer[l];
     }
     if (max_words + BATCH > m->att_cap) {
         m->att_cap = max_words + BATCH;
@@ -880,12 +916,13 @@ void ctx_drop(Ctx *c)
 {
     for (int l = 0; l < c->m->n_own; l++) {
         Kv *kv = &c->kv[l];
-        free(kv->k);
-        free(kv->v);
-        free(kv->sk);
-        free(kv->sv);
-        kv->k = kv->v = NULL;
-        kv->sk = kv->sv = NULL;
+        for (int h = 0; h < kv->heads; h++) {
+            free(kv->head[h].k);
+            free(kv->head[h].v);
+            free(kv->head[h].sk);
+            free(kv->head[h].sv);
+            kv->head[h] = (KvHead){ 0 };
+        }
         kv->cap = 0;
     }
     c->len = c->hi = c->lo = c->top = 0;
@@ -973,7 +1010,7 @@ void model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float 
 
 // ---- output list ----
 // Two ways. Full: every row of the int8 list, then the best words again, finer.
-// Sketch: 55 MB of signs and 32 main directions rank all words, the best ones
+// Sketch: signs (55 MB, E4B 90) and 32 main directions rank all words, the best ones
 // are then scored exactly from the int8 list.
 typedef struct { Model *m; float *y; } Out;
 
@@ -1007,7 +1044,7 @@ static void sketch_state(void *arg, int t, int worker)
     (void)worker;
     Model *m = arg;
     int width = m->width;
-    float rest[1536], along[SK_DIM];
+    float rest[K_MAX_WIDTH], along[SK_DIM];
     const float *h = m->ph + (size_t)t * width;
     memcpy(rest, h, width * 4);
     for (int d = 0; d < SK_DIM; d++) {
@@ -1019,19 +1056,20 @@ static void sketch_state(void *arg, int t, int worker)
         for (int i = 0; i < width; i++)
             rest[i] -= along[d] * u[i];
     }
-    k_turn(rest, m->sk_sign, m->sk_sign + width);
+    k_turn(rest, m->sk_sign, m->sk_sign + width, width / 512);
     m->up_s[t] = k_quant_vec(along, SK_DIM, m->up + t * SK_DIM);
     // one scale for all places; every place is shifted to start at 0
     float max = 0, off = 0;
-    for (int j = 0; j < K_PLACES; j++) {
+    int places = m->places, most = K_ENTRY(places);
+    for (int j = 0; j < places; j++) {
         const float *x = rest + 4 * j;
         float sum = fabsf(x[0]) + fabsf(x[1]) + fabsf(x[2]) + fabsf(x[3]);
         max = sum > max ? sum : max;
         off += sum;
     }
-    float scale = max > 0 ? 127.0f / (2 * max) : 0;
-    uint8_t *tab = m->sk_tab + (size_t)t * K_PLACES * 16;
-    for (int j = 0; j < K_PLACES; j++) {
+    float scale = max > 0 ? (float)most / (2 * max) : 0;
+    uint8_t *tab = m->sk_tab + (size_t)t * places * 16;
+    for (int j = 0; j < places; j++) {
         const float *x = rest + 4 * j;
         float shift = fabsf(x[0]) + fabsf(x[1]) + fabsf(x[2]) + fabsf(x[3]);
         for (int v = 0; v < 16; v++) {
@@ -1039,7 +1077,7 @@ static void sketch_state(void *arg, int t, int worker)
             for (int b = 0; b < 4; b++)
                 sum += v >> b & 1 ? x[b] : -x[b];
             long q = lrintf(sum * scale);
-            tab[16 * j + v] = q < 0 ? 0 : q > 127 ? 127 : (uint8_t)q;
+            tab[16 * j + v] = q < 0 ? 0 : q > most ? most : (uint8_t)q;
         }
     }
     m->inv[t] = scale > 0 ? 1.0f / scale : 0;
@@ -1053,7 +1091,7 @@ static void sketch_item(void *arg, int item, int worker)
     int groups = m->vocab / K_GROUP, first = item * SK_CHUNK;
     int ng = groups - first < SK_CHUNK ? groups - first : SK_CHUNK;
     uint16_t sum[STATES * SK_CHUNK * K_GROUP];
-    k_sketch(ng, m->sk_bits + (size_t)first * K_PLACES * 16, m->nh, m->sk_tab, sum);
+    k_sketch(ng, m->sk_bits + (size_t)first * m->places * 16, m->nh, m->sk_tab, sum, m->places);
     int w0 = first * K_GROUP, words = ng * K_GROUP;
     for (int t = 0; t < m->nh; t++) {
         float *y = m->all + (size_t)t * m->vocab + w0;
@@ -1118,7 +1156,7 @@ static void all_scores(Model *m)
     if (m->debug) {
         // signs, main directions and sizes, or the whole list
         m->st.sketch_bytes += m->full ? (double)m->vocab * (row_bytes(m) + 4) :
-            (double)m->vocab / K_GROUP * K_PLACES * 16 + (double)m->sk_p.rows / 4 * 72 + 4.0 * m->vocab;
+            (double)m->vocab / K_GROUP * m->places * 16 + (double)m->sk_p.rows / 4 * 72 + 4.0 * m->vocab;
         m->st.sketch_s += clock_s() - since;
     }
 }
@@ -1282,12 +1320,15 @@ static int kv_io(FILE *f, Kv *kv, int from, int n, int write)
 {
     for (int p = from; p < n; p++) {
         int slot = kv->sliding ? p % RING : p;
-        void *part[4] = { kv->k + (size_t)slot * kv->d, kv->v + (size_t)2 * slot * kv->d,
-                          kv->sk + slot, kv->sv + slot };
         size_t size[4] = { (size_t)kv->d, (size_t)2 * kv->d, 4, 4 };
-        for (int i = 0; i < 4; i++)
-            if ((write ? fwrite(part[i], 1, size[i], f) : fread(part[i], 1, size[i], f)) != size[i])
-                return -1;
+        for (int h = 0; h < kv->heads; h++) {
+            KvHead *mem = &kv->head[h];
+            void *part[4] = { mem->k + (size_t)slot * kv->d, mem->v + (size_t)2 * slot * kv->d,
+                              mem->sk + slot, mem->sv + slot };
+            for (int i = 0; i < 4; i++)
+                if ((write ? fwrite(part[i], 1, size[i], f) : fread(part[i], 1, size[i], f)) != size[i])
+                    return -1;
+        }
     }
     return 0;
 }
@@ -1298,7 +1339,7 @@ int ctx_save(const Ctx *c, const char *file)
     if (!f)
         return -1;
     int from = c->len - RING > oldest(c) ? c->len - RING : oldest(c);
-    SaveHead h = { "SMECHT2", c->len, from, c->m->size };
+    SaveHead h = { "SMECHT3", c->len, from, c->m->size };
     int bad = fwrite(&h, sizeof h, 1, f) != 1 ||
               fwrite(c->words, 4, c->len, f) != (size_t)c->len;
     for (int l = 0; l < c->m->n_own && !bad; l++)
@@ -1312,7 +1353,7 @@ int ctx_load(Ctx *c, const char *file)
     if (!f)
         return -1;
     SaveHead h;
-    int bad = fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, "SMECHT2", 8) ||
+    int bad = fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, "SMECHT3", 8) ||
               h.model != c->m->size || h.n > (uint32_t)c->max || h.from > h.n ||
               h.n - h.from > RING;
     if (!bad) {
@@ -1425,6 +1466,41 @@ static void layer_open(const Model *m, Layer *y, const char *pre, int l, int sli
 #undef NAME
 }
 
+// The usual size of every place of the keys or values that w makes, from the
+// length of its rows. pairs: the rotation mixes place i with i + d/2. The phone
+// model keeps 1.
+static Even even_of(const Mat *w, int d, int pairs)
+{
+    Even e = { xmalloc((size_t)w->rows * 4), xmalloc((size_t)w->rows * 4) };
+    int nblk = w->cols / 32;
+    for (int r = 0; r < w->rows; r++) {
+        const uint8_t *base = w->w + (size_t)(r / 4) * nblk * 72;
+        const float16 *sw = (const float16 *)(base + (size_t)nblk * 64);
+        double sum = w->type == T_Q4 ? 0 : 1;
+        for (int b = 0; b < nblk && w->type == T_Q4; b++) {
+            double s = k_f16_to_f32(sw[4 * b + r % 4]);
+            int whole = 0;
+            for (int i = 0; i < 16; i++) {
+                int byte = base[64 * b + 16 * (i / 4) + 4 * (r % 4) + i % 4];
+                int low = ((byte & 15) ^ 8) - 8, high = ((byte >> 4) ^ 8) - 8;
+                whole += low * low + high * high;
+            }
+            sum += s * s * whole;
+        }
+        e.more[r] = (float)sum;
+    }
+    for (int r = 0; r < w->rows; r++) {
+        int half = r % d < d / 2 ? r + d / 2 : r - d / 2;
+        if (pairs && half > r)
+            e.more[r] = e.more[half] = (e.more[r] + e.more[half]) / 2;
+    }
+    for (int r = 0; r < w->rows; r++) {
+        e.more[r] = e.more[r] > 0 ? sqrtf(e.more[r]) : 1.0f;
+        e.less[r] = 1.0f / e.more[r];
+    }
+    return e;
+}
+
 Model *model_open(const char *path)
 {
     Model *m = calloc(1, sizeof *m);
@@ -1471,19 +1547,31 @@ Model *model_open(const char *path)
     m->a_layer = h->a_layer;
     m->a_width = h->a_width;
     m->a_head = h->a_head;
+    m->n_kv = h->n_kv ? h->n_kv : 1;
     m->phone = lookup(m, "output")->type == T_N2R;
     if (m->phone) {
         const uint64_t *at = tensor(m, "tables", T_RAW, NULL, NULL);
         m->emb_scales = at[0];
         m->ple_scales = at[1];
     }
-    if (m->n_layer > MAX_LAYER || m->a_layer > A_LAYER || m->width > 4096 || m->n_ple > 256) {
+    if (m->n_layer > MAX_LAYER || m->a_layer > A_LAYER || m->width > K_MAX_WIDTH || m->n_ple > 256 ||
+        m->n_kv > KV_HEADS || m->n_head % m->n_kv || m->a_head % m->n_kv) {
         fprintf(stderr, "sme: this model shape is not supported\n");
         return NULL;
     }
     uint64_t mask = h->sliding_mask_lo | (uint64_t)h->sliding_mask_hi << 32;
-    for (int l = 0; l < m->n_layer; l++)
-        layer_open(m, &m->layer[l], "", l, mask >> l & 1, 1, l < m->n_own);
+    for (int l = 0; l < m->n_layer; l++) {
+        Layer *y = &m->layer[l];
+        layer_open(m, y, "", l, mask >> l & 1, 1, l < m->n_own);
+        if (l >= m->n_own)
+            continue;
+        if (y->k.rows != m->n_kv * y->d || y->v.rows != y->k.rows) {
+            fprintf(stderr, "sme: layer %d: the keys have another shape\n", l);
+            return NULL;
+        }
+        y->even_k = even_of(&y->k, y->d, 1);
+        y->even_v = even_of(&y->v, y->d, 0);
+    }
     for (int l = 0; l < m->n_layer && m->phone; l++) {
         const Layer *y = &m->layer[l];         // one rounding of x serves them
         if (y->gate.si != y->up.si || (l < m->n_own && (y->q.si != y->k.si || y->q.si != y->v.si))) {
@@ -1506,8 +1594,9 @@ Model *model_open(const char *path)
     m->sk_f = f32(m, "sk.f", 0);
     m->sk_p = q4(m, "sk.p", 0);
     m->sk_bits = tensor(m, "sk.bits", T_RAW, &rows, &cols);
-    if (m->width != 1536 || m->vocab % K_GROUP || m->sk_p.rows != m->vocab ||
-        rows != m->vocab / K_GROUP || cols != K_PLACES * 16) {
+    m->places = m->width / 4;
+    if ((m->width != 1536 && m->width != 2560) || m->vocab % K_GROUP || m->sk_p.rows != m->vocab ||
+        rows != m->vocab / K_GROUP || cols != m->places * 16) {
         fprintf(stderr, "sme: the sketch does not fit this model\n");
         return NULL;
     }
@@ -1536,8 +1625,8 @@ Model *model_open(const char *path)
     m->t4 = xmalloc(B * m->n_ple * 4);
     m->ple = xmalloc(B * ple_all * 4);
     m->qr = xmalloc(B * nq * 4);
-    m->kr = xmalloc(B * h->d_full * 4);
-    m->vr = xmalloc(B * h->d_full * 4);
+    m->kr = xmalloc(B * m->n_kv * h->d_full * 4);
+    m->vr = xmalloc(B * m->n_kv * h->d_full * 4);
     m->o = xmalloc(B * nq * 4);
     m->qa = xmalloc(B * most);
     m->qq = xmalloc(2 * B * nq);
@@ -1547,7 +1636,7 @@ Model *model_open(const char *path)
     m->all = xmalloc((size_t)STATES * m->vocab * 4);
     m->hi = xmalloc(STATES * W);
     m->lo = xmalloc(STATES * W);
-    m->sk_tab = xmalloc((size_t)STATES * K_PLACES * 16);
+    m->sk_tab = xmalloc((size_t)STATES * m->places * 16);
     for (int i = 0; i < CACHE; i++) {
         m->cache[i].id = -1;
         m->cache[i].emb = xmalloc(W * 4);
@@ -1610,7 +1699,7 @@ long ctx_bytes(const Ctx *c)
     // the word numbers of a chat that was never used take no memory
     long sum = c->top ? (long)c->max * (long)sizeof *c->words : 0;
     for (int l = 0; l < c->m->n_own; l++)
-        sum += (long)c->kv[l].cap * (3 * c->kv[l].d + 8);
+        sum += (long)c->kv[l].cap * c->kv[l].heads * (3 * c->kv[l].d + 8);
     return sum;
 }
 
@@ -1701,7 +1790,7 @@ void model_info(const Model *m)
     helper += mat_mb(&m->a_pre) + mat_mb(&m->a_post);
     double ple = (double)m->ple_proj.rows * m->ple_proj.cols / 1e6;
     double full = (double)m->vocab * (row_bytes(m) + 4) / 1e6;
-    double sketch = ((double)m->vocab / K_GROUP * K_PLACES * 16 + mat_mb(&m->sk_p) * 1e6 +
+    double sketch = ((double)m->vocab / K_GROUP * m->places * 16 + mat_mb(&m->sk_p) * 1e6 +
                      4.0 * m->vocab) / 1e6;
     double exact = (double)m->best * (row_bytes(m) + 4) / 1e6;
     double a_out = mat_mb(&m->a_out);

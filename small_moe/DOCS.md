@@ -1,40 +1,54 @@
 # Pi 5 Home LLM, version 0.3
 
-An early version. It runs a language model (Gemma 4 E2B) with
+An early version. It runs a language model (Gemma 4 E2B, or E4B) with
 its own small engine. **On one Raspberry Pi 5 (8 GB), version 0.2.2 wrote 10 to 13 words (tokens) a second.** How good its answers
 are is not measured yet.
 
 ## First start
 
 1. Open the app from the sidebar.
-2. Press **Download**. It fetches two files from Hugging Face, about 3.4 GB in all.
+2. Press **Download**. It fetches two files from Hugging Face, about 3.4 GB in all
+   with the default model.
    It never starts by itself. A stopped download goes on where it was, and both
    files are checked after the download.
 3. The app then prepares the model once. This writes one more file of about 1.6 GB.
 4. When **Engine** says Ready, type in the chat box.
 
-You need about 6 GB of free space. **Delete all** removes every model file. They
+You need about 6 GB of free space for the default model (see Models for the others). **Delete all** removes every model file. They
 are not part of Home Assistant backups.
 
 ## Models
 
-| | Gemma 4 E2B (4-bit), default | Gemma 4 E2B Mobile (2/4-bit) |
-|---|---|---|
-| Setting `model` | `gemma-4-e2b` | `gemma-4-e2b-mobile` |
-| Google's files | [4-bit version](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf) | [mobile version](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers) |
-| Download | 3.4 GB | 2.5 GB |
-| Size on the card, with the prepared file | 5.0 GB | 3.4 GB |
-| RAM (the prepared file, mapped) | 1.6 GB | 0.9 GB |
-| Home commands right, in our test of 15 | 15 | 15 |
-| Licence of the model | Apache 2.0 | Apache 2.0 |
+| | Gemma 4 E2B (4-bit), default | Gemma 4 E2B Mobile (2/4-bit) | Gemma 4 E4B (4-bit) |
+|---|---|---|---|
+| Setting `model` | `gemma-4-e2b` | `gemma-4-e2b-mobile` | `gemma-4-e4b` |
+| Google's files | [4-bit version](https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf) | [mobile version](https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers) | [4-bit version](https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf) |
+| Download | 3.4 GB | 2.5 GB | 5.2 GB |
+| Size on the card, with the prepared file | 5.0 GB | 3.4 GB | about 8.3 GB |
+| RAM (the prepared file, mapped) | 1.6 GB | 0.9 GB | about 3.1 GB |
+| Home commands right, in our test of 15 | 15 | 15 | not measured |
+| Licence of the model | Apache 2.0 | Apache 2.0 | Apache 2.0 |
+
+**Which one?**
+
+- **E2B**: the best start: small, and good with tools when it thinks first.
+- **E2B Mobile**: the smallest.
+- **E4B**: a little better than E2B, about half as fast. It needs
+  about 3.1 GB of memory and about 8.3 GB on the card, and about 9.2 GB free to
+  download and prepare it. Its speed on a Pi is not measured yet.
 
 The Mobile version stores part of its numbers with 2 bits. On a PC it wrote
 faster (20 against 13 words a second, without guesses), but its answers are weaker:
 in a small test it translated "Thursday" with the wrong weekday, where the 4-bit
-version was right. Its speed on the Pi is not measured yet. Both use the same engine
-and the same small helper model
-([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), which is counted in
-the sizes above.
+version was right. Its speed on the Pi is not measured yet.
+
+All models use the same engine. Each uses a small helper model that guesses words,
+counted in the sizes above: the two E2B models share one
+([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), E4B has its own
+([source](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)).
+
+If the memory of the Pi looks too small for a model with the chosen chat length and
+**Memory left free**, the dashboard says so. You can still choose it.
 
 Choose one under **Model** on the dashboard. If its files are not on the card, the
 page says how much it will download and how much space the card has, and starts
@@ -45,7 +59,8 @@ cannot start three times in a row with the new model, the app goes back to the o
 before and says why.
 
 **Remove from the card** deletes the files of a model that is not in use. It asks
-first and says how much space it frees. The helper stays.
+first and says how much space it frees. A helper stays as long as another model on
+the card uses it.
 
 The option `model` on the configuration page sets the same choice. It never starts
 a download; the dashboard asks for your click.
@@ -62,7 +77,42 @@ request runs at a time. **Stop**, or closing the page, stops the answer.
 
 The chat box has no tools: it cannot switch lights or read your devices.
 
+## Thinking
+
+The model can think before it answers: it first writes down its thoughts, then the
+answer or the tool call. In our test of 48 home jobs with a long system text and 19
+tools (on a PC), E2B did 43 right with thinking and 12 without, E4B 46 and 31. The
+price is time: about 600 words of thoughts for a job, written before the answer
+starts. It is on by default. For quick voice commands it may be better off.
+
+- **For all requests:** untick **Think before answering** under Settings on the
+  dashboard, or set `thinking` to false on the configuration page.
+- **For one API request:** `"reasoning_effort": "none"` (or `"minimal"`; `"low"`,
+  `"medium"`, `"high"` and `"xhigh"` switch it on), `"reasoning": {"enabled": false}`
+  or `{"effort": ...}` with the same words, or
+  `"chat_template_kwargs": {"enable_thinking": false}`. A request that switches it
+  starts differently, so the system text and tools are read again.
+
+The API gives the thoughts apart from the answer, as `reasoning_content` (in a
+stream `delta.reasoning_content`); `"include_reasoning": false` leaves them out.
+`usage.completion_tokens_details.reasoning_tokens` counts them. They count towards
+`max_tokens`; without one the limit is 4096 words with thinking, 1024 without,
+and never more than the context leaves. A thought has no limit of its own. If the
+limit is reached inside a thought, the answer is empty with `finish_reason`
+`length`.
+
+A program with tools should send the `reasoning_content` of a tool-calling answer
+back with that message, so that less has to be read again.
+
+An answer held to a form (`json_schema`, `tool_choice` `required` or one function)
+is written without thoughts. In the chat box the thoughts are folded above the
+answer and are not sent back with the next question.
+
 ## API
+
+The app sends the model exactly what your program sent, in the model's own chat
+format, and changes nothing in its answers, except for the short answer after a
+home command (see below), which you can switch off.
 
 Off by default. To use it, open the app's **Configuration** page, and under
 **Network** give port 8080 a number.
@@ -94,15 +144,12 @@ comes. This text comes from the app, not from the model. Change it with the sett
 language. Leave it empty to get only what the model writes. It is never used when
 the result of the action has an error in it.
 
-With `auto` the model writes freely, so it can answer in plain text. If a tool call
-does not fit the tool's schema, the app first removes wrong entries from optional
-lists such as `domain` or `device_class` (only if the call does not then reach more
-devices). If that is not enough, the model is asked once more for the same tool,
-held to the form. Tools outside the simple kind are not held to a form.
-
-Behind a long system text the model tends to write about a tool instead of calling
-it. When the system text and the tools have 12,000 letters or more, the app adds one
-line to the end of each user message: "Use a tool if one fits."
+With `auto` the model writes freely, so it can answer in plain text. A tool call
+that can be read is handed to your program exactly as the model wrote it, also if
+it does not fit the tool's schema or names a tool that is not in the list; your
+program should answer with the error, so that the model can go on. A call that
+cannot be read stays in the answer as text. Without `temperature` a request gets
+1.0, the value of the model's maker.
 
 **The tool list is kept.** After a request with tools, the app saves what the model
 read of the system text and the tools to one file (about 42 MB for Home
@@ -145,6 +192,7 @@ pick the wrong one. Integrations that send the old `functions` field do not work
 | Setting | Default | Meaning |
 |---|---|---|
 | Model | Gemma 4 E2B (4-bit) | See Models. |
+| Think before answering | on | See Thinking. |
 | Short answer after a home command | Done. | Used when the model writes nothing after an action that worked. Empty = none. |
 | Quiet after | 10 minutes | Without requests for this long, the model's memory is given back, but only if memory is short (see below). |
 | Memory left free | 700 MB | Below this, the model's memory is given back between requests. |
@@ -171,14 +219,14 @@ which takes longer. Clicking into the chat box already starts the loading.
 
 ### Longest chat
 
-| Words | Memory for a full chat |
-|---|---|
-| 8192 | about 70 MB |
-| 32768 | about 210 MB |
-| 131072 | about 770 MB |
+| Words | Memory for a full chat, E2B and E2B Mobile | E4B |
+|---|---|---|
+| 8192 | about 70 MB | about 190 MB |
+| 32768 | about 210 MB | about 520 MB |
+| 131072 | about 770 MB | about 1.8 GB |
 
 The engine takes the memory as the chat grows, not at once. The real limit is time: a
-Pi 5 reads about 140 words a second, so a new text of 8000 words takes about a minute
+Pi 5 reads about 140 words a second with E2B (4-bit), so a new text of 8000 words takes about a minute
 and one of 30000 at least four. In a running chat only the new part is read. A change
 starts the engine again.
 
@@ -238,7 +286,7 @@ earlier version stay and can still be used.
 ## Words on the dashboard
 
 - **Word**: a piece of a word, as the model counts them.
-- **Layer**: one of the model's 35 steps; the map shows which are in RAM.
+- **Layer**: one of the model's steps (35 in E2B, 42 in E4B); the map shows which are in RAM.
 - **On the card**: not in memory; it is read again from the SD card or disk.
 - **Free room**: memory that other apps can take without the model giving anything back.
 - **Guesses right**: the helper model guesses the next words; right guesses save time.

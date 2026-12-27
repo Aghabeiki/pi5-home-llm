@@ -134,35 +134,39 @@ void k_rope(float *x, const float *cos, const float *sin, int d);
 void k_add(float *y, const float *x, int n);
 
 // ---- the sketch of the output list ------------------------------------------
-// Every word of the list is 1536 sign bits (of its rest after the main
-// directions, turned by k_turn). Words are kept in groups of 32.
-#define K_PLACES 384                            // nibble places: 1536 / 4
+// Every word of the list is `width` sign bits (of its rest after the main
+// directions, turned by k_turn). width is 512 * parts, parts 3 (E2B, 1536) or
+// 5 (E4B, 2560). Words are kept in groups of 32. A nibble place is 4 bits.
 #define K_GROUP 32                              // words per group
+#define K_MAX_PLACES 640                        // 2560 / 4
+#define K_MAX_WIDTH 2560
+// the largest table entry for so many places: the 16-bit sums must hold it
+#define K_ENTRY(places) ((places) <= 512 ? 127 : 65535 / (places))
 
-// bits[ngroup][384][16]: group g holds words 32g..32g+31. At place j (dims
+// bits[ngroup][places][16]: group g holds words 32g..32g+31. At place j (dims
 // 4j..4j+3 of the turned rest) byte i holds two words: low nibble word 32g+i,
 // high nibble word 32g+16+i. Bit b of a nibble is 1 if dim 4j+b is >= 0.
-// tab[nh][384][16], nh 1..5: for each state, the part of the score for nibble
-// value v at place j, 0..127 (the caller shifts it to be >= 0, one scale for
-// the whole state). out[h * ngroup * 32 + w] = sum over j of tab[h][j][nibble
-// of word w at j]: at most 48,768, so 16 bits hold it. Entries above 127 are
-// not allowed. Each group is read once for all nh. out is overwritten. To use
+// tab[nh][places][16], nh 1..5: for each state, the part of the score for nibble
+// value v at place j, 0..K_ENTRY(places) (the caller shifts it to be >= 0, one
+// scale for the whole state). out[h * ngroup * 32 + w] = sum over j of
+// tab[h][j][nibble of word w at j]: at most 65,280, so 16 bits hold it. Larger
+// entries are not allowed. places is a multiple of 128. Each group is read once for all nh. out is overwritten. To use
 // several threads, split the groups: every call then writes its own block
 // [nh][its ngroup * 32], with state h starting at its ngroup * 32 * h.
 void k_sketch(int ngroup, const uint8_t *bits, int nh, const uint8_t *tab,
-              uint16_t *out);
+              uint16_t *out, int places);
 
-// The fixed rotation of 1536 values, in place; converter and engine both use
-// it. sign1 and sign2 hold +1.0f or -1.0f. H is the Hadamard matrix of size
+// The fixed rotation of 512 * parts values (parts 3 or 5), in place; converter
+// and engine both use it. sign1 and sign2 hold +1.0f or -1.0f. H is the Hadamard matrix of size
 // 512 in Sylvester order, H[r][c] = (-1)^popcount(r & c), not normalised.
 //   1. x[i] *= sign1[i]
-//   2. x[512p .. 512p+511] = H * the same piece, p = 0, 1, 2
-//   3. y[3i + p] = x[512p + i], i < 512, p < 3
+//   2. x[512p .. 512p+511] = H * the same piece, p < parts
+//   3. y[parts * i + p] = x[512p + i], i < 512, p < parts
 //   4. y[k] *= sign2[k]
-//   5. y[512p .. 512p+511] = H * the same piece, p = 0, 1, 2
+//   5. y[512p .. 512p+511] = H * the same piece, p < parts
 //   6. x[k] = y[k] / 512
 // Each H stretches by sqrt(512), so lengths (and dot products) stay the same.
-void k_turn(float *x, const float *sign1, const float *sign2);
+void k_turn(float *x, const float *sign1, const float *sign2, int parts);
 
 // Writes into idx the places of the k highest of score[0..n), in any order, and
 // returns how many: min(k, n), 0 if either is <= 0. Of equal scores any may be

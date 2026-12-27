@@ -329,82 +329,6 @@ def choices_json(schema):
                     ", ", dict.items)]
 
 
-# ---- checking a call the model wrote freely ----
-
-def fits(v, schema, depth=0):
-    """True if the value fits the simple parts of the schema."""
-    if not isinstance(schema, dict) or depth > 8:
-        return True
-    for word in ("anyOf", "oneOf"):
-        if isinstance(schema.get(word), list):
-            return any(fits(v, s, depth + 1) for s in schema[word])
-    if "const" in schema:
-        return v == schema["const"]
-    if isinstance(schema.get("enum"), list):
-        return v in schema["enum"]
-    t = schema.get("type")
-    if t in ("integer", "number"):
-        if type(v) not in ((int,) if t == "integer" else (int, float)):
-            return False
-        low, high = schema.get("minimum", v), schema.get("maximum", v)
-        return not all(type(x) in (int, float) for x in (low, high)) or low <= v <= high
-    if t == "string":
-        return isinstance(v, str)
-    if t == "boolean":
-        return isinstance(v, bool)
-    if t == "array":
-        return isinstance(v, list) and all(fits(x, schema.get("items"), depth + 1) for x in v)
-    if t == "object":
-        properties = schema.get("properties")
-        if not isinstance(v, dict):
-            return False
-        if not isinstance(properties, dict):
-            return True
-        return (all(k in v for k in schema.get("required") or []) and
-                all(k in properties and fits(x, properties[k], depth + 1) for k, x in v.items()))
-    return True
-
-
-def valid(name, arguments, tools):
-    for t in tools:
-        f = t["function"]
-        if f["name"] == name:
-            schema = f.get("parameters")
-            return fits(arguments, dict(schema, type="object")) if schema else not arguments
-    return False
-
-
-def mend(name, arguments, tools):
-    """The arguments if they fit the tool, with what can safely be left out left out, else None.
-
-    Only optional lists (Home Assistant's "domain", "device_class") lose their
-    wrong entries. A list that would become empty is left out only if the call
-    has a "name", or if its entries only repeated the "domain", so that an
-    action never gets wider than what the model wrote.
-    """
-    if valid(name, arguments, tools):
-        return arguments
-    schema = next((t["function"].get("parameters") for t in tools if t["function"]["name"] == name), None)
-    if not isinstance(schema, dict):
-        return None
-    properties, out = schema.get("properties") or {}, dict(arguments)
-    emptied = []                    # the entries of the lists that are left out
-    for key, v in arguments.items():
-        s = properties.get(key)
-        if (isinstance(s, dict) and s.get("type") == "array" and isinstance(v, list)
-                and key not in (schema.get("required") or [])):
-            kept = [x for x in v if fits(x, s.get("items"))]
-            if kept:
-                out[key] = kept
-            else:
-                del out[key]
-                emptied += v
-    domain = out.get("domain")
-    if emptied and not (out.get("name") or isinstance(domain, list) and all(x in domain for x in emptied)):
-        return None
-    return out if valid(name, out, tools) else None
-
-
 # ---- reading calls ----
 
 _WORD = re.compile(r"[^,:{}\[\]<]+")
@@ -491,7 +415,7 @@ def _parse(s, i, escaped, depth=0):
 
 
 def parse_calls(text, names, escaped=False):
-    """(plain text, [(name, arguments)]). What cannot be read stays text."""
+    """(plain text, [(name, arguments)]). What cannot be read stays text. names None: any name."""
     plain, calls, i = [], [], 0
     while True:
         at = text.find(CALL, i)
@@ -499,7 +423,7 @@ def parse_calls(text, names, escaped=False):
             break
         m = re.compile(r"call:([A-Za-z0-9_.-]+)").match(text, at + len(CALL))
         try:
-            if not m or m.group(1) not in names or not text.startswith("{", m.end()):
+            if not m or names is not None and m.group(1) not in names or not text.startswith("{", m.end()):
                 raise ValueError("no call")
             arguments, end = _parse(text, m.end(), escaped)
             if not text.startswith(CALL_END, end):

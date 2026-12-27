@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0
+
+- New model list. The page shows the model in use, since when, and who asked for it: you, a
+  program or the start setting. **All models** opens the rest, each with its own Download,
+  Use and Delete. The model in use can be deleted, too.
+- A program can switch the model: the API lists every model that is ready, and a request
+  uses the one it names. Before, any name was accepted. Now a name that is not ready gets
+  error 404, and a program that still sends an old name may switch the model. Look at the
+  model set in your programs.
+- A shorter page: settings, cost, charts and tests are folded until you open them.
+- Thinking: the setting is now called **Think when the program does not say**, because some
+  programs send nothing when you switch thinking off in them. It is next to the model now and
+  counts at once; before, a change was lost without **Save**. The request list shows if a
+  model was thinking, and who decided.
+- Ling: switching thinking on or off no longer reads a long system text and its tools again.
+- Each model keeps its own tool list, so switching back does not read it again.
+- Ling 3.0 Tiny now measured on a Raspberry Pi 5 (8 GB): it wrote about 10 words a second in
+  short chats and 7 in long ones, and read about 70 words a second.
+
 ## 0.5.0
 
 - A new kind of model to choose: Ling 3.0 Tiny (4-bit). It is made of many small parts and

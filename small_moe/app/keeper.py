@@ -17,6 +17,30 @@ import threading
 import time
 
 STATE, NOTE = "toollist.state", "toollist.json"
+
+
+def names(model):
+    """The file and its note; a model has its own pair."""
+    return ("toollist.%s.state" % model, "toollist.%s.json" % model) if model else (STATE, NOTE)
+
+
+def take_over(folder, models):
+    """The one pair of older versions becomes that of the model it was made with."""
+    state, note = os.path.join(folder, STATE), os.path.join(folder, NOTE)
+    try:
+        with open(note) as f:
+            model = json.load(f)["stamp"][-1]
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        model = None
+    try:
+        if isinstance(model, str) and model in models:
+            new_state, new_note = names(model)
+            os.replace(state, os.path.join(folder, new_state))
+            os.replace(note, os.path.join(folder, new_note))
+    except OSError:
+        pass
+    _remove(state)          # of no known model: it could never be loaded
+    _remove(note)
 SHORT = 900             # letters; a shorter beginning is not worth a file
 GAIN = 300              # words; a load must save at least this many
 BACK = 2048             # words the engine can go back from the end of what it holds (Gemma)
@@ -49,12 +73,13 @@ def reusable(saved, words, text, back=BACK):
 
 class Keeper:
     def __init__(self, folder, stamp, enabled=lambda: True, memory=lambda: "working", clock=time.time,
-                 back=lambda: BACK, talk=lambda: "chat"):
+                 back=lambda: BACK, talk=lambda: "chat", name=""):
         """stamp(): what the saved memory depends on (model file, engine), or None.
-        back(), talk(): of the model in use, see catalog.py."""
-        self.state = os.path.join(folder, STATE)
+        back(), talk(): of the model, see catalog.py. name: the model, for the files."""
+        state, note = names(name)
+        self.state = os.path.join(folder, state)
         self.part = self.state + ".part"
-        self.note_file = os.path.join(folder, NOTE)
+        self.note_file = os.path.join(folder, note)
         self.stamp, self.enabled, self.memory, self.clock = stamp, enabled, memory, clock
         self.lock = threading.Lock()
         self.back, self.talk = back, talk

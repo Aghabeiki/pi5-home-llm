@@ -126,8 +126,11 @@ class RenderTest(unittest.TestCase):
     def test_beginning_is_the_part_that_stays(self):
         for messages, tool_list in chats():
             head = chat_ling.beginning(messages, tool_list, True)
-            self.assertTrue(chat_ling.render(messages, tool_list, True).startswith(head))
-            self.assertTrue(head.endswith("<|role_end|>"))
+            self.assertEqual(head, chat_ling.beginning(messages, tool_list, False))
+            for thinking in (False, True):      # only the line about thinking comes after it
+                text = chat_ling.render(messages, tool_list, thinking)
+                self.assertTrue(text.startswith(head))
+                self.assertRegex(text[len(head):], r"^(detailed thinking (on|off))?<\|role_end\|>")
             self.assertNotIn("<role>HUMAN</role>", head)
 
     def test_refused(self):

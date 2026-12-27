@@ -180,6 +180,23 @@ class Engine(unittest.TestCase):
         self.assertGreater(r['cached_n'], r['prompt_n'] - 20)
         self.assertLess(read, r['prompt_n'] * 3 // 2)
 
+    def test_thinking_switched(self):
+        """Only the line about thinking and what follows is read again."""
+        beginning, mark = head(), size(head())
+        messages = [{'role': 'system', 'content': SYSTEM}, {'role': 'user', 'content': QUESTION}]
+        on = chat_ling.render(messages, TOOLS, True)
+        self.assertTrue(on.startswith(beginning) and self.text.startswith(beginning))
+        s = self.engine()
+        ref = answer(s.ask(on, mark=mark))
+        t = self.engine()
+        self.same(t.ask(self.text, mark=mark))
+        r = t.ask(on, mark=mark)
+        self.same(r, ref)
+        self.assertGreater(r['cached_n'], r['prompt_n'] - 60)
+        r = t.ask(self.text, mark=mark)
+        self.same(r)
+        self.assertGreater(r['cached_n'], r['prompt_n'] - 60)
+
     def test_marks_save_load(self):
         state = os.path.join(self.dir, 'state')
         beginning, mark = head(), size(head())

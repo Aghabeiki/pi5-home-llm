@@ -1117,20 +1117,16 @@ static void make_room(const Engine *e, const Ctx *c, int words)
 // ---- a model with experts ----
 // Its chats go back only to marks, and hold the hidden state at each of them.
 
-// words of the beginning if the first `bytes` of the text end in a control word
-// there, else 0
+// words of the beginning if the first `bytes` of the text are whole words of the
+// whole text, too, else 0
 static int mark_word(const Engine *e, const char *text, double bytes, const int *words, int n)
 {
     if (!(bytes >= 1 && bytes <= (double)strlen(text)))
         return 0;
     size_t len = (size_t)bytes;
-    char *head = strndup(text, len), piece[TOK_PIECE_MAX];
-    int *part = NULL, k = encode(e, head, &part), good = 0;
-    if (k > 0 && k <= n && !memcmp(part, words, (size_t)k * sizeof *part)) {
-        size_t l = tok_decode(model_tok(e->m), part[k - 1], piece);
-        good = l > 2 && l <= len && piece[0] == '<' && piece[l - 1] == '>' &&
-               !memcmp(head + len - l, piece, l);
-    }
+    char *head = strndup(text, len);
+    int *part = NULL, k = encode(e, head, &part);
+    int good = k > 0 && k <= n && !memcmp(part, words, (size_t)k * sizeof *part);
     free(head);
     free(part);
     return good ? k : 0;

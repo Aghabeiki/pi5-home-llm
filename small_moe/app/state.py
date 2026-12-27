@@ -27,7 +27,7 @@ import sdtest
 import tools
 import wordlists
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
           "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "expert_mb": (0, 7000, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
 HISTORY_STEP, HISTORY_LEN = 30, 120
@@ -38,6 +38,7 @@ STARTS = 3
 SETTLED = 120           # seconds the engine has to live before the change counts as good
 SHORT = 100             # letters of the short answer after a home command
 LOG_LEN = 50
+GONE = 30               # seconds a delete waits for the engine to let go
 MAX_TOKENS = 1024
 # what "reasoning_effort" means: the model can only think or not
 EFFORTS = {"none": False, "minimal": False, "low": True, "medium": True, "high": True, "xhigh": True}
@@ -195,7 +196,6 @@ class Settings:
         option = self._model_option()
         chosen = saved.get("model") if saved.get("model_option") == option else None
         values["model"] = chosen if chosen in catalog.MODELS else option
-        values["context"] = min(values["context"], catalog.MODELS[values["model"]]["context"])
         return values
 
     def set(self, new):
@@ -467,6 +467,15 @@ def number_of(value, low, high, default, name, whole=False):
     return value
 
 
+def thinking_of(body, source, setting):
+    """(think, who decided) for a request: what it says wins over the setting.
+    The chat box here says nothing."""
+    said = wants_thinking(body, None) if source == "api" else None
+    if said is None:
+        return setting, "%s, setting" % ("on" if setting else "off")
+    return said, "%s, asked" % ("on" if said else "off")
+
+
 def wants_thinking(body, default):
     """What the request says about thinking; unknown values count as nothing said."""
     def effort(v):
@@ -485,12 +494,17 @@ def wants_thinking(body, default):
     return default
 
 
+class UnknownModel(ValueError):
+    """A request named a model that is not ready here."""
+
+
 class Asked:
     """A request that was handed to the engine."""
 
     def __init__(self, job, limit, fields, tool_list, forced, confirm="", inside=False,
-                 talk=chat, offered=()):
+                 talk=chat, offered=(), context=0):
         self.job, self.limit, self.fields = job, limit, fields
+        self.context = context      # of the model that answers
         self.talk, self.tool_list = talk, offered       # the module the text was written with
         self.names = {t["function"]["name"] for t in tool_list}
         self.forced = forced        # the calls are written in the engine's form
@@ -513,13 +527,18 @@ class App:
                 folder, host=host, files=(files or {}).get(name) or catalog.files(name),
                 spare=catalog.spare(name))
         self.converters = {name: Converter(sme, folder, name) for name in catalog.MODELS}
-        # the model in use, and the one before it while the change is on trial
+        # The model in use. The file also has the one before it, while a change is on trial.
         self.used_file = os.path.join(data_dir, "used-model.json")
         used = load_json(self.used_file)
-        used = used if isinstance(used, dict) else {}
+        self._used = used = used if isinstance(used, dict) else {}
         known = lambda v: v if v in catalog.MODELS else None
-        self._last_model, self._previous = known(used.get("model")), known(used.get("previous"))
+        self._model, self._last = None, known(used.get("model"))
+        self._previous, self._trial = known(used.get("previous")), used.get("trial") is True
+        self._by, self._why, self._at = "start", "", 0      # who asked for it, and when
         self.model_problem = used.get("problem") if isinstance(used.get("problem"), str) else ""
+        self.model_lock = threading.RLock()
+        self._lent = None               # runs for one waiting request, without being "in use"
+        self._going = None              # is being deleted
         self._layers = {}               # model: (file stamp, layers)
         self.tests = Tests(data_dir, self.source_in_use, pibench)
         self.wordlists = wordlists.Wordlists(os.path.join(data_dir, "wordlists"), self.gguf,
@@ -527,20 +546,17 @@ class App:
         self.sme = sme
         self._engine_hash = (None, "")
         self.memory_state = "working"
-        self.keeper = keeper.Keeper(data_dir, self._stamp,
-                                    lambda: self.settings.get()["keep_tool_list"],
-                                    lambda: self.memory_state,
-                                    back=lambda: catalog.MODELS[self.running_model()]["back"],
-                                    talk=lambda: catalog.MODELS[self.running_model()]["talk"])
+        keeper.take_over(data_dir, catalog.MODELS)
+        self.keepers = {name: self._keeper(data_dir, name) for name in catalog.MODELS}
         # the memory for experts, and how many experts the engine says it has in RAM
         self.room, self.room_lock = memory.ExpertRoom(), threading.Lock()
         self.experts_ram = 0
         self.debug = debuglog.Debug(data_dir, lambda: self.settings.get()["debug_log"], self.debug_start)
         self.system = debuglog.System()
         self.engine = engine.Engine(self.command, self._log, self._may_start, pauses=pauses,
-                                    keeper=self.keeper, knobs=self.knobs, debug=self.debug,
+                                    keeper=lambda: self.keeper, knobs=self.knobs, debug=self.debug,
                                     sampler=self.sampler, room=self.expert_room,
-                                    on_experts=self._experts_said, fits=self._can_read)
+                                    on_experts=self._experts_said, choose=self.choose)
         self.coretest = coretest.CoreTest(self.engine, report, self._test_talk)
         self.demo = Demo() if demo else None
         self.history = collections.deque(maxlen=HISTORY_LEN)
@@ -554,31 +570,122 @@ class App:
         self._preloaded = False         # the model was asked for once after the start
         self.lock = threading.Lock()
 
-    # ---- the models ----
+    def _keeper(self, data_dir, name):
+        """A model has its own saved beginning: it is still there after a switch and back."""
+        spec = catalog.MODELS[name]
+        return keeper.Keeper(data_dir, lambda: self._stamp(name),
+                             lambda: self.settings.get()["keep_tool_list"], lambda: self.memory_state,
+                             back=lambda: spec["back"], talk=lambda: spec["talk"], name=name)
 
-    def wanted(self):
-        """The model the user chose."""
+    # ---- the models ----
+    #
+    # The START MODEL is the setting "model": it is used after a start of the app.
+    # The model IN USE is one that is ready. Only the page, a request that names
+    # another one, or losing it (deleted, does not start) changes it.
+
+    def start_model(self):
         return self.settings.get()["model"]
 
+    def ready(self, name):
+        return name != self._going and self.layers(name) is not None
+
+    def ready_models(self):
+        return [n for n in catalog.MODELS if self.ready(n)]
+
+    def in_use(self):
+        """The model that answers, or None while no model is ready."""
+        with self.model_lock:
+            lost = self._model
+            if lost and self.ready(lost):
+                return lost
+            ready = self.ready_models()
+            if not ready:
+                if lost and lost == self._going:
+                    self._model = None
+                return None
+            start = self.start_model()
+            fresh = not self._at        # the first one since the app started
+            if start in ready:
+                name, by = start, "start" if fresh or not lost else "fallback"
+            elif fresh and self._last in ready:
+                name, by = self._last, self._used.get("by")
+            else:
+                name, by = ready[0], "fallback"
+            why = "deleted" if lost and lost == self._going else "only"
+            if by not in ("start", "page", "program", "fallback"):
+                by = "start"
+            elif by == "fallback" and name == self._last and fresh:
+                why = self._used.get("why", why)
+            self._take(name, by, why if by == "fallback" else "")
+            if fresh and name == self._used.get("model") and by == self._used.get("by") != "start":
+                self._at = self._used.get("at") or self._at     # asked for before the restart
+                self._save_used()
+            return name
+
+    def _take(self, name, by, why=""):
+        """Make `name` the model in use. self.model_lock is held."""
+        old = self._model or self._last
+        self._model, self._last = name, name
+        self._by, self._why, self._at = by, why, int(time.time())
+        if old != name:             # the engine starts again by itself (other file)
+            if old:
+                self.coretest.result = None             # measured with the other model
+                self._preloaded = False
+                self._resident = (0.0, None, 0, None)
+                self.engine.forgive()
+            self._previous = old if old and self.ready(old) else None
+            self._trial, self._fails = why != "failed", 0
+        self._save_used()
+
     def active(self):
-        """The model that answers: the chosen one once it is ready, until then
-        the one used before, or any other that is ready."""
-        wanted = self.wanted()
-        others = [n for n in (self._last_model,) if n and n != wanted]
-        others += [n for n in catalog.MODELS if n != wanted and n not in others]
-        for name in [wanted] + others:
-            if self.layers(name) is not None:
-                return name
-        # none is ready: one that only needs to be prepared
-        for name in [wanted] + others:
-            if self.downloaders[name].complete():
-                return name
-        return wanted
+        """The model in use; while none is ready, the one that will be first."""
+        name = self.in_use()
+        if name:
+            return name
+        start = self.start_model()
+        order = [start] + ([self._last] if self._last else []) + list(catalog.MODELS)
+        return next((n for n in order if self.downloaders[n].complete()), start)
+
+    def choose(self, job):
+        """Called by the engine before a request's turn (None: nothing to do).
+        False: the request's model is gone."""
+        with self.model_lock:
+            self._lent = None
+            if job is None or job.model is None or job.model == self.in_use():
+                return True
+            if not self.ready(job.model):
+                return False
+            if job.named:
+                self._take(job.model, "program")
+            else:       # it named none: it must not undo the choice made while it waited
+                self._lent = job.model
+            return True
+
+    def model_for(self, asked):
+        """(model, named) for the field "model" of a request."""
+        if asked is None or asked == "":
+            return self.active(), False
+        ready = self.ready_models()
+        if isinstance(asked, str) and asked in ready:
+            return asked, True
+        name = str(asked)[:100]
+        if name not in catalog.MODELS:
+            what = "does not exist"
+        elif self.downloaders[name].complete():
+            what = "is not ready yet"
+        else:
+            what = "is not on the card"
+        there = "Ready: %s." % ", ".join(ready) if ready else "No model is ready."
+        raise UnknownModel('The model "%s" %s. %s' % (name, what, there))
+
+    def context_of(self, name):
+        """The longest chat: the setting, but not more than the model takes."""
+        return min(self.settings.get()["context"], catalog.MODELS[name]["context"])
 
     @property
-    def downloader(self):
-        """The download of the chosen model."""
-        return self.downloaders[self.wanted()]
+    def keeper(self):
+        """The saved beginning of the model that runs."""
+        return self.keepers[self.running_model()]
 
     @property
     def converter(self):
@@ -588,18 +695,15 @@ class App:
     def running_model(self):
         """The model of the engine program that runs now."""
         args = self.engine.args
-        if args:
+        if args and self.engine.pid():
             for name in catalog.MODELS:
                 if args[2] == self.converters[name].out:
                     return name
         return self.active()
 
-    def _can_read(self, job):
-        return catalog.MODELS[self.running_model()]["talk"] == job.talk
-
     def _test_talk(self):
         name = self.active()
-        return TALK[catalog.MODELS[name]["talk"]], talking(name)
+        return TALK[catalog.MODELS[name]["talk"]], dict(talking(name), model=name)
 
     def source_in_use(self):
         name = self.active()
@@ -646,48 +750,48 @@ class App:
             info = self._layers[name] = (stamp, model.inspect(converter.out, stamp[2]))
         return info[1]
 
-    def _stop_downloads(self, but, wait=0):
-        """Only one download at a time: some share a helper file."""
-        for name, downloader in self.downloaders.items():
-            if name != but and downloader.busy():
-                downloader.stop(wait=wait)
+    # ---- what the page's buttons do, each for one model ----
 
-    def start_download(self):
-        wanted = self.wanted()
-        self._stop_downloads(wanted, wait=10)
-        if any(d.busy() for n, d in self.downloaders.items() if n != wanted):
-            raise ValueError("The other download is still stopping. Try again in a moment.")
-        started = self.downloaders[wanted].start()
-        if started:
-            self.converters[wanted].error = ""
-        return started
-
-    def stop_download(self):
-        self.downloader.stop()
-
-    def convert_again(self):
-        """The "Prepare again" button."""
-        name = self.wanted()
-        return self.downloaders[name].complete() and self.converters[name].start()
-
-    def use_model(self, name):
-        """The user's click: choose this model, and download it if it is missing."""
-        if name not in catalog.MODELS:
+    @staticmethod
+    def _known(name):
+        if not isinstance(name, str) or name not in catalog.MODELS:
             raise ValueError("Unknown model.")
+
+    def start_download(self, name):
+        """One download at a time: some share a helper file."""
+        self._known(name)
+        if any(d.busy() for n, d in self.downloaders.items() if n != name):
+            raise ValueError("Another download is running. Wait, or stop it first.")
         downloader = self.downloaders[name]
         downloader.refresh()
         short = downloader.need() - shutil.disk_usage(self.folder).free
         if not downloader.complete() and short > 0:
             raise ValueError("Not enough space on the card: %.1f GB is missing." % (short / 1e9))
+        started = downloader.start()
+        if started:
+            self.converters[name].error = ""
+        return started
+
+    def stop_download(self, name):
+        self._known(name)
+        self.downloaders[name].stop()
+
+    def prepare_again(self, name):
+        self._known(name)
+        return self.downloaders[name].complete() and self.converters[name].start()
+
+    def use_model(self, name):
+        """The page's "Use": in use at once, and from now on the start model."""
+        self._known(name)
+        if not self.ready(name):
+            raise ValueError("This model is not ready yet.")
+        self.coretest.stop("Stopped, because another model was chosen.")
         self.settings.set({"model": name})
-        self.model_problem = ""
-        self._save_used()
-        if not downloader.complete():
-            self.start_download()
-        else:
-            self._stop_downloads(name)
-            if self.converters[name].error:
-                self.converters[name].error = ""     # try again
+        with self.model_lock:
+            self.model_problem = ""
+            self._lent = None
+            self._take(name, "page")
+        self.engine.touch()
 
     @staticmethod
     def _bytes_of(paths):
@@ -713,7 +817,7 @@ class App:
                 if m["helper"] and name != but and (self._own_bytes(name) or self.downloaders[name].busy())}
 
     def model_bytes_on_card(self, name):
-        """What "Remove from the card" would free; the helper only if no other
+        """What deleting the model would free; the helper only if no other
         model needs it."""
         total = self._own_bytes(name)
         helper = catalog.MODELS[name]["helper"]
@@ -722,43 +826,70 @@ class App:
         return total
 
     def remove_model(self, name):
-        if name not in catalog.MODELS:
-            raise ValueError("Unknown model.")
-        active = self.active()
-        if name == active:
-            raise ValueError("This model is in use. Choose another one first.")
+        self._known(name)
         converter = self.converters[name]
         if converter.running:
             raise ValueError("This model is being prepared. Try again when it is done.")
-        if self.wanted() == name:
-            self.settings.set({"model": active})
-        if not self.downloaders[name].delete(keep=self.helpers_in_use(name)):
-            return False
-        for path in (converter.out, converter.out + ".part", converter.out + ".use"):
-            if os.path.exists(path):
-                os.remove(path)
-        converter.error = ""
-        self._layers.pop(name, None)
+        with self.model_lock:
+            if self._going:
+                raise ValueError("Another model is being deleted. Try again in a moment.")
+            self._going = name      # from here on it is not ready: another one takes over
+        try:
+            self._stop_engine_of(name)
+            if not self.downloaders[name].delete(keep=self.helpers_in_use(name)):
+                return False
+            for path in (converter.out, converter.out + ".part", converter.out + ".use"):
+                if os.path.exists(path):
+                    os.remove(path)
+            self.keepers[name].delete()
+            converter.error = ""
+            self._layers.pop(name, None)
+            with self.model_lock:
+                if self._previous == name:
+                    self._previous = None
+                if self._last == name:
+                    self._last = None
+                self._save_used()
+        finally:
+            self._going = None
+
+    def _stop_engine_of(self, name):
+        """Wait until the engine program has let go of the model's file."""
+        self.in_use()
+        path, end = self.converters[name].out, time.monotonic() + GONE
+        while self.engine.drop(path, "The model was deleted."):
+            if time.monotonic() > end:
+                raise ValueError("The engine is still busy with this model. Try again in a moment.")
+            time.sleep(0.05)
 
     def models_status(self):
         s, available, pid = self.settings.get(), meminfo()[1], self.engine.pid()
         space = available + rss_anon(pid) if available and pid else available   # without the app itself
-        out = {"wanted": self.wanted(), "active": self.active(), "default": catalog.DEFAULT,
-               "free": shutil.disk_usage(self.folder).free, "problem": self.model_problem, "all": {}}
+        in_use, start = self.in_use(), s["model"]
+        out = {"start": start, "in_use": in_use, "by": self._by, "why": self._why, "at": self._at,
+               "default": catalog.DEFAULT, "free": shutil.disk_usage(self.folder).free,
+               "problem": self.model_problem, "all": {}}
+        ready = self.ready_models()
         for name, m in catalog.MODELS.items():
             downloader, converter = self.downloaders[name], self.converters[name]
-            downloader.refresh()
-            missing = 0 if downloader.complete() else downloader.size - downloader.done
+            now = downloader.status()["download"]
+            context = self.context_of(name)
+            others = [n for n in ready if n != name]
             out["all"][name] = {
                 "name": m["name"], "download": downloader.size, "card": downloader.size + m["prepared_size"],
-                "ram": m["ram"], "contexts": catalog.contexts(name), "note": m["note"],
-                "warnings": memory_warnings(name, s["context"], space, s["reserve_mb"] * 10 ** 6,
+                "ram": m["ram"], "context": context, "contexts": catalog.contexts(name), "note": m["note"],
+                "warnings": memory_warnings(name, context, space, s["reserve_mb"] * 10 ** 6,
                                             s["expert_mb"]),
                 "experts": bool(m["experts"]),
-                "ready": self.layers(name) is not None, "downloaded": downloader.complete(),
-                "missing": missing, "short": max(0, downloader.need() - out["free"]),
+                "ready": name in ready, "downloaded": downloader.complete(),
+                "missing": 0 if downloader.complete() else downloader.size - downloader.done,
+                "short": max(0, downloader.need() - out["free"]),
                 "on_card": self.model_bytes_on_card(name), "preparing": converter.running,
-                "downloading": downloader.busy()}
+                "downloading": downloader.busy(), "state": now["state"], "have": now["done"],
+                "speed": now["speed"], "eta_s": now["eta_s"],
+                "problem": converter.error or now["error"], "prepare_failed": bool(converter.error),
+                # who answers if this one is deleted while it is in use
+                "next": start if start in others else (others[0] if others else None)}
         return out
 
     # ---- a change of model ----
@@ -766,48 +897,46 @@ class App:
     def _save_used(self):
         try:
             with open(self.used_file + ".tmp", "w") as f:
-                json.dump({"model": self._last_model, "previous": self._previous,
+                json.dump({"model": self._last, "previous": self._previous, "trial": self._trial,
+                           "by": self._by, "why": self._why, "at": self._at,
                            "problem": self.model_problem}, f)
             os.replace(self.used_file + ".tmp", self.used_file)
         except OSError as e:
             print("model: %s" % e, flush=True)
 
     def _watch_change(self):
-        """Note a change of the model in use, and undo it if the engine cannot start with it."""
-        active = self.active()
-        if active != self._last_model:      # the engine starts again by itself (other file)
-            if self._last_model:
-                self.coretest.result = None             # measured with the other model
-                self._preloaded = False
-                self._resident = (0.0, None, 0, None)
-                self.engine.forgive()
-                self._previous = self._last_model if self.layers(self._last_model) is not None else None
-            self._last_model, self._fails = active, 0
-            self._save_used()
+        """While a change is new: undo it if the engine cannot start with the model."""
+        name = self.in_use()
+        if not name or not self._trial:
             return
-        previous = self._previous
-        if not previous:
-            return
-        if self.engine.fails >= STARTS and self.running_model() == active:
-            self._previous = None
-            if previous != active and self.layers(previous) is not None:
-                names = catalog.MODELS[active]["name"], catalog.MODELS[previous]["name"]
-                self.model_problem = ("“%s” did not start %d times in a row, so the app went back to "
-                                      "“%s”. %s The log page has the engine’s own message."
-                                      % (names[0], STARTS, names[1], self.engine.error.split(". ")[0] + "."))
-                print(self.model_problem, flush=True)
-                self._last_model = previous
-                self.settings.set({"model": previous})
-                self.engine.forgive()
-                self._preloaded = False
-            self._save_used()
+        if self.engine.fails >= STARTS and self.running_model() == name:
+            self._go_back(name)
             return
         if self.engine.fails > self._fails:
             self._preloaded = False     # try at once again, not at the next question
         self._fails = self.engine.fails
         if self.engine.pid() and not self.engine.fails and time.monotonic() - self.engine.started > SETTLED:
-            self._previous = None
+            self._trial = False
             self._save_used()
+
+    def _go_back(self, failed):
+        """To the one before, else the start model, else any ready one."""
+        with self.model_lock:
+            start = self.start_model()
+            order = [self._previous, start] + list(catalog.MODELS)
+            other = next((n for n in order if n and n != failed and self.ready(n)), None)
+            self._trial = False
+            if not other:
+                self._save_used()
+                return
+            names = catalog.MODELS[failed]["name"], catalog.MODELS[other]["name"]
+            self.model_problem = ("“%s” did not start %d times in a row, so the app went back to "
+                                  "“%s”. %s The log page has the engine’s own message."
+                                  % (names[0], STARTS, names[1], self.engine.error.split(". ")[0] + "."))
+            print(self.model_problem, flush=True)
+            if start == failed:     # else it would be tried again after every start of the app
+                self.settings.set({"model": other})
+            self._take(other, "fallback", "failed")
 
     # ---- model and engine ----
 
@@ -822,7 +951,7 @@ class App:
     def _model_bytes(self):
         """Bytes of the converted file that are in RAM now, or None."""
         try:
-            pages = memory.Pages(self.converter.out)
+            pages = memory.Pages(self.converters[self.running_model()].out)
             try:
                 return pages.resident()
             finally:
@@ -842,7 +971,7 @@ class App:
             return [int(x) for x in re.findall(r"\d+", text)[:3]]
 
         s = self.settings.get()
-        stamp = self._stamp()
+        stamp = self._stamp(self.running_model())
         out = {"app": version(VERSION), "model": self.running_model(), "kernel": version(platform.release()),
                "page": os.sysconf("SC_PAGE_SIZE"), "cores": os.cpu_count(),
                # 1 performance, 2 ondemand, 3 powersave, 4 schedutil, 5 conservative
@@ -875,9 +1004,8 @@ class App:
             raise ValueError("Run the test first.")
         self.settings.set({"read_cores": result["use"]["read"], "write_cores": result["use"]["write"]})
 
-    def _stamp(self):
+    def _stamp(self, name):
         """What a saved tool list depends on: the model, its file and the engine."""
-        name = self.running_model()
         try:
             model_file, program = os.stat(self.converters[name].out), os.stat(self.sme)
             seen = (program.st_mtime_ns, program.st_size)
@@ -889,11 +1017,12 @@ class App:
         return [model_file.st_size, model_file.st_mtime_ns, self._engine_hash[1], name]
 
     def command(self):
-        name = self.active()
-        if self.demo or self.layers(name) is None:
+        lent = self._lent
+        name = lent if lent and self.ready(lent) else self.active()
+        if self.demo or not self.ready(name):
             return None
         s = self.settings.get()
-        args = [self.sme, "run", self.converters[name].out, "-t", "0", "-c", str(s["context"])]
+        args = [self.sme, "run", self.converters[name].out, "-t", "0", "-c", str(self.context_of(name))]
         words = self.wordlists.path(s["word_list"])
         if words and catalog.MODELS[name]["talk"] == "chat":    # a list of Gemma's words
             args += ["-l", words]
@@ -908,30 +1037,11 @@ class App:
         elif use:
             self.settings.set({"word_list": name})      # other arguments: the engine starts again
 
-    def delete_model(self):
-        """The dashboard's "Delete all": every model and helper."""
-        if any(c.running for c in self.converters.values()):
-            return False
-        for downloader in self.downloaders.values():
-            if not downloader.delete():
-                return False
-        for converter in self.converters.values():
-            for name in (converter.out, converter.out + ".part", converter.out + ".use"):
-                if os.path.exists(name):
-                    os.remove(name)
-            converter.error = ""
-        self._layers.clear()
-        self._last_model = self._previous = None
-        self.model_problem = ""
-        self._save_used()
-        self.keeper.delete()
-        return True
-
     # ---- requests ----
 
     def ask(self, body, source):
         """Check a request and hand it to the engine."""
-        name = self.active()
+        name, named = self.model_for(body.get("model"))     # first: nothing is queued for a wrong name
         model_spec = catalog.MODELS[name]
         talk = TALK[model_spec["talk"]]       # kept until the answer is finished
         tool_list = tools.check(body.get("tools"))
@@ -958,12 +1068,10 @@ class App:
             inner = form.get("json_schema")
             schema = inner.get("schema") if isinstance(inner, dict) else None
         settings = self.settings.get()
-        thinking = settings["thinking"]
-        if source == "api":
-            thinking = wants_thinking(body, thinking)
+        thinking, think = thinking_of(body, source, settings["thinking"])
         text = talk.render(body.get("messages"), tool_list, thinking)
         usual = model_spec["sampling"]        # the maker's, when the request says nothing
-        most = settings["context"]
+        most = self.context_of(name)
         limit = body.get("max_completion_tokens", body.get("max_tokens"))
         default = MAX_TOKENS * 4 if thinking else MAX_TOKENS     # thoughts count too
         limit = min(number_of(limit, 1, 10 ** 6, default, "max_tokens", whole=True), most)
@@ -1000,9 +1108,10 @@ class App:
             beginning = head or talk.beginning(body["messages"], tool_list, thinking)
             fields["mark"] = len(beginning.encode("utf-8", "replace"))
         self.coretest.stop()
-        job = self.engine.submit(fields, source, head, **talking(name))
+        job = self.engine.submit(fields, source, head, model=name, named=named, think=think,
+                                 **talking(name))
         return Asked(job, limit, fields, allowed, forced, confirm,
-                     fields["text"].endswith(talk.THOUGHT), talk, tool_list)
+                     fields["text"].endswith(talk.THOUGHT), talk, tool_list, most)
 
     def _log(self, job, done):
         if job.source == "test":
@@ -1010,9 +1119,10 @@ class App:
         def num(key):
             v = done.get(key)
             return v if type(v) in (int, float) and v >= 0 else 0
-        entry = {"t": int(time.time()), "from": job.source, "model": self.running_model(),
+        entry = {"t": int(time.time()), "from": job.source, "model": job.model or self.running_model(),
                  "read": max(0, num("prompt_n") - num("cached_n")), "cached": num("cached_n"),
                  "written": num("n"), "thought": num("think_n"),
+                 "think": job.think,      # on or off, and whether the request or the setting said so
                  "read_s": num("read_s"), "write_s": num("write_s"),
                  "draft_n": num("draft_n"), "draft_ok": num("draft_ok")}
         said = done.get("experts")
@@ -1033,8 +1143,8 @@ class App:
             self.log.append(entry)
             self.total = cost.add(self.total, entry)
             self._save_log()
-        if self._previous and entry["model"] == self._last_model:
-            self._previous = None           # it answered: the change is good
+        if self._trial and entry["model"] == self._model:
+            self._trial = False             # it answered: the change is good
             self._save_used()
 
     def _save_log(self):
@@ -1053,20 +1163,22 @@ class App:
         s = self.settings.get()
         return cost.money(s, seconds)["both"] if cost.filled(s) else None
 
-    def word_prices(self):
-        """Price of one word read and written, as plain decimal texts; None without a price.
-        Until this model has answers to measure, a usual speed of a Pi 5 is taken."""
-        s, name = self.settings.get(), self.active()
+    def word_prices(self, name):
+        """Price of one word read and written, as plain decimal texts; None without a
+        price, or before this model's speed was measured."""
+        s = self.settings.get()
         if not cost.filled(s):
             return None
         with self.log_lock:
             rates = cost.speeds(cost.of_model(self.log, name))
-        return tuple(cost.plain(cost.word_price(s, rate or usual)) for rate, usual in zip(rates, cost.USUAL))
+        if not all(rates):
+            return None
+        return tuple(cost.plain(cost.word_price(s, rate)) for rate in rates)
 
-    def model_time(self):
-        """When the model in use was prepared, in seconds since 1970."""
+    def model_time(self, name):
+        """When the model was prepared, in seconds since 1970."""
         try:
-            return int(os.path.getmtime(self.converters[self.active()].out))
+            return int(os.path.getmtime(self.converters[name].out))
         except OSError:
             return 0
 
@@ -1085,7 +1197,7 @@ class App:
 
     def resident(self):
         """(bytes of the converted file in RAM, share per layer), looked at most every 10 s."""
-        name = self.active()
+        name = self.running_model()
         layers = self.layers(name)
         now_stamp = self._layers[name][0] if layers else None
         with self.lock:
@@ -1140,7 +1252,7 @@ class App:
         except OSError:
             size = m["ram"]
         return (meminfo()[1] + (rss_anon(pid) if pid else 0) - s["reserve_mb"] * 10 ** 6 - size
-                - m["chat_ram"][0] - s["context"] * m["chat_ram"][1] - memory.SPARE)
+                - m["chat_ram"][0] - self.context_of(name) * m["chat_ram"][1] - memory.SPARE)
 
     def _expert_ceiling(self, name):
         return memory.experts_room(self._free_for_experts(name), self.settings.get()["expert_mb"],
@@ -1178,15 +1290,16 @@ class App:
 
     def tick(self):
         """One look at the model files and at memory."""
-        wanted = self.wanted()
-        self._stop_downloads(wanted)
         if not any(c.running for c in self.converters.values()):
-            for name in (wanted, self.active()):
-                if (self.downloaders[name].complete() and not self.converters[name].error
-                        and self.layers(name) is None):
+            for name in [self.start_model(), self.active()] + list(catalog.MODELS):
+                if (name != self._going and self.downloaders[name].complete()
+                        and not self.converters[name].error and self.layers(name) is None):
                     self.converters[name].start()
                     break
         self._watch_change()
+        if not self.settings.get()["keep_tool_list"]:
+            for kept in self.keepers.values():
+                kept.due()              # deletes what it has
         s = self.settings.get()
         path = self.wordlists.path(s["word_list"])
         stamp = (path, os.stat(path).st_mtime_ns) if path else None
@@ -1217,11 +1330,11 @@ class App:
     def _fits(self, m):
         """True if the whole model in RAM would still leave the reserve free; for a
         model with experts, if its least amount of them would."""
-        name = self.active()
+        name = self.running_model()
         if catalog.MODELS[name]["experts"]:
             return self._free_for_experts(name) >= expert_limits(name)[0] * 10 ** 6
         try:
-            size = os.path.getsize(self.converter.out)
+            size = os.path.getsize(self.converters[name].out)
         except OSError:
             return False
         return m["room"] - max(0, size - m["model_resident"]) >= m["reserve"]
@@ -1256,21 +1369,17 @@ class App:
             return base
         status = self.engine.status()
         models = self.models_status()
-        if self.converter.running:                  # nothing can answer until it is done
-            status["state"] = "converting"
-        wanted = models["wanted"]
-        converter = self.converters[wanted]
-        model_info = self.downloaders[wanted].status()
-        model_info["convert"] = {"running": converter.running, "error": converter.error,
-                                 "ready": models["all"][wanted]["ready"]}
+        name = self.active()
+        if not models["in_use"] and any(c.running for c in self.converters.values()):
+            status["state"] = "converting"          # nothing can answer until it is done
         with self.log_lock:
-            money = cost.summary(base["settings"], self.log, self.total, models["active"])
-        base["experts"] = self.experts_status(models["active"])
+            money = cost.summary(base["settings"], self.log, self.total, name)
+        base["experts"] = self.experts_status(self.running_model())
         base.update({"cost": money, "api_host": socket.gethostname(), "pi": pi_info(), "memory": self.memory_now(), "engine": status,
-                     "model": model_info, "models": models, "layers": self.resident()[1], "tests": self.tests.status(),
+                     "models": models, "layers": self.resident()[1], "tests": self.tests.status(),
                      "cores": self.coretest.status(), "debug": self.debug.status(),
                      "history": list(self.history), "requests": list(self.log)[::-1],
-                     "toollist": self.keeper.status(),
+                     "toollist": self.keepers[name].status(),
                      "wordlists": self.wordlists.status()})
         return base
 
@@ -1303,6 +1412,11 @@ class Demo:
     TOTAL = 7944 << 20
     ANSWER = "This is demo data. No model is running, so this text is not an answer."
     THOUGHT = "A made-up thought, to show where the model's thoughts would be."
+    # one of each: in use (asked for by a program), ready, downloading, not downloaded
+    IN_USE, READY, COMING = "gemma-4-e4b", "gemma-4-e2b", "gemma-4-e2b-mobile"
+
+    def __init__(self):
+        self.asked = int(time.time()) - 600
 
     def state(self, settings):
         if not cost.filled(settings):       # made-up prices, so that there is something to see
@@ -1311,38 +1425,25 @@ class Demo:
         history = [{"t": now - (119 - i) * HISTORY_STEP, "room": int(2.2e9 + 3e8 * ((i // 20) % 2)),
                     "model_resident": 14 * 10 ** 8, "temp_c": 52.0 + (i % 17) / 3} for i in range(120)]
         room = history[-1]["room"]
-        name = settings["model"]
-        files = catalog.files(name)
+        name = self.IN_USE
         steps = catalog.MODELS[name]["layers"]
-        parts = catalog.MODELS[name]["experts"]
-        experts = 2200 * 10 ** 6 if parts else 0
-        ram = catalog.MODELS[name]["ram"] if parts else 14 * 10 ** 8
+        ram = catalog.MODELS[name]["ram"]
         for point in history:
-            point["model_resident"] = ram + experts
-            point["room"] += experts
-        room = history[-1]["room"]
+            point["model_resident"] = ram
         requests = [{"t": now - 60 * i, "from": "chat" if i % 2 else "api", "model": name, "read": 120 + 7 * i, "cached": 300,
-                     "written": 40 + 11 * i, "thought": 25 * i if settings["thinking"] else 0, "read_s": 1.5, "write_s": 4.0 + i, "draft_n": 30 if catalog.MODELS[name]["helper"] else 0, "draft_ok": 18}
+                     "written": 40 + 11 * i, "thought": 25 * i if i % 2 == 0 else 0,
+                     "think": "on, asked" if i % 2 == 0 else "off, setting", "read_s": 1.5, "write_s": 4.0 + i, "draft_n": 30, "draft_ok": 18}
                     for i in range(1, 5)]
-        if parts:
-            for r in requests:
-                r["card_mb"] = 40 + 9 * (r["t"] % 7)
         total = {"read_s": 2900, "write_s": 9800, "words": 512000, "answers": 640, "since": now - 30 * 86400}
-        return {"settings": settings, "cost": cost.summary(settings, requests, total),
+        return {"settings": settings, "cost": cost.summary(settings, requests, total, name),
                 "pi": {"model": "Raspberry Pi 5 (demo)", "cores": 4, "temp_c": history[-1]["temp_c"],
                        "mhz": 2400, "load": 0.8, "throttled": 0},
-                "experts": {"ram_mb": experts // 10 ** 6, "percent": round(100 * experts / parts["bytes"]
-                            / parts["count"]), "last_mb": requests[0]["card_mb"]} if parts else None,
-                "memory": {"total": self.TOTAL, "available": room + ram - experts,
-                           "model_resident": ram, "experts": experts, "engine_own": 2 * 10 ** 8, "room": room,
+                "experts": None,
+                "memory": {"total": self.TOTAL, "available": room + ram,
+                           "model_resident": ram, "experts": 0, "engine_own": 2 * 10 ** 8, "room": room,
                            "reserve": 7 * 10 ** 8, "psi_some10": 0.4, "state": "working"},
                 "engine": {"state": "ready", "error": "", "waiting": 0},
-                "model": {"files": [{"name": f[1], "size": f[2], "have": f[2]} for f in files],
-                          "size": sum(f[2] for f in files), "sha_ok": True,
-                          "download": {"state": "done", "done": sum(f[2] for f in files),
-                                       "speed": 0, "eta_s": None, "error": ""},
-                          "convert": {"running": False, "error": "", "ready": True}},
-                "models": demo_models(settings),
+                "models": demo_models(settings, self.asked),
                 "layers": [1.0] * (steps * 5 // 7) + [0.5] * 4 + [0.0] * (steps - steps * 5 // 7 - 4),
                 "history": history, "requests": requests,
                 "debug": {"on": False, "left_s": 0},
@@ -1359,22 +1460,26 @@ class Demo:
                 "tests": {"running": False, "progress": "", "results": demo_results()}}
 
 
-def demo_models(settings):
-    out = {"wanted": settings["model"], "active": settings["model"], "default": catalog.DEFAULT,
-           "free": 41 * 10 ** 9, "problem": "", "all": {}}
+def demo_models(settings, asked):
+    out = {"start": Demo.READY, "in_use": Demo.IN_USE, "by": "program", "why": "", "at": asked,
+           "default": catalog.DEFAULT, "free": 41 * 10 ** 9, "problem": "", "all": {}}
     for name, m in catalog.MODELS.items():
         size = m["size"] + (m["helper"][2] if m["helper"] else 0)
-        here = name == settings["model"]
-        out["all"][name] = {"name": m["name"], "download": size, "card": size + m["prepared_size"],
-                            "ram": m["ram"], "contexts": catalog.contexts(name), "note": m["note"],
-                            "warnings": memory_warnings(name, settings["context"], Demo.TOTAL,
-                                                        settings["reserve_mb"] * 10 ** 6,
-                                                        settings["expert_mb"]),
-                            "experts": bool(m["experts"]),
-                            "ready": here, "downloaded": here,
-                            "missing": 0 if here else m["size"], "short": 0,
-                            "on_card": m["size"] + m["prepared_size"] if here else 0,
-                            "preparing": False, "downloading": False}
+        here, coming = name in (Demo.IN_USE, Demo.READY), name == Demo.COMING
+        have = size if here else size * 34 // 100 if coming else 0
+        context = min(settings["context"], m["context"])
+        out["all"][name] = {
+            "name": m["name"], "download": size, "card": size + m["prepared_size"], "ram": m["ram"],
+            "context": context, "contexts": catalog.contexts(name), "note": m["note"],
+            "warnings": memory_warnings(name, context, Demo.TOTAL, settings["reserve_mb"] * 10 ** 6,
+                                        settings["expert_mb"]),
+            "experts": bool(m["experts"]), "ready": here, "downloaded": here, "missing": size - have,
+            "short": 0, "on_card": size + m["prepared_size"] if here else have, "preparing": False,
+            "downloading": coming, "state": "done" if here else "downloading" if coming else "idle",
+            "have": have, "speed": 11 * 10 ** 6 if coming else 0,
+            "eta_s": (size - have) // (11 * 10 ** 6) if coming else None, "problem": "",
+            "prepare_failed": False,
+            "next": Demo.READY if name != Demo.READY else Demo.IN_USE}
     return out
 
 

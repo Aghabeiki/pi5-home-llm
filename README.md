@@ -9,7 +9,10 @@ with Gemma 4 E2B (4-bit) in short chats, and 8 to 11 in a chat of 11,000 words.*
 
 ## Models
 
-You choose one on the dashboard. A model is downloaded only after you click.
+A model is downloaded only after you click. The page shows which one is in use and who
+asked for it. **Use** takes another one, and a program can name any ready model in its
+request, as with other model servers; `GET /v1/models` lists them all. The setting `model`
+is the one used after a start of the app.
 
 | | Gemma 4 E2B (4-bit), default | Gemma 4 E2B Mobile (2/4-bit) | Gemma 4 E4B (4-bit) |
 |---|---|---|---|
@@ -24,13 +27,14 @@ You choose one on the dashboard. A model is downloaded only after you click.
 **Ling 3.0 Tiny (4-bit)**, setting `model`: `ling-3-tiny`, is a second kind of model
 ([model page](https://huggingface.co/inclusionAI/Ling-3.0-tiny), MIT licence;
 [files](https://huggingface.co/bartowski/Ling-3.0-tiny-GGUF)). It downloads 4.6 GB, and the
-prepared file adds about 0.7 GB. It works well with tools without thinking (turn **Think
-before answering** off for speed). It needs 3 GB of memory or more: of its many small parts
+prepared file adds about 0.7 GB. It works well with tools without thinking (switch
+thinking off for speed). It needs 3 GB of memory or more: of its many small parts
 only the most used stay in memory, the others are read from the card while it works, so with
 less memory it is slower. The setting **Memory for the model (MB)** sets how much it may use for them
 (0 = automatic). It has no helper that guesses words, and word lists do not apply to it.
 In our test of 48 home jobs (on a PC, with this engine) it did 42 right without thinking, and
-wrote about 110 words for a job. Its speed on a Pi is not measured yet.
+wrote about 110 words for a job. On one Pi 5 (8 GB) it wrote about 10 words a second in short
+chats and 7 in long ones, and read about 70 words a second.
 
 **Which one?**
 
@@ -62,7 +66,7 @@ home through Assist is **not tested with a real Home Assistant yet**.
 
 The two E2B models were tested a little with English, Dutch and Persian text, on a PC with
 this engine. The ARM build ran in a processor emulator. Version 0.4.0 also ran on a
-Raspberry Pi 5, with E2B (4-bit) and E4B. Ling 3.0 Tiny has not run on a Pi yet.
+Raspberry Pi 5, with E2B (4-bit) and E4B, and version 0.5.0 with Ling 3.0 Tiny.
 
 - 48 home jobs with a long system text and 19 tools, in a pretend home, with the same 4-bit
   models in llama.cpp: E2B 43 right with thinking and 12 without, E4B 46 and 31.

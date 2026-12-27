@@ -24,8 +24,11 @@ class Unavailable(Exception):
 class Job:
     """One request. Read `events`: ("text", str) ..., then ("done", dict) or ("error", str)."""
 
-    def __init__(self, fields, source="", beginning=None, talk="chat", end_words=END_WORDS):
+    def __init__(self, fields, source="", beginning=None, talk="chat", end_words=END_WORDS,
+                 model=None, named=False, think=""):
+        self.think = think                      # for the log: thinking, and who decided
         self.fields, self.source = fields, source
+        self.model, self.named = model, named   # named: the request itself asked for this model
         self.beginning = beginning          # system text and tools, if there are tools
         self.talk, self.end_words = talk, end_words     # of the model it was written for
         self.events = queue.Queue()
@@ -35,18 +38,19 @@ class Job:
 
 class Engine:
     def __init__(self, command, on_done=None, may_start=lambda: True, pauses=PAUSES, silence=SILENCE,
-                 keeper=None, settle=SETTLE, knobs=dict, debug=None, sampler=None,
-                 room=lambda args: None, on_experts=lambda experts: None, fits=lambda job: True):
+                 keeper=lambda: None, settle=SETTLE, knobs=dict, debug=None, sampler=None,
+                 room=lambda args: None, on_experts=lambda experts: None, choose=lambda job: True):
         """command(): the argument list to run, or None when there is no model.
 
-        keeper: a keeper.Keeper, which keeps the memory of a tool list in a file.
+        keeper(): the keeper.Keeper of the running model, or None.
         room(args): MB of memory for the experts of this engine's model, or None.
         on_experts(numbers): what the engine says of its experts; None: it has none now.
-        fits(job): False if the running model cannot read the job's text.
+        choose(job): before a request's turn, so that command() gives its model
+        (None: no request); False if that model is gone.
         """
-        self.room, self.on_experts, self.fits = room, on_experts, fits
+        self.room, self.on_experts, self.choose = room, on_experts, choose
         self.sent_room = None           # the last number the engine was told
-        self.keeper, self.settle = keeper, settle
+        self._keeper, self.settle = keeper, settle
         self.knobs = knobs              # the user's cores, sent with every request as "try"
         self.debug = debug              # debuglog.Debug
         self.sampler = sampler          # sampler(pid): watches the system during one answer
@@ -70,6 +74,10 @@ class Engine:
         self.stopping = threading.Event()
         self.thread = threading.Thread(target=self._loop, daemon=True)
 
+    @property
+    def keeper(self):
+        return self._keeper()
+
     # ---- called from other threads ----
 
     def start(self):
@@ -81,7 +89,8 @@ class Engine:
             self.thread.join(10)
         self._end()
 
-    def submit(self, fields, source="", beginning=None, talk="chat", end_words=END_WORDS):
+    def submit(self, fields, source="", beginning=None, talk="chat", end_words=END_WORDS,
+               model=None, named=False, think=""):
         if self.command() is None:
             raise Unavailable("The model is not ready yet.")
         with self.lock:
@@ -89,7 +98,7 @@ class Engine:
                 raise Unavailable("Too many requests are waiting.")
             self.waiting += 1
             self.number += 1
-            job = Job(dict(fields, id=self.number), source, beginning, talk, end_words)
+            job = Job(dict(fields, id=self.number), source, beginning, talk, end_words, model, named, think)
             self.last_used = time.monotonic()
         self.jobs.put(job)
         background = self.background
@@ -131,6 +140,19 @@ class Engine:
                     self._write({"cmd": "stop", "id": job.fields["id"]})
                 except (OSError, ValueError):
                     pass        # the engine thread sees the crash
+
+    def drop(self, path, why):
+        """The model file at `path` goes away: end what runs on it. True while the
+        engine program still has it."""
+        args = self.args
+        if self.pid() is None or not args or args[2] != path:
+            return False
+        with self.input:
+            job = self.current
+        if job is not None and not job.cancelled:
+            job.events.put(("error", why))
+            self.cancel(job)
+        return True
 
     def send(self, name):
         """A command without answer: "quiet", "wake" or "preload" (a "wake" after a start)."""
@@ -216,10 +238,12 @@ class Engine:
             except queue.Empty:
                 item = None
             try:
+                turn = item if isinstance(item, Job) and not item.cancelled else None
+                there = self.choose(turn)       # may change what command() says
                 self._supervise()
                 self._send_room()
                 if isinstance(item, Job):
-                    self._serve(item)
+                    self._serve(item, there)
                 elif item:
                     self._command(item)
                 elif self.keeper:
@@ -420,28 +444,29 @@ class Engine:
         """With nothing else to do: load a saved tool list, or read one and save it."""
         if self.process is None or self.waiting:
             return
+        keeper = self.keeper        # of the model that runs; the same one to the end
         try:
             if self.fresh:
                 self.fresh = False      # it holds nothing: no need to ask
-                path = self.keeper.wanted_load(self.keeper.in_file())
+                path = keeper.wanted_load(keeper.in_file())
                 if path:
-                    self.keeper.loaded(self._file("load", path))
+                    keeper.loaded(self._file("load", path))
                 return
             if time.monotonic() - self.last_job < self.settle:
                 return
-            text = self.keeper.due()
+            text = keeper.due()
             if not text:
                 return
             with self.lock:
                 self.number += 1
                 job = Job({"id": self.number, "text": text, "max": 1, "temp": 0, "stop": []}, "keep")
-            if self.keeper.back() == 0:     # the engine can go back to this place only
+            if keeper.back() == 0:     # the engine can go back to this place only
                 job.fields["mark"] = len(text.encode("utf-8", "replace"))
             self._load(text)        # a part of it may be in the file already
             if self.quiet:
                 self._command("wake")
             self.background = job
-            self.keeper.reading = True
+            keeper.reading = True
             with self.input:
                 if self.waiting:
                     return
@@ -454,27 +479,27 @@ class Engine:
             self._watched(sampler, job.fields["id"])
             words = reply.get("prompt_n")
             if reply.get("error"):
-                self.keeper.failed(3600)        # too long for the context, or the like
+                keeper.failed(3600)        # too long for the context, or the like
             elif not reply.get("stopped") and type(words) is int:      # else: a request came, later
-                if self.keeper.memory() == "danger":
-                    self.keeper.failed()
-                elif self._file("save", self.keeper.part):
-                    self.keeper.wrote(text, words)
+                if keeper.memory() == "danger":
+                    keeper.failed()
+                elif self._file("save", keeper.part):
+                    keeper.wrote(text, words)
                 else:                           # spare the card: not again soon
-                    self.keeper.failed(1800)
+                    keeper.failed(1800)
         except (OSError, AttributeError):
             if self.process is not None:
                 self.process.kill()
                 self.process.wait()
                 self._crashed()
-            self.keeper.failed()
+            keeper.failed()
         finally:
             self.background = None
-            self.keeper.reading = False
+            keeper.reading = False
             with self.input:
                 self.current = None
 
-    def _serve(self, job):
+    def _serve(self, job, there=True):
         if job.cancelled:       # left before its turn
             job.events.put(("error", "Stopped."))
             return
@@ -482,7 +507,7 @@ class Engine:
         if self.process is None:
             job.events.put(("error", self.error or "The engine is starting. Try again shortly."))
             return
-        if not self.fits(job):
+        if not there:
             job.events.put(("error", "The model was changed. Ask again."))
             return
         number = job.fields["id"]

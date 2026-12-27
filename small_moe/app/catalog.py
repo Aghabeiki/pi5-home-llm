@@ -1,6 +1,6 @@
 """The models the app knows. A model that the engine can run is one new entry.
 
-The page, the downloads, the preparing and "Remove from the card" are built
+The page, the downloads, the preparing and deleting are built
 from this table. The names of the setting `model` are its keys; config.yaml
 lists them too.
 """
@@ -101,7 +101,7 @@ MODELS = {
         "chat_ram": (90 * 10 ** 6, 3600),
         "helper": None,
         "layers": 24,
-        "note": "Good with tools without thinking (turn Thinking off for speed). Needs 3 GB of memory "
+        "note": "Good with tools even without thinking; it is faster that way. Needs 3 GB of memory "
                 "or more, less is slower; it reads parts from the card while it works.",
         "link": "https://huggingface.co/inclusionAI/Ling-3.0-tiny",
         "licence": "MIT",

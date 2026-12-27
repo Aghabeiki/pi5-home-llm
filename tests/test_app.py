@@ -273,8 +273,8 @@ class ServerTest(unittest.TestCase):
 
     def test_post_without_header_refused(self):
         app, port = self.start()
-        with mock.patch.object(app.downloader, "start") as start:
-            for path in ("/api/download/start", "/api/model/delete", "/api/settings"):
+        with mock.patch.object(app.downloaders[D], "start") as start:
+            for path in ("/api/model/download", "/api/model/remove", "/api/settings"):
                 self.assertEqual(self.call(port, "POST", path, "{}")[0], 403)
             start.assert_not_called()
 
@@ -284,10 +284,10 @@ class ServerTest(unittest.TestCase):
         status, data = self.call(port, "GET", "/api/state")
         s = json.loads(data)
         self.assertEqual(status, 200)
-        for key in ("version", "demo", "engine", "pi", "memory", "model", "layers", "tests",
+        for key in ("version", "demo", "engine", "pi", "memory", "models", "layers", "tests",
                     "settings", "history", "requests", "wordlists"):
             self.assertIn(key, s)
-        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.5.0", None, []))
+        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.6.0", None, []))
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
                                          "expert_mb": 0, "context": 8192, "word_list": "all",
@@ -307,8 +307,11 @@ class ServerTest(unittest.TestCase):
         with open(os.path.join(self.dir, "options.json"), "w") as f:
             json.dump({"reserve_mb": 800}, f)
         self.assertEqual(app.settings.get()["reserve_mb"], 800)
-        for path in ("/api/download/stop", "/api/model/delete", "/api/wake"):
-            self.assertEqual(self.post(port, path)[0], 200)
+        for path, body in (("/api/model/stop", {"model": D}), ("/api/model/remove", {"model": D}),
+                           ("/api/wake", {})):
+            self.assertEqual(self.post(port, path, json.dumps(body))[0], 200, path)
+        for path in ("/api/model/delete", "/api/download/start", "/api/convert/start"):      # gone
+            self.assertEqual(self.post(port, path)[0], 404, path)
         status, data = self.post(port, "/api/chat", '{"messages": [{"role": "user", "content": "hi"}]}')
         self.assertEqual(status, 503)
 
@@ -319,15 +322,19 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(s["history"]), 120)
         m = s["memory"]
         self.assertEqual(m["available"], m["room"] + m["model_resident"])
-        self.assertEqual(len(s["layers"]), 35)
+        self.assertEqual(len(s["layers"]), 42)
+        m = s["models"]
+        self.assertEqual((m["in_use"], m["by"], m["start"]), (E4B, "program", D))
+        self.assertTrue(m["all"][D]["ready"] and m["all"][MOBILE]["downloading"])
+        self.assertFalse(m["all"]["ling-3-tiny"]["downloaded"])
         self.assertEqual(list(s["models"]["all"]), list(catalog.MODELS))
         self.assertEqual(s["models"]["all"][E4B]["download"], 5154941280 + 59678240)
         self.assertEqual(s["models"]["all"][E4B]["warnings"], {})     # the demo's Pi has 8 GB
         self.assertTrue(s["cost"]["filled"])                    # made-up prices
         self.assertGreater(s["cost"]["total"]["both"], 0)
         self.assertGreater(s["settings"]["device_price"], 0)
-        for path in ("/api/cost/reset", "/api/download/start", "/api/download/stop", "/api/model/delete", "/api/test/start",
-                     "/api/wordlist/build", "/api/convert/start"):
+        for path in ("/api/cost/reset", "/api/model/download", "/api/model/stop", "/api/model/remove",
+                     "/api/model/use", "/api/model/prepare", "/api/test/start", "/api/wordlist/build"):
             status, data = self.post(port, path)
             self.assertEqual((status, json.loads(data)["ok"]), (200, False))
         data = self.post(port, "/api/chat", '{"messages": []}')[1]
@@ -553,7 +560,8 @@ class EngineTest(EngineBase):
         self.assertEqual(chunks[-2]["choices"][0]["finish_reason"], "length")
         self.assertEqual(chunks[-1]["usage"]["completion_tokens"], 2)
         status, data = self.request(self.server(server.Api), "/v1/models", None)
-        self.assertEqual(json.loads(data)["data"][0]["id"], "gemma-4-e2b")
+        listed = json.loads(data)["data"]
+        self.assertEqual([(x["id"], x["status"]) for x in listed], [(D, {"value": "loaded"})])
 
     def test_api_model_limits(self):
         self.app.settings.set({"context": 4096})
@@ -583,7 +591,8 @@ class EngineTest(EngineBase):
             self.app.settings.set({"context": 262144})
         # a model that takes less than what is set
         with mock.patch.dict(catalog.MODELS[catalog.DEFAULT], context=32768):
-            self.assertEqual(self.app.settings.get()["context"], 32768)
+            self.assertEqual(self.app.context_of(catalog.DEFAULT), 32768)
+            self.assertEqual(self.app.command()[-2:], ["-c", "32768"])
             self.assertEqual(catalog.contexts(catalog.DEFAULT)[-1][0], 32768)
 
     def test_api_refusals(self):
@@ -750,8 +759,8 @@ class EngineTest(EngineBase):
                       [x for x in self.told() if "args" in x][-1]["args"])
 
     def test_delete_model_stops_engine(self):
-        self.assertTrue(self.app.delete_model())
-        self.wait(lambda: self.app.engine.pid() is None)
+        self.app.remove_model(D)
+        self.assertIsNone(self.app.engine.pid())        # stopped before the files went
         self.assertEqual(os.listdir(os.path.join(self.dir, "model")), ["gemma.sme.log"])
         self.assertEqual(self.ask("hi")[0], 503)
 
@@ -1227,6 +1236,24 @@ class ThinkingTest(EngineBase):
         self.assertIn("\n  thinking: true\n", config)
         self.assertIn("\n  thinking: bool\n", config)
 
+    def test_who_decided_about_thinking(self):
+        lines = []
+        with mock.patch.object(state, "report", lambda kind, n: lines.append((kind, n))):
+            for setting in (True, False):
+                self.app.settings.set({"thinking": setting})
+                for more, want in (({}, "%s, setting" % ("on" if setting else "off")),
+                                   ({"reasoning_effort": "low"}, "on, asked"),
+                                   ({"reasoning": {"enabled": False}}, "off, asked")):
+                    count = len(lines)
+                    self.post(**more)
+                    self.wait(lambda: len(lines) > count)
+                    self.assertEqual(lines[-1][1]["think"], want, more)
+                    self.assertEqual(self.app.log[-1]["think"], want)
+                    self.assertEqual("<|think|>" in self.sent()["text"], want.startswith("on"))
+        list(self.app.engine.follow(self.app.ask(    # the chat box says nothing
+            {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high"}, "chat").job))
+        self.assertEqual(self.app.log[-1]["think"], "off, setting")
+
     def test_request_fields(self):
         def check(more, want, setting=True):
             with open(self.app.settings.options_file, "w") as f:
@@ -1606,7 +1633,7 @@ class KeptListTest(EngineBase):
         self.assertNotIn("save", self.since())
         self.app.memory_state = "working"
         self.wait(self.saved)
-        self.assertTrue(self.app.delete_model())
+        self.app.remove_model(D)
         self.assertFalse([f for f in os.listdir(self.dir) if f.startswith("toollist")])
         with open(os.path.join(HERE, "..", "small_moe", "config.yaml")) as f:
             self.assertIn('- "toollist.*"', f.read())
@@ -2017,6 +2044,9 @@ class CostAppTest(EngineBase):
         self.app.settings.set({"power_price": 0.36, "power_watts": 10})     # 1e-6 a second
         self.app.log.clear()
         about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
+        self.assertNotIn("pricing", about)              # no speed of this model measured yet
+        self.app.log.append({"model": D, "read": 140, "read_s": 1, "written": 10, "write_s": 1})
+        about = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]
         self.assertEqual(about["pricing"], {"prompt": "0.00000000714286", "completion": "0.0000001",
                                             "input_cache_read": "0"})
         self.app.settings.set({"power_price": 0})
@@ -2041,6 +2071,8 @@ class CostAppTest(EngineBase):
         for value in (usage["cost"], json.loads(line[7:])["cost"]):
             self.assertAlmostEqual(value, seconds * 2e-6, 12)
         chunks = self.answered(2, stream=True, stream_options={"include_usage": True})
+        # reading is only measured on answers with enough new words
+        self.app.log.appendleft({"model": D, "read": 100, "read_s": 1, "written": 0, "write_s": 0})
         self.assertIn('"cost": ', chunks)
         price = json.loads(self.request(self.server(server.Api), "/v1/models", None)[1])["data"][0]["pricing"]
         self.assertEqual(price["input_cache_read"], "0")
@@ -2049,11 +2081,11 @@ class CostAppTest(EngineBase):
         self.assertEqual((money["currency"], money["answers"]), ("kr", 2))
         self.assertAlmostEqual(money["total"]["both"], 2 * seconds * 2e-6, 12)
         saved = self.saved()
-        self.assertEqual((len(saved["log"]), saved["total"]["answers"]), (2, 2))
+        self.assertEqual(saved["total"]["answers"], 2)
         self.assertEqual(state.App(self.dir, sme=FAKE, files={D: self.files}).total, saved["total"])  # after a restart
         self.assertEqual(self.request(port, "/api/cost/reset", {}, {})[0], 403)
         self.assertEqual(self.request(port, "/api/cost/reset", {}, self.PAGE)[0], 200)
-        self.assertEqual((self.app.total["answers"], self.app.total["write_s"], len(self.app.log)), (0, 0, 2))
+        self.assertEqual((self.app.total["answers"], self.app.total["write_s"], len(self.app.log)), (0, 0, 3))
         self.assertEqual(self.saved()["total"]["answers"], 0)
 
     def test_core_test_is_not_counted(self):
@@ -2101,61 +2133,266 @@ class ModelsTest(EngineBase):
 
     def models(self):
         m = json.loads(self.request(self.port, "/api/state", None)[1])["models"]
-        return dict(m["all"], wanted=m["wanted"], active=m["active"], problem=m["problem"])
+        return dict(m["all"], **{k: m[k] for k in ("start", "in_use", "by", "why", "at", "problem")})
 
     def runs(self, name):
         args = self.app.engine.args
-        return bool(args) and args[2].endswith(name) and os.path.exists(args[2] + ".log")
+        return bool(args) and args[2].endswith(name) and self.app.engine.pid() and os.path.exists(args[2] + ".log")
+
+    def get(self, name):
+        """Download a model and wait until it is prepared."""
+        self.assertEqual(self.post("/api/model/download", {"model": name})[0], 200)
+        self.tick_until(lambda: self.app.ready(name))
+
+    def running(self, name):
+        sme = catalog.MODELS[name]["prepared"]
+        self.tick_until(lambda: self.runs(sme) and self.app.engine.status()["state"] == "ready")
+
+    def use(self, name):
+        if not self.app.ready(name):
+            self.get(name)
+        self.assertEqual(self.post("/api/model/use", {"model": name})[0], 200)
+        self.running(name)
 
     def use_mobile(self):
-        self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
-        self.tick_until(lambda: self.runs(MOBILE + ".sme"))
+        self.use(MOBILE)
 
-    def test_existing_install_downloads_nothing(self):
-        for _ in range(3):
-            self.app.tick()
+    def api(self, path="/v1/models"):
+        status, data = self.request(self.server(server.Api), path, None)
+        return status, json.loads(data)
+
+    def chat_to(self, name, **more):
+        """An API request that names a model: (status, answer)."""
+        status, data = self.ask("hi", model=name, **more)
+        return status, data if more.get("stream") else json.loads(data)
+
+    def idle(self):
+        self.wait(lambda: not self.app.engine.busy and not self.app.engine.waiting)
+
+    def told_to(self, name):
+        with open(self.app.converters[name].out + ".log", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def test_start_model_in_use_after_a_start(self):
         m = self.models()
-        self.assertEqual((m["wanted"], m["active"], m[D]["ready"]), (D, D, True))
+        self.assertEqual((m["start"], m["in_use"], m["by"], m[D]["ready"]), (D, D, "start", True))
+        self.assertAlmostEqual(m["at"], time.time(), delta=600)
         self.assertEqual((m[MOBILE]["missing"], m[MOBILE]["on_card"], m[MOBILE]["downloaded"]),
                          (len(PHONE), 0, False))
         self.assertEqual(Fake.ranges, [])
-        # the choice alone, as from the configuration page, downloads nothing either
+        # the choice alone, as from the configuration page, downloads and changes nothing
         with open(os.path.join(self.dir, "options.json"), "w") as f:
             json.dump({"model": MOBILE}, f)
         for _ in range(3):
             self.app.tick()
-        self.assertEqual((self.models()["wanted"], self.models()["active"], Fake.ranges), (MOBILE, D, []))
+        self.assertEqual((self.models()["start"], self.models()["in_use"], Fake.ranges), (MOBILE, D, []))
         self.assertTrue(self.app.command()[2].endswith("gemma.sme"))
 
-    def test_switch_and_back(self):
-        self.assertEqual(self.ask("hi")[0], 200)
-        self.wait(lambda: len(self.app.log) == 1)
-        stamp = self.app._stamp()
-        self.app.coretest.result = {"made": "for the normal model"}
-        self.use_mobile()
-        self.assertEqual(Fake.ranges, [None])          # the phone file only: the helper is there
+    def test_download_does_not_switch(self):
+        self.get(MOBILE)
+        for _ in range(3):
+            self.app.tick()
         m = self.models()
-        self.assertEqual((m["active"], m[MOBILE]["ready"], m[MOBILE]["on_card"] > len(PHONE)),
-                         (MOBILE, True, True))
+        self.assertEqual((m["in_use"], m["start"], m[MOBILE]["ready"]), (D, D, True))
+        self.assertEqual(Fake.ranges, [None])           # the phone file only: the helper is there
+
+    def test_one_download_at_a_time(self):
+        with mock.patch.object(self.app.downloaders[MOBILE], "busy", return_value=True):
+            status, data = self.post("/api/model/download", {"model": E4B})
+        self.assertEqual(status, 400)
+        self.assertIn("Another download", data["error"])
+        self.assertEqual(Fake.ranges, [])
+
+    def test_list_of_ready_models(self):
+        self.assertEqual([x["id"] for x in self.api()[1]["data"]], [D])
+        self.get(E4B)
+        self.get(MOBILE)
+        listed = self.api()[1]["data"]
+        self.assertEqual([(x["id"], x["name"], x["status"]["value"]) for x in listed],
+                         [(n, catalog.MODELS[n]["name"], "loaded" if n == D else "unloaded")
+                          for n in (D, MOBILE, E4B)])          # the order of the catalogue
+        with mock.patch.dict(catalog.MODELS[E4B], context=4096):
+            self.assertEqual([x["context_length"] for x in self.api()[1]["data"]], [8192, 8192, 4096])
+        self.assertEqual(self.api("/v1/models/" + E4B)[1], self.api()[1]["data"][2])
+        self.assertEqual(self.api("/v1/models/ling-3-tiny")[0], 404)
+        self.assertEqual(self.api("/v1/models/other")[0], 404)
+
+    def test_price_only_for_measured_models(self):
+        self.get(MOBILE)
+        self.app.settings.set({"power_price": 0.36})
+        self.app.log.clear()
+        self.app.log.append({"model": MOBILE, "read": 100, "read_s": 1, "written": 20, "write_s": 1})
+        self.assertEqual([("pricing" in x) for x in self.api()[1]["data"]], [False, True])
+
+    def test_a_request_switches_both_ways(self):
+        self.get(MOBILE)
+        self.app.coretest.result = {"made": "for the first model"}
+        status, answer = self.chat_to(MOBILE)
+        self.assertEqual((status, answer["model"]), (200, MOBILE))
+        m = self.models()
+        self.assertEqual((m["in_use"], m["by"], m["start"]), (MOBILE, "program", D))
         self.assertIsNone(self.app.coretest.result)
-        self.assertEqual((stamp[-1], self.app._stamp()[-1]), (D, MOBILE))
-        with mock.patch("builtins.print") as printed:
-            status, answer = self.ask("hi", model=D)        # a program with the old name still works
-            self.assertEqual((status, json.loads(answer)["model"]), (200, MOBILE))
-            self.wait(lambda: len(self.app.log) == 2 and not self.app.engine.busy)
-        self.assertEqual([e["model"] for e in self.app.log], [D, MOBILE])
-        port = self.server(server.Api)                      # the list names the model in use
-        listed = json.loads(self.request(port, "/v1/models", None)[1])["data"]
-        self.assertEqual([(x["id"], x["name"]) for x in listed], [(MOBILE, catalog.MODELS[MOBILE]["name"])])
-        self.assertEqual(json.loads(self.request(port, "/v1/models/" + MOBILE, None)[1]), listed[0])
-        self.assertEqual(self.request(port, "/v1/models/" + D, None)[0], 404)
-        line = [c.args[0] for c in printed.call_args_list if str(c.args[0]).startswith("answer ")][0]
-        self.assertEqual(json.loads(line[7:])["model"], MOBILE)
-        self.assertEqual(debuglog.numbers_only(self.app.debug_start())[0]["model"], MOBILE)
-        # back: both are on the card, so it is at once
-        self.assertEqual(self.post("/api/model/use", {"model": D})[0], 200)
-        self.tick_until(lambda: self.app.engine.args[2].endswith("gemma.sme"))
-        self.assertEqual(Fake.ranges, [None])
+        self.assertEqual(len([x for x in self.told_to(MOBILE) if "text" in x]), 1)
+        self.idle()
+        status, data = self.chat_to(D, stream=True)
+        self.assertEqual(status, 200)
+        chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
+        self.assertEqual({c["model"] for c in chunks}, {D})
+        self.assertEqual("".join(c["choices"][0]["delta"].get("content", "") for c in chunks), "Hello there سلام")
+        self.assertEqual((self.models()["in_use"], self.models()["start"]), (D, D))
+        self.idle()
+        self.assertEqual([e["model"] for e in self.app.log], [MOBILE, D])
+
+    def test_missing_name_is_the_model_in_use(self):
+        self.get(MOBILE)
+        self.assertEqual(self.chat_to(MOBILE)[0], 200)
+        for more in ({}, {"model": ""}, {"model": None}):
+            status, data = self.ask("hi", **more)
+            self.assertEqual((status, json.loads(data)["model"]), (200, MOBILE), more)
+
+    def test_unknown_and_not_ready_names(self):
+        for name, what in (("gpt", "does not exist"), (E4B, "is not on the card"), (7, "does not exist"),
+                           (["x"], "does not exist")):
+            status, answer = self.chat_to(name)
+            self.assertEqual((status, answer["error"]["code"]), (404, "model_not_found"), name)
+            self.assertIn(what, answer["error"]["message"])
+            self.assertIn("Ready: %s." % D, answer["error"]["message"])
+        with mock.patch.dict(os.environ, FAKE_CONVERT_FAIL="1"):
+            self.post("/api/model/download", {"model": MOBILE})
+            self.tick_until(lambda: self.app.converters[MOBILE].error)
+        self.assertIn("is not ready yet", self.chat_to(MOBILE)[1]["error"]["message"])
+        self.assertEqual((self.app.engine.number, self.app.engine.waiting), (0, 0))   # nothing was queued
+
+    def test_two_waiting_requests_for_two_models(self):
+        self.get(MOBILE)
+        self.get(E4B)
+        jobs = [self.app.ask({"messages": [{"role": "user", "content": "SLOW"}], "model": n}, "api").job
+                for n in (MOBILE, E4B)]
+        for job, name in zip(jobs, (MOBILE, E4B)):
+            events = list(self.app.engine.follow(job))
+            self.assertEqual((events[-1][0], job.model), ("done", name), events)
+            self.assertTrue([x for x in self.told_to(name) if "text" in x])
+        self.assertEqual((self.models()["in_use"], self.models()["by"]), (E4B, "program"))
+
+    def test_a_request_without_a_name_does_not_undo_use(self):
+        self.get(MOBILE)
+        first = self.app.ask({"messages": [{"role": "user", "content": "SLOW"}]}, "api").job
+        self.wait(lambda: self.app.engine.busy)
+        second = self.app.ask({"messages": [{"role": "user", "content": "hi"}]}, "api").job
+        self.app.use_model(MOBILE)              # while the second one waits
+        for job in (first, second):
+            self.assertEqual(list(self.app.engine.follow(job))[-1][0], "done")
+        self.idle()
+        self.assertEqual(len([x for x in self.told_to(D) if "text" in x]), 2)
+        self.running(MOBILE)
+        m = self.models()
+        self.assertEqual((m["in_use"], m["by"], m["start"]), (MOBILE, "page", MOBILE))
+
+    def test_use_makes_it_the_start_model(self):
+        self.use(MOBILE)
+        m = self.models()
+        self.assertEqual((m["in_use"], m["by"], m["start"]), (MOBILE, "page", MOBILE))
+        self.assertEqual(self.post("/api/model/use", {"model": E4B})[0], 400)      # not ready
+
+    def restarted(self):
+        self.app.engine.close()
+        return state.App(self.dir, sme=FAKE, files=dict({D: self.files}, **self.more_files()))
+
+    def test_after_an_app_restart(self):
+        self.get(MOBILE)
+        self.assertEqual(self.chat_to(MOBILE)[0], 200)
+        app = self.restarted()                  # the start model, not what a program asked for
+        self.assertEqual((app.in_use(), app._by), (D, "start"))
+        self.assertEqual(app.settings.get()["model"], D)
+
+    def test_after_an_app_restart_without_the_start_model(self):
+        self.get(MOBILE)
+        self.assertEqual(self.chat_to(MOBILE)[0], 200)
+        self.idle()
+        asked = self.app._at
+        self.app.remove_model(D)
+        app = self.restarted()                  # the last one used, and who asked for it
+        self.assertEqual((app.in_use(), app._by, app._at), (MOBILE, "program", asked))
+
+    def test_delete_of_the_model_in_use(self):
+        self.get(MOBILE)
+        self.get(E4B)
+        self.use(E4B)
+        self.use(MOBILE)
+        self.assertEqual(self.chat_to(E4B)[0], 200)
+        self.idle()
+        self.assertEqual(self.models()[E4B]["next"], MOBILE)       # the start model
+        self.assertEqual(self.post("/api/model/remove", {"model": E4B})[0], 200)
+        m = self.models()
+        self.assertEqual((m["in_use"], m["by"], m["why"], m[E4B]["on_card"]), (MOBILE, "fallback", "deleted", 0))
+        self.running(MOBILE)
+        self.assertEqual(self.post("/api/model/remove", {"model": MOBILE})[0], 200)
+        m = self.models()
+        self.assertEqual((m["in_use"], m["by"], m["why"], m["start"]), (D, "fallback", "deleted", MOBILE))
+
+    def test_delete_of_the_only_ready_model_then_the_first_new_one(self):
+        self.assertEqual(self.post("/api/model/remove", {"model": D})[0], 200)
+        self.assertIsNone(self.app.engine.pid())
+        m = self.models()
+        self.assertEqual((m["in_use"], m[D]["next"], self.api()[1]["data"]), (None, None, []))
+        self.assertEqual(self.ask("hi")[0], 503)
+        self.get(E4B)                           # the first ready one is in use
+        m = self.models()
+        self.assertEqual((m["in_use"], m["by"], m["why"], m["start"]), (E4B, "fallback", "only", D))
+        self.running(E4B)
+
+    def test_delete_while_it_answers(self):
+        self.get(MOBILE)
+        job = self.app.ask({"messages": [{"role": "user", "content": "LONG"}]}, "api").job
+        waiting = self.app.ask({"messages": [{"role": "user", "content": "hi"}], "model": D}, "api").job
+        events = self.app.engine.follow(job)
+        next(events)
+        self.app.remove_model(D)
+        self.assertEqual(list(events)[-1], ("error", "The model was deleted."))
+        self.assertEqual(list(self.app.engine.follow(waiting)),
+                         [("error", "The model was changed. Ask again.")])
+        self.running(MOBILE)
+
+    def test_saved_beginning_of_each_model(self):
+        self.app.engine.settle = 0.1
+        self.get(MOBILE)
+        tools_ = [list_tool()]
+        kept = self.app.keepers[D], self.app.keepers[MOBILE]
+
+        def saved(k):
+            self.wait(lambda: k.note is not None and k.valid())
+        self.assertEqual(self.ask("hi", model=D, tools=tools_)[0], 200)
+        saved(kept[0])
+        self.assertEqual(self.ask("hi", model=MOBILE, tools=tools_)[0], 200)
+        saved(kept[1])
+        self.assertEqual(sorted(f for f in os.listdir(self.dir) if f.startswith("toollist")),
+                         sorted("toollist.%s.%s" % (n, e) for n in (D, MOBILE) for e in ("json", "state")))
+        n = len(self.told_to(D))
+        self.assertEqual(self.ask("hi", model=D, tools=tools_)[0], 200)        # back: loaded, not read
+        time.sleep(0.5)
+        since = [x.get("cmd") or x.get("max") for x in self.told_to(D)[n:] if "cmd" in x or "text" in x]
+        self.assertIn("load", since)
+        self.assertNotIn("save", since)
+        self.assertNotIn(1, since)
+        self.app.remove_model(MOBILE)
+        self.assertEqual(sorted(f for f in os.listdir(self.dir) if f.startswith("toollist")),
+                         ["toollist.%s.%s" % (D, e) for e in ("json", "state")])
+
+    def test_old_saved_beginning_is_renamed(self):
+        self.app.engine.settle = 0.1
+        self.assertEqual(self.ask("hi", tools=[list_tool()])[0], 200)
+        self.wait(lambda: self.app.keeper.note is not None and self.app.keeper.valid())
+        self.app.engine.close()
+        for new, old in zip(keeper.names(D), keeper.names("")):
+            os.replace(os.path.join(self.dir, new), os.path.join(self.dir, old))
+        app = self.restarted()
+        self.assertTrue(app.keepers[D].valid())
+        self.assertEqual(sorted(f for f in os.listdir(self.dir) if f.startswith("toollist")),
+                         sorted(keeper.names(D)))
+        with open(os.path.join(self.dir, "toollist.json"), "w") as f:   # of no model: it goes
+            f.write("{}")
+        keeper.take_over(self.dir, catalog.MODELS)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "toollist.json")))
 
     def test_speeds_and_prices_of_the_model_in_use(self):
         self.use_mobile()
@@ -2164,49 +2401,44 @@ class ModelsTest(EngineBase):
         self.app.log.clear()
         self.app.log.extend([dict(entry), dict(entry, model=MOBILE, written=20)])
         watts = 5 / 1000 / 3600 * 0.36
-        self.assertEqual(self.app.word_prices()[1], cost.plain(watts / 20))
+        self.assertEqual(self.app.word_prices(MOBILE)[1], cost.plain(watts / 20))
         got = json.loads(self.request(self.port, "/api/state", None)[1])["cost"]
         self.assertAlmostEqual(got["write"]["both"], 10 ** 6 / 20 * watts, 12)
-        self.assertEqual(self.post("/api/model/use", {"model": D})[0], 200)
-        self.assertEqual(self.app.word_prices()[1], cost.plain(watts / 10))
+        self.assertEqual(self.app.word_prices(D)[1], cost.plain(watts / 10))
 
-    def test_failed_conversion_keeps_the_present_model(self):
+    def test_failed_conversion_and_prepare_again(self):
         with mock.patch.dict(os.environ, FAKE_CONVERT_FAIL="1"):
-            self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
+            self.post("/api/model/download", {"model": MOBILE})
             self.tick_until(lambda: self.app.converters[MOBILE].error)
-        s = json.loads(self.request(self.port, "/api/state", None)[1])
-        self.assertIn("no luck", s["model"]["convert"]["error"])
-        self.assertEqual((s["models"]["active"], s["engine"]["state"]), (D, "ready"))
+        m = self.models()
+        self.assertIn("no luck", m[MOBILE]["problem"])
+        self.assertEqual((m["in_use"], m[MOBILE]["prepare_failed"]), (D, True))
         self.assertEqual(self.ask("hi")[0], 200)
-        self.assertEqual(self.post("/api/convert/start", {})[0], 200)
-        self.tick_until(lambda: self.runs(MOBILE + ".sme"))
+        self.assertEqual(self.post("/api/model/prepare", {"model": MOBILE})[0], 200)
+        self.tick_until(lambda: self.app.ready(MOBILE))
+        self.assertEqual(self.models()["in_use"], D)
 
-    def test_failed_download_keeps_the_present_model(self):
+    def test_failed_download(self):
         Fake.sha = "0" * 64
-        self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
-        self.tick_until(lambda: self.app.downloader.state == "error")
-        s = json.loads(self.request(self.port, "/api/state", None)[1])
-        self.assertIn("damaged", s["model"]["download"]["error"])
-        self.assertEqual((s["models"]["active"], s["models"]["wanted"]), (D, MOBILE))
-        self.assertEqual(self.ask("hi")[0], 200)
+        self.post("/api/model/download", {"model": MOBILE})
+        self.tick_until(lambda: self.app.downloaders[MOBILE].state == "error")
+        m = self.models()
+        self.assertIn("damaged", m[MOBILE]["problem"])
+        self.assertEqual(m["in_use"], D)
 
     def test_not_enough_space(self):
         self.disk.return_value = namedtuple("u", "total used free")(0, 0, 500 * 10 ** 6)
-        status, data = self.post("/api/model/use", {"model": MOBILE})
+        status, data = self.post("/api/model/download", {"model": MOBILE})
         self.assertEqual(status, 400)
         self.assertIn("1.3 GB is missing", data["error"])
         self.assertGreater(self.models()[MOBILE]["short"], 10 ** 9)
-        self.assertEqual((self.models()["wanted"], Fake.ranges), (D, []))
-        for bad in ({}, {"model": "x"}, {"model": 1}):
-            self.assertEqual(self.post("/api/model/use", bad)[0], 400, bad)
-            self.assertEqual(self.post("/api/model/remove", bad)[0], 400, bad)
+        self.assertEqual(Fake.ranges, [])
+        for bad in ({}, {"model": "x"}, {"model": 1}, {"model": []}):
+            for action in ("download", "stop", "use", "remove", "prepare"):
+                self.assertEqual(self.post("/api/model/" + action, bad)[0], 400, (action, bad))
 
     def test_remove_from_the_card(self):
-        status, data = self.post("/api/model/remove", {"model": D})
-        self.assertEqual(status, 400)
-        self.assertIn("in use", data["error"])
-        self.use_mobile()
-        self.assertEqual(self.post("/api/model/remove", {"model": MOBILE})[0], 400)
+        self.get(MOBILE)
         freed = self.models()[D]["on_card"]
         self.assertEqual(freed, sum(os.path.getsize(os.path.join(self.dir, "model", n))
                                     for n in (GGUF, "gemma.sme")))
@@ -2216,21 +2448,14 @@ class ModelsTest(EngineBase):
         self.assertNotIn(GGUF, left)
         self.assertNotIn("gemma.sme", left)
         m = self.models()
-        self.assertEqual((m["active"], m[MOBILE]["ready"], m[D]["on_card"]), (MOBILE, True, 0))
+        self.assertEqual((m["in_use"], m[MOBILE]["ready"], m[D]["on_card"]), (MOBILE, True, 0))
         self.assertEqual(m[D]["missing"], self.files[0][2])
         # word lists are built from the helper now
         self.assertEqual(self.app.gguf(), os.path.join(self.dir, "model", HELPER))
         with open(os.path.join(self.dir, "model", "model.json")) as f:
             self.assertIn(STORED, json.load(f))
 
-    def test_remove_the_chosen_model_that_is_not_ready(self):
-        with mock.patch.dict(os.environ, FAKE_CONVERT_FAIL="1"):
-            self.post("/api/model/use", {"model": MOBILE})
-            self.tick_until(lambda: self.app.converters[MOBILE].error)
-        self.assertEqual(self.post("/api/model/remove", {"model": MOBILE})[0], 200)
-        self.assertEqual((self.models()["wanted"], self.models()[MOBILE]["on_card"]), (D, 0))
-
-    def test_choice_stays_when_another_option_changes(self):
+    def test_start_model_stays_when_another_option_changes(self):
         options = os.path.join(self.dir, "options.json")
 
         def configure(**values):
@@ -2240,38 +2465,41 @@ class ModelsTest(EngineBase):
         configure(model=D, reserve_mb=700)
         self.app.settings.set({"model": MOBILE})
         configure(model=D, reserve_mb=800)
-        self.assertEqual(self.app.wanted(), MOBILE)
+        self.assertEqual(self.app.start_model(), MOBILE)
         self.app.settings.set({"reserve_mb": 900})
-        self.assertEqual(self.app.wanted(), MOBILE)
+        self.assertEqual(self.app.start_model(), MOBILE)
         configure(model=MOBILE, reserve_mb=800)
-        self.assertEqual(self.app.wanted(), MOBILE)
+        self.assertEqual(self.app.start_model(), MOBILE)
         self.app.settings.set({"model": D})
-        self.assertEqual(self.app.wanted(), D)
+        self.assertEqual(self.app.start_model(), D)
         configure(model=D, reserve_mb=800)          # the configuration page changed it
-        self.assertEqual(self.app.wanted(), D)
-
-    def test_delete_all(self):
-        self.use_mobile()
-        self.assertEqual(self.post("/api/model/delete", {})[0], 200)
-        left = os.listdir(os.path.join(self.dir, "model"))
-        self.assertFalse([n for n in left if not n.endswith(".log")], left)
+        self.assertEqual(self.app.start_model(), D)
 
     def test_back_after_three_failed_starts(self):
         crash = MOBILE + ".sme"
+        self.get(MOBILE)
         with mock.patch.dict(os.environ, FAKE_CRASH=crash), mock.patch("builtins.print"):
             self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
-            self.tick_until(lambda: self.app.wanted() == D and self.app.model_problem)
+            self.tick_until(lambda: self.app.start_model() == D and self.app.model_problem)
             self.tick_until(lambda: self.runs("gemma.sme") and self.app.engine.status()["state"] == "ready")
         m = self.models()
-        self.assertEqual((m["wanted"], m["active"], m[MOBILE]["ready"]), (D, D, True))
+        self.assertEqual((m["start"], m["in_use"], m["by"], m["why"]), (D, D, "fallback", "failed"))
         for part in ("Gemma 4 E2B Mobile", "3 times", "Gemma 4 E2B (4-bit)", "code 4"):
             self.assertIn(part, m["problem"])
         self.assertEqual(self.ask("hi")[0], 200)
         # choosing again clears the message and tries again
         self.use_mobile()
-        self.assertEqual((self.models()["problem"], self.models()["active"]), ("", MOBILE))
+        self.assertEqual((self.models()["problem"], self.models()["in_use"]), ("", MOBILE))
         self.assertEqual(self.ask("hi")[0], 200)
-        self.assertIsNone(self.app._previous)          # it answered: the change is good
+        self.wait(lambda: not self.app._trial)          # it answered: the change is good
+
+    def test_back_after_a_program_asked_for_a_broken_model(self):
+        self.get(MOBILE)
+        with mock.patch.dict(os.environ, FAKE_CRASH=MOBILE + ".sme"), mock.patch("builtins.print"):
+            self.assertEqual(self.chat_to(MOBILE)[0], 500)
+            self.tick_until(lambda: self.app.model_problem)
+        m = self.models()
+        self.assertEqual((m["start"], m["in_use"], m["why"]), (D, D, "failed"))
 
     def test_later_crashes_do_not_change_the_model(self):
         self.use_mobile()
@@ -2279,7 +2507,7 @@ class ModelsTest(EngineBase):
         self.wait(lambda: self.app.log and not self.app.engine.busy)
         self.app.engine.fails = 5
         self.app.tick()
-        self.assertEqual((self.app.wanted(), self.app.model_problem), (MOBILE, ""))
+        self.assertEqual((self.app.in_use(), self.app.model_problem), (MOBILE, ""))
 
     def test_one_more_entry_in_the_table(self):
         third = dict(catalog.MODELS[MOBILE], name="Third", stored="third.safetensors", prepared="third.sme")
@@ -2297,11 +2525,6 @@ class ModelsTest(EngineBase):
 
     def on_card(self):
         return set(os.listdir(self.app.folder))
-
-    def use(self, name):
-        self.assertEqual(self.post("/api/model/use", {"model": name})[0], 200)
-        sme = catalog.MODELS[name]["prepared"]
-        self.tick_until(lambda: self.runs(sme) and self.app.engine.status()["state"] == "ready")
 
     def converted_from(self, name):
         with open(self.app.converters[name].out, "rb") as f:
@@ -2323,7 +2546,7 @@ class ModelsTest(EngineBase):
         for _ in range(3):
             self.app.tick()
         m = self.models()
-        self.assertEqual((m["active"], m[D]["ready"], m[D]["missing"]), (D, True, 0))
+        self.assertEqual((m["in_use"], m[D]["ready"], m[D]["missing"]), (D, True, 0))
         self.assertEqual((m[E4B]["missing"], m[E4B]["on_card"], m[E4B]["downloaded"]),
                          (len(BIG) + len(BIG_HELP), 0, False))
         self.assertEqual(Fake.ranges, [])
@@ -2364,11 +2587,6 @@ class ModelsTest(EngineBase):
         self.assertNotIn(HELPER, self.on_card())
         self.assertIn(BIG_HELPER, self.on_card())
 
-    def test_delete_all_with_e4b(self):
-        self.use(E4B)
-        self.assertEqual(self.post("/api/model/delete", {})[0], 200)
-        self.assertFalse([n for n in self.on_card() if not n.endswith(".log")])
-
     def test_contexts_of_e4b(self):
         offered = dict(catalog.contexts(E4B))
         self.assertEqual(list(offered), list(catalog.CONTEXTS))
@@ -2392,7 +2610,7 @@ class ModelsTest(EngineBase):
         self.app.settings.set({"context": 12000, "reserve_mb": 3000})
         self.assertIn(12000, warnings(6 * GB)[E4B])         # a length that is not in the list
         # said, not forbidden
-        self.assertEqual(self.post("/api/model/use", {"model": E4B})[0], 200)
+        self.assertEqual(self.post("/api/model/download", {"model": E4B})[0], 200)
 
     def test_table_config_and_docs_agree(self):
         root = os.path.join(HERE, "..")
@@ -2531,11 +2749,10 @@ class LingTest(EngineBase):
         super().setUp()
         with open(os.path.join(self.app.folder, LING_GGUF), "wb") as f:
             f.write(b"ling" * 100)
-        self.app.settings.set({"model": LING})
         self.app.tick()
         self.wait(lambda: not self.app.converters[LING].running)
         self.wait(lambda: self.app.layers(LING) is not None)
-        self.app.tick()
+        self.app.use_model(LING)
         self.wait(lambda: os.path.exists(self.app.converters[LING].out + ".log")
                   and self.app.engine.status()["state"] == "ready" and self.app.engine.args[2].endswith("ling-3-tiny.sme"))
 
@@ -2689,12 +2906,12 @@ class LingTest(EngineBase):
                          (head, 1, len(head.encode()), "save"))
         self.assertEqual(self.app.keeper.note["talk"], "chat_ling")
         # another kind of model is never given this text
-        self.app.settings.set({"model": D})
-        self.app.engine.args = None
+        self.app.use_model(D)
+        self.wait(lambda: self.app.running_model() == D)
         self.assertIsNone(self.app.keeper.due())
 
-    def test_queued_request_of_another_kind_is_refused(self):
-        job = self.app.engine.submit({"text": "x", "max": 1, "stop": []}, "api")     # written for Gemma
+    def test_queued_request_of_a_model_that_is_gone_is_refused(self):
+        job = self.app.engine.submit({"text": "x", "max": 1, "stop": []}, "api", model=MOBILE, named=True)
         self.assertEqual(list(self.app.engine.follow(job)), [("error", "The model was changed. Ask again.")])
 
     def test_word_lists_and_core_test_and_removal(self):
@@ -2704,8 +2921,7 @@ class LingTest(EngineBase):
         out = self.app.converters[LING].out
         with open(out + ".use", "wb") as f:
             f.write(b"used")
-        self.app.settings.set({"model": D})
-        self.app.tick()
+        self.app.use_model(D)
         self.wait(lambda: self.app.engine.args[2].endswith("gemma.sme"))
         on_card = 400 + os.path.getsize(out) + 4
         self.assertEqual(self.app.model_bytes_on_card(LING), on_card)

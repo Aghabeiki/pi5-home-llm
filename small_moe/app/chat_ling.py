@@ -55,25 +55,24 @@ def _declaration(tool):
         "parameters": f.get("parameters", {})}})
 
 
+def _said(messages):
+    """True if the program's own system text switches thinking on or off."""
+    system = _content(messages[0]) if _is_system(messages[0]) else ""
+    return "detailed thinking on" in system or "detailed thinking off" in system
+
+
 def beginning(messages, tool_list, thinking=False):
-    """The part of the prompt before the first message of the chat: system text and tools."""
-    system = _content(messages[0]) if _is_system(messages[0]) else None
-    said = system is not None and ("detailed thinking on" in system or "detailed thinking off" in system)
-    switch = "detailed thinking " + ("on" if thinking else "off")
+    """System text and tools, without the line about thinking that follows them: this
+    part stays the same when thinking is switched, so it is not read again."""
     out = [_SYSTEM]
+    if _is_system(messages[0]):
+        out.append(_content(messages[0]))
+        if tool_list or not _said(messages):
+            out.append("\n")
     if tool_list:
-        if system is not None:
-            out.append(system + "\n")
         out.append(_TOOLS_HEAD)
         out.extend("\n" + _declaration(t) for t in tool_list)
         out.append(_TOOLS_TAIL)
-        out.append(("" if said else switch) + ROLE_END)
-    elif said:
-        out.append(system + ROLE_END)
-    else:
-        if system is not None:
-            out.append(system + "\n")
-        out.append(switch + ROLE_END)
     return "".join(out)
 
 
@@ -104,7 +103,10 @@ def _earlier_answer(message):
 def render(messages, tool_list=(), thinking=False):
     """The whole prompt, ready for the model's next answer."""
     check(messages)
-    out = [beginning(messages, tool_list, thinking)]
+    out = [beginning(messages, tool_list)]
+    if not _said(messages):
+        out.append("detailed thinking " + ("on" if thinking else "off"))
+    out.append(ROLE_END)
     for i, m in enumerate(messages):
         role = m["role"]
         if role == "user":

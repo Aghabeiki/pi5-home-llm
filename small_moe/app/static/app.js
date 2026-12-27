@@ -65,13 +65,13 @@ function drawTiles(d) {
   $("t-state").textContent = NAMES[m.state] || m.state;
   $("t-room").textContent = gb(m.room);
   $("t-model").textContent = gb(m.model_resident + (m.experts || 0));
-  const clock = p.mhz === null ? "" : " · " + p.mhz + " MHz";
-  $("t-temp").textContent = (p.temp_c === null ? "–" : p.temp_c.toFixed(1) + " °C") + clock;
-  drawSpeed(d.requests.filter((r) => !d.models || (r.model || d.models.default) === d.models.active));
+  $("t-temp").textContent = p.temp_c === null ? "–" : p.temp_c.toFixed(0) + " °C";
+  drawSpeed(d.requests.filter((r) => (r.model || d.models.default) === current(d.models)));
   $("ha").hidden = !d.api_host;
-  $("api-model").textContent = d.models ? d.models.active : "";
+  $("api-model").textContent = current(d.models);
   $("api-url").textContent = d.api_host ? "http://" + d.api_host + ":8080/v1" : "";
   const parts = [p.model, p.cores + " cores"];
+  if (p.mhz !== null) parts.push(p.mhz + " MHz");
   parts.push("load " + p.load);
   if (p.throttled) parts.push("slowed down by heat or weak power (code " + p.throttled.toString(16) + ")");
   $("pi").textContent = parts.join(" · ");
@@ -113,7 +113,8 @@ function drawMemory(m) {
   }));
 }
 
-let choice = null;          // picked in the list but not confirmed yet
+const blocks = {};          // model: the parts of its row, built once so that the keyboard focus stays
+let allModels = false;      // the whole list is shown
 let removing = null;        // the model whose removal is being asked about
 
 function modelName(id) {
@@ -122,53 +123,8 @@ function modelName(id) {
   return m && m.all[id] ? m.all[id].name : id;
 }
 
-// The list and the rows below it come from the app's table of models.
-function drawChoice(d) {
-  const m = d.models;
-  if (!m) return;
-  const list = $("m-choice"), ids = Object.keys(m.all);
-  if (list.options.length !== ids.length) {
-    list.replaceChildren(...ids.map((id) => {
-      const o = el("option", m.all[id].name);
-      o.value = id;
-      return o;
-    }));
-  }
-  if (choice === m.wanted || !m.all[choice]) choice = null;
-  const picked = choice || m.wanted, info = m.all[picked];
-  list.value = picked;
-  list.disabled = d.demo;
-  $("m-facts").textContent = "Download " + gb1(info.download) + " · on the card " + gb1(info.card)
-    + " · RAM " + gb1(info.ram) + (info.experts ? " and about 2 GB or more for its parts" : "");
-  $("m-note").textContent = info.note;
-  showWarning($("m-room"), info, d.settings.context);
-  $("m-problem").hidden = !m.problem;
-  $("m-problem").textContent = m.problem;
-  let use = m.all[m.active].ready ? "In use: " + m.all[m.active].name + "." : "";
-  if (m.wanted !== m.active) {
-    use += " " + m.all[m.wanted].name + " takes over when it is downloaded and prepared.";
-  }
-  $("m-use").textContent = use.trim();
-  // Ask before anything is switched or downloaded.
-  const ask = picked !== m.active && !info.downloading && !info.preparing && !(info.ready && picked === m.wanted);
-  $("m-ask").hidden = !ask;
-  if (ask) {
-    let text = info.name + " is on the card. It takes over at once.";
-    let button = "Use it";
-    if (!info.downloaded) {
-      text = "This downloads " + gb(info.missing) + ". The card has " + gb(m.free) + " free. "
-        + (info.short ? "That is not enough: " + gb(info.short) + " is missing."
-          : "The present model keeps answering until the new one is ready.");
-      button = "Download " + gb(info.missing);
-    }
-    $("m-ask-text").textContent = text;
-    $("b-get").textContent = button;
-    $("b-get").disabled = d.demo || (!info.downloaded && info.short > 0);
-    $("b-cancel").hidden = picked === m.wanted;
-  }
-  if (removing === m.active || !(m.all[removing] || {}).on_card) removing = null;
-  onChange("others", [m, removing, d.demo], () => drawOthers(m, d.demo));
-}
+// The model that answers; while there is none, the start model.
+const current = (m) => m.in_use || m.start;
 
 // The app's sentence if a model may not fit this Pi with chats of that length.
 function showWarning(line, info, words) {
@@ -177,13 +133,192 @@ function showWarning(line, info, words) {
   line.textContent = text;
 }
 
+// Text in place; nothing is shown for an empty one.
+function setText(e, text) {
+  if (e.textContent !== text) e.textContent = text;
+  e.hidden = !text;
+}
+
+function button(text, click) {
+  const b = el("button", text);
+  b.type = "button";
+  b.addEventListener("click", click);
+  return b;
+}
+
+// After a button of a row the focus goes to the model's name, as the button may be gone.
+function focusRow(id) {
+  (blocks[id].root.hidden ? $("m-all") : blocks[id].title).focus();
+}
+
+function action(id, path) {
+  return async () => {
+    if (await post(path, { model: id })) focusRow(id);
+  };
+}
+
+function ask(id) {
+  removing = id;
+  drawModels(data);
+  blocks[id].no.focus();
+}
+
+function makeBlock(id) {
+  const b = { root: el("div", undefined, "model"), head: el("h3"), title: el("button", undefined, "name"),
+    badges: el("span", undefined, "badges"), where: el("p", undefined, "note where"), bar: el("progress"),
+    problem: el("p", undefined, "error"), warn: el("p", undefined, "error"), row: el("div", undefined, "row"),
+    more: el("div", undefined, "more"), facts: el("p", undefined, "note"), note: el("p", undefined, "note"),
+    box: el("div", undefined, "ask"), question: el("p") };
+  b.title.type = "button";
+  b.more.id = "more-" + id;
+  b.title.setAttribute("aria-controls", b.more.id);
+  b.title.addEventListener("click", () => {
+    b.open = !b.open;
+    drawModels(data);
+  });
+  b.head.append(b.title, b.badges);
+  b.bar.max = 1;
+  b.download = button("Download", action(id, "api/model/download"));
+  b.stop = button("Stop", action(id, "api/model/stop"));
+  b.use = button("Use", action(id, "api/model/use"));
+  b.prepare = button("Prepare again", action(id, "api/model/prepare"));
+  b.remove = button("Delete", () => ask(id));
+  b.row.append(b.download, b.stop, b.use, b.prepare, b.remove);
+  b.yes = button("Delete", async () => {
+    b.yes.disabled = true;          // stopping the engine may take a moment
+    await post("api/model/remove", { model: id });
+    b.yes.disabled = false;
+    removing = null;
+    drawModels(data);
+    focusRow(id);
+  });
+  b.no = button("Cancel", () => {
+    removing = null;
+    drawModels(data);
+    b.remove.focus();
+  });
+  const answers = el("div", undefined, "row");
+  answers.append(b.yes, b.no);
+  b.box.append(b.question, answers);
+  b.more.append(b.facts, b.note);
+  b.root.append(b.head, b.where, b.row, b.bar, b.problem, b.warn, b.more, b.box);
+  $("m-list").append(b.root);
+  return b;
+}
+
+// In a few words where the files of a model are; `reason`: why it cannot be downloaded now.
+function whereNow(info, reason) {
+  if (info.preparing) return "Preparing…";
+  if (info.downloading) {
+    if (info.state !== "downloading") return info.state === "verifying" ? "Checking a file…" : "Asking the server…";
+    return "Downloading " + Math.floor(100 * info.have / info.download) + " % of " + gb1(info.download)
+      + " · " + (info.speed / 1e6).toFixed(1) + " MB/s"
+      + (info.eta_s === null ? "" : " · " + Math.ceil(info.eta_s / 60) + " min left");
+  }
+  if (info.ready) return "On the card · " + gb1(info.on_card);
+  if (info.downloaded) return "Downloaded, not prepared · " + gb1(info.on_card);
+  const text = info.state === "stopped" ? "Stopped at " + gb1(info.have) + " of " + gb1(info.download)
+    : "Not downloaded · " + gb1(info.download);
+  return text + (reason ? " · " + reason : "");
+}
+
+function drawBadges(b, id, m, low) {
+  const list = [];
+  if (id === m.in_use) list.push(["In use", "badge use"]);
+  if (id === m.start) list.push(["Start model", "badge"]);
+  if (low) list.push(["Memory is tight", "badge bad"]);
+  const key = JSON.stringify(list);
+  if (b.badges.dataset.key === key) return;
+  b.badges.dataset.key = key;
+  b.badges.replaceChildren(...list.map(([text, cls]) => el("span", text, cls)));
+}
+
+// One slim row; a press on the name shows the sizes and the note.
+function drawBlock(id, info, m, d) {
+  const b = blocks[id] || (blocks[id] = makeBlock(id)), demo = d.demo;
+  const used = id === m.in_use, warning = info.warnings[info.context];
+  setText(b.title, info.name);
+  b.title.setAttribute("aria-expanded", String(!!b.open));
+  b.more.hidden = !b.open;
+  drawBadges(b, id, m, !!warning);
+  setText(b.facts, "Download " + gb1(info.download) + " · on the card " + gb1(info.card) + " · RAM "
+    + gb1(info.ram) + (info.experts ? " and about 2 GB or more for its parts" : ""));
+  setText(b.note, info.note);
+  setText(b.warn, warning && (used || b.open) ? warning : "");
+  setText(b.problem, info.problem);
+  b.bar.hidden = !info.downloading;
+  b.bar.value = info.have / info.download;
+  b.bar.setAttribute("aria-label", "Download of " + info.name);
+
+  const missing = !info.downloaded && !info.downloading;
+  const partial = info.state === "stopped" || (info.state === "error" && info.on_card > 0);
+  const other = Object.entries(m.all).some(([n, x]) => n !== id && x.downloading);
+  let reason = "";
+  if (missing && info.short) reason = gb1(info.short) + " more room is needed";
+  else if (missing && other) reason = "another download is running";
+  setText(b.where, whereNow(info, reason) + (used ? " · " + whoAsked(m, d.engine) : ""));
+  setText(b.download, partial ? "Go on" : "Download");
+  const asking = removing === id;
+  b.row.hidden = asking;
+  b.download.hidden = !missing;
+  b.download.disabled = demo || !!reason;
+  b.stop.hidden = !info.downloading;
+  b.use.hidden = !info.ready || used;
+  b.prepare.hidden = !info.prepare_failed || info.preparing;
+  b.remove.hidden = !info.on_card || info.downloading || info.preparing;
+  for (const e of [b.stop, b.use, b.prepare, b.remove]) e.disabled = demo;
+  for (const e of b.row.children) e.setAttribute("aria-label", e.textContent + " " + info.name);
+  b.box.hidden = !asking;
+  if (!asking) return;
+  let text = "Delete the files of " + info.name + "? This frees " + gb(info.on_card) + ". ";
+  if (used) {
+    text += "It is in use. Afterwards " + (info.next ? m.all[info.next].name + " answers."
+      : "no model answers until you download one.");
+  }
+  setText(b.question, text.trim());
+}
+
+// Who asked for the model in use, and when.
+function whoAsked(m, engine) {
+  const why = {
+    start: "start model", page: "chosen on this page", program: "asked for by a program",
+    fallback: { deleted: "the other one was deleted", failed: "the other one did not start" }[m.why]
+      || "the start model is not ready",
+  }[m.by];
+  const at = new Date(m.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return why + ", " + at + (engine.state === "quiet" ? " · not in memory now, loaded at the next question" : "");
+}
+
+// Rows for the models of the app's table. Folded: only the one in use, and any that
+// is on its way or needs a look.
+function drawModels(d) {
+  const m = d.models, all = Object.entries(m.all);
+  if (removing && !(m.all[removing] || {}).on_card) removing = null;
+  const every = allModels || !m.in_use;
+  $("m-now").classList.toggle("spoken", !!m.in_use);     // the row shows it, too
+  setText($("m-now"), m.in_use ? "In use: " + m.all[m.in_use].name : "No model is in use. Download one below.");
+  setText($("m-problem"), m.problem);
+  setText($("m-engine"), d.engine.error);
+  setText($("m-free"), gb1(m.free) + " free on the card");
+  setText($("chat-model"), m.in_use ? "Answers: " + m.all[m.in_use].name : "No model is in use yet.");
+  for (const [id, info] of all) {
+    drawBlock(id, info, m, d);
+    const look = info.downloading || info.preparing || info.problem || removing === id;
+    blocks[id].root.hidden = !every && id !== m.in_use && !look;
+  }
+  $("m-help").hidden = !every;
+  $("m-all").hidden = !m.in_use;
+  setText($("m-all"), every ? "Show less" : "All models (" + all.length + ")");
+  $("m-all").setAttribute("aria-expanded", String(every));
+}
+
 // The same below the list of lengths, for the length shown in it.
 function drawContextWarning() {
   const m = data.models;
-  showWarning($("c-warn"), m.all[m.wanted], $("settings").elements.context.value);
+  showWarning($("c-warn"), m.all[current(m)], $("settings").elements.context.value);
 }
 
-// The lengths of a chat the chosen model can take. A length from before that is
+// The lengths of a chat the model in use can take. A length from before that is
 // not in the list stays until another one is picked.
 function drawContexts(contexts, now) {
   const list = $("settings").elements.context, picked = Number(list.value) || now;
@@ -194,77 +329,6 @@ function drawContexts(contexts, now) {
     return o;
   }));
   list.value = all.some(([n]) => n === picked) ? picked : now;
-}
-
-// "Remove from the card" for every model on the card that is not in use.
-function drawOthers(m, demo) {
-  const button = (text, click) => {
-    const b = el("button", text);
-    b.type = "button";
-    b.addEventListener("click", click);
-    return b;
-  };
-  const out = [];
-  for (const [id, info] of Object.entries(m.all)) {
-    if (id === m.active || !info.on_card) continue;
-    if (id !== removing) {
-      const p = el("p");
-      const b = button("Remove " + info.name + " from the card", () => {
-        removing = id;
-        drawChoice(data);
-      });
-      b.disabled = demo || info.preparing;
-      p.append(b);
-      out.push(p);
-      continue;
-    }
-    const ask = el("div", undefined, "ask"), row = el("p");
-    row.append(button("Remove", async () => {
-      await post("api/model/remove", { model: id });
-      removing = null;
-      drawChoice(data);
-    }), " ", button("Cancel", () => {
-      removing = null;
-      drawChoice(data);
-    }));
-    ask.append(el("p", "Remove the files of " + info.name + "? This frees " + gb(info.on_card)
-      + ". It can be downloaded again."), row);
-    out.push(ask);
-  }
-  $("m-others").replaceChildren(...out);
-}
-
-function drawModel(model, engine, demo) {
-  const d = model.download, c = model.convert;
-  const busy = ["checking", "downloading", "verifying"].includes(d.state);
-  $("m-files").textContent = model.files.map((f) => f.name + " (" + gb(f.size) + ")").join(", ")
-    + " from Hugging Face";
-  $("m-progress").value = model.size ? d.done / model.size : 0;
-  let text = {
-    idle: "Not downloaded.",
-    checking: "Asking the server…",
-    verifying: "Checking a file…",
-    done: "Downloaded and checked.",
-    stopped: "Stopped at " + gb(d.done) + ". Download goes on from there.",
-    error: d.error,
-  }[d.state];
-  if (d.state === "downloading") {
-    text = gb(d.done) + " of " + gb(model.size) + " · " + (d.speed / 1e6).toFixed(1) + " MB/s";
-    if (d.eta_s !== null) text += " · " + Math.ceil(d.eta_s / 60) + " min left";
-  }
-  if (d.state === "done") {
-    if (c.running) text += " Preparing it for the engine, this takes some minutes…";
-    else if (c.ready) text += " Ready for the engine.";
-  }
-  const problem = c.error || engine.error;
-  $("m-engine").hidden = !problem;
-  $("m-engine").textContent = problem;
-  $("m-text").textContent = text;
-  $("m-text").className = d.state === "error" ? "error" : "";
-  $("b-start").disabled = demo || busy || d.state === "done";
-  $("b-stop").disabled = demo || !busy;
-  $("b-convert").hidden = !c.error;
-  $("b-delete").disabled = demo || c.running || d.state === "idle";
 }
 
 // Only for a model that keeps the most used of its parts in memory.
@@ -311,8 +375,8 @@ function drawRequests(list) {
   }
   const rate = (n, s) => (s > 0 && n > 0 ? (n / s).toFixed(1) : "–");
   $("requests").replaceChildren(table(
-    ["Time", "From", "Model", "Read", "Read/s", "Written", "Written/s", "Guesses right"],
-    list.map((r) => [new Date(r.t * 1000).toLocaleTimeString(), r.from, modelName(r.model), r.read, rate(r.read, r.read_s),
+    ["Time", "From", "Model", "Thinking", "Read", "Read/s", "Written", "Written/s", "Guesses right"],
+    list.map((r) => [new Date(r.t * 1000).toLocaleTimeString(), r.from, modelName(r.model), r.think, r.read, rate(r.read, r.read_s),
       r.thought ? r.written + " (" + r.thought + " thought)" : r.written, rate(r.written, r.write_s), r.draft_n ? Math.round(100 * r.draft_ok / r.draft_n) + " %" : "–"])));
 }
 
@@ -423,7 +487,10 @@ function drawTests(t) {
   $("test-now").textContent = t.running ? "Running: " + t.progress : "";
   const r = t.results, out = [];
   const add = (title, meaning, head, body) => {
-    if (body.length) out.push(el("h3", title), el("p", meaning, "note"), table(head, body));
+    if (!body.length) return;
+    const one = el("div");
+    one.append(el("h3", title), el("p", meaning, "note"), table(head, body));
+    out.push(one);
   };
   for (const e of r.filter((x) => x.error)) out.push(el("p", e.error, "error"));
   const ram = rows(r, "ram_read", "threads", "gbs");
@@ -536,10 +603,10 @@ function draw() {
   drawTiles(d);
   drawMemory(d.memory);
   drawExperts(d.experts);
-  drawModel(d.model, d.engine, d.demo);
-  drawChoice(d);
+  drawModels(d);
   drawKept(d.toollist);
   drawDebug(d.debug);
+  $("think").checked = d.settings.thinking;
   $("b-send").disabled = !canChat();
   onChange("layers", d.layers, () => drawLayers(d.layers));
   onChange("cost", [d.cost, d.demo], () => drawCost(d.cost));
@@ -549,11 +616,11 @@ function draw() {
   onChange("cores", [d.cores, d.demo, d.engine.state], () => drawCores(d.cores));
   onChange("tests", [d.tests, d.demo], () => drawTests(d.tests));
   onChange("history", d.demo ? d.history.map((p) => p.room) : d.history, () => drawHistory(d.history));
-  // the setting and the word list note follow the chosen model
-  const parts = d.models.all[d.models.wanted].experts;
-  $("x-mem").hidden = !parts;
-  $("x-words").hidden = !parts;
-  const contexts = d.models.all[d.models.wanted].contexts;
+  // the settings and the word list note follow the model in use
+  const info = d.models.all[current(d.models)];
+  $("x-mem").hidden = !info.experts && !d.models.all[d.models.start].experts;
+  $("x-words").hidden = !info.experts;
+  const contexts = info.contexts;
   onChange("contexts", [contexts, d.settings.context], () => drawContexts(contexts, d.settings.context));
   if (!formLoaded) {
     for (const form of [$("settings"), $("use-list")]) {
@@ -684,29 +751,15 @@ $("b-new").addEventListener("click", () => {
   messages = [];
   $("chat").replaceChildren();
 });
-$("b-start").addEventListener("click", () => post("api/download/start"));
-$("b-stop").addEventListener("click", () => post("api/download/stop"));
-$("b-convert").addEventListener("click", () => post("api/convert/start"));
-$("b-delete").addEventListener("click", () => {
-  if (window.confirm("Delete all downloaded model files?")) post("api/model/delete");
-});
-$("m-choice").addEventListener("change", (e) => {
-  choice = e.target.value;
-  drawChoice(data);
-});
-$("b-cancel").addEventListener("click", () => {
-  choice = null;
-  drawChoice(data);
-});
-$("b-get").addEventListener("click", async () => {
-  if (await post("api/model/use", { model: $("m-choice").value })) {
-    choice = null;
-    drawChoice(data);
-  }
-});
 $("b-test").addEventListener("click", () => post("api/test/start"));
 $("b-zero").addEventListener("click", () => {
   if (window.confirm("Count the cost from zero again?")) post("api/cost/reset");
+});
+$("think").addEventListener("change", async (e) => {      // counts at once, without "Save"
+  const on = e.target.checked;
+  const answer = await post("api/settings", { thinking: on },
+    (problem) => { $("think-saved").textContent = problem; });
+  if (answer) $("think-saved").textContent = on ? "Saved: on." : "Saved: off.";
 });
 $("debug-on").addEventListener("change", (e) => post("api/debug", { on: e.target.checked }));
 $("b-cores").addEventListener("click", () => {
@@ -736,8 +789,9 @@ $("settings").addEventListener("submit", async (e) => {
     }
   }
   const answer = await post("api/settings", body);
-  $("saved").textContent = answer ? "Saved." : "";
+  $("saved").textContent = answer ? "Saved." : "Not saved.";
 });
+$("settings").addEventListener("input", () => { $("saved").textContent = "Not saved yet."; });
 $("use-list").addEventListener("submit", async (e) => {
   e.preventDefault();
   const answer = await post("api/settings", { word_list: e.target.elements.word_list.value });
@@ -753,6 +807,35 @@ $("build-list").addEventListener("submit", async (e) => {
   if (!answer) $("build-note").textContent = buildProblem;
 });
 window.addEventListener("resize", () => data && draw());
+
+// Parts that are seldom needed are folded; this browser remembers which ones are open.
+const OPEN = "pi5-home-llm-open";
+let open = [];
+try {
+  open = JSON.parse(localStorage.getItem(OPEN)) || [];
+} catch (e) { /* no storage: all folded */ }
+
+function remember(id, on) {
+  open = open.filter((x) => x !== id).concat(on ? [id] : []);
+  try {
+    localStorage.setItem(OPEN, JSON.stringify(open));
+  } catch (e) { /* not remembered */ }
+}
+
+for (const part of document.querySelectorAll("details.fold")) {
+  part.open = open.includes(part.id);
+  part.addEventListener("toggle", () => {
+    remember(part.id, part.open);
+    delete drawn.history;           // a chart is as wide as its place, which was hidden
+    if (data) draw();
+  });
+}
+allModels = open.includes("m-all");
+$("m-all").addEventListener("click", () => {
+  allModels = !allModels;
+  remember("m-all", allModels);
+  drawModels(data);
+});
 
 async function loop() {
   await refresh();

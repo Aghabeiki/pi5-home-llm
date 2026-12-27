@@ -17,7 +17,7 @@ import catalog
 import chat
 import cost
 from engine import Unavailable
-from state import App
+from state import App, UnknownModel
 
 INGRESS = "172.30.32.2"
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -229,12 +229,12 @@ class Dashboard(Base):
             return
         if path == "/api/chat":
             return self.chat(body)
-        actions = {"/api/download/start": app.start_download,
-                   "/api/download/stop": app.stop_download,
-                   "/api/model/delete": app.delete_model,
-                   "/api/model/use": lambda: app.use_model(body.get("model")),
-                   "/api/model/remove": lambda: app.remove_model(body.get("model")),
-                   "/api/convert/start": app.convert_again,
+        model = body.get("model")
+        actions = {"/api/model/download": lambda: app.start_download(model),
+                   "/api/model/stop": lambda: app.stop_download(model),
+                   "/api/model/use": lambda: app.use_model(model),
+                   "/api/model/remove": lambda: app.remove_model(model),
+                   "/api/model/prepare": lambda: app.prepare_again(model),
                    "/api/test/start": app.start_pi_test,
                    "/api/cores/test": app.start_cores,
                    "/api/cores/use": app.use_cores,
@@ -313,13 +313,14 @@ class Api(Base):
         path = self.path_only()
         return path[3:] if path.startswith("/v1/") else path
 
-    def about(self):
-        """The model and its limits. There is no standard for the limits, so the
+    def about(self, model):
+        """A model, its limits and whether it is the one in use. There is no standard for the limits, so the
         names used by OpenRouter (context_length, pricing, ...) and vLLM (max_model_len)."""
-        model = self.app.active()
-        context = self.app.settings.get()["context"]
+        context = self.app.context_of(model)
         answer = context // 4           # longer ones are allowed; this leaves room for the question
-        out = {"id": model, "object": "model", "created": self.app.model_time(), "owned_by": "local",
+        status = {"value": "loaded" if model == self.app.in_use() else "unloaded"}
+        out = {"id": model, "object": "model", "created": self.app.model_time(model), "owned_by": "local",
+                "status": status,       # the words of llama.cpp's server
                 "name": catalog.MODELS[model]["name"],
                 "context_length": context, "max_model_len": context, "max_completion_tokens": answer,
                 "top_provider": {"context_length": context, "max_completion_tokens": answer},
@@ -327,16 +328,18 @@ class Api(Base):
                 "supported_parameters": ["max_tokens", "temperature", "top_p", "top_k", "stop",
                                          "tools", "tool_choice", "response_format",
                                          "reasoning", "reasoning_effort", "include_reasoning"]}
-        prices = self.app.word_prices()             # of one word; None without a price
+        prices = self.app.word_prices(model)        # of one word; None without a price or speed
         if prices:
             out["pricing"] = {"prompt": prices[0], "completion": prices[1], "input_cache_read": "0"}
         return out
 
     def do_GET(self):
         if self.api_path() == "/models":
-            return self.reply(200, {"object": "list", "data": [self.about()]})
-        if self.api_path() == "/models/" + self.app.active():
-            return self.reply(200, self.about())
+            return self.reply(200, {"object": "list",
+                                    "data": [self.about(n) for n in self.app.ready_models()]})
+        for name in self.app.ready_models():
+            if self.api_path() == "/models/" + name:
+                return self.reply(200, self.about(name))
         self.fail(404, "not found")
 
     def do_POST(self):
@@ -355,6 +358,9 @@ class Api(Base):
             return self.fail(400, "Only one answer per request (n = 1).")
         try:
             asked = self.app.ask(body, "api")
+        except UnknownModel as e:
+            return self.reply(404, {"error": {"message": str(e), "type": "invalid_request_error",
+                                              "param": "model", "code": "model_not_found"}})
         except ValueError as e:
             return self.fail(400, str(e))
         except Unavailable as e:
@@ -363,16 +369,15 @@ class Api(Base):
         try:
             self.answer(body, events, asked.job, asked.limit,
                         Calls(asked.names, asked.forced, asked.inside, asked.talk, asked.tool_list),
-                        asked.confirm)
+                        asked.confirm, asked.context)
         except OSError:
             pass                # the client left
         finally:
             events.close()      # stops the engine if the answer is not finished
 
-    def answer(self, body, events, job, limit, calls, confirm):
+    def answer(self, body, events, job, limit, calls, confirm, context):
         base = {"id": "chatcmpl-%d-%d" % (time.time(), job.fields["id"]),
-                "created": int(time.time()), "model": self.app.active()}
-        context = self.app.settings.get()["context"]
+                "created": int(time.time()), "model": job.model}
 
         def usage(done):
             n, prompt = done.get("n", 0), done.get("prompt_n", 0)

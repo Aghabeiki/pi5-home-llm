@@ -16,23 +16,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import catalog
 import chat
 import cost
-import tools
 from engine import Unavailable
 from state import App
 
 INGRESS = "172.30.32.2"
-MODEL = "gemma-4-e2b"
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 FILES = {"/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
          "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
-CHANNEL = "<|channel>"          # opens a thought; chat.THOUGHT_END closes it
 
 
 class Thoughts:
     """Splits the model's text, which comes in pieces, into thoughts and the answer."""
 
-    def __init__(self, inside=False, calls=False):
+    def __init__(self, inside=False, calls=False, talk=chat):
         self.inside, self.calls = inside, calls     # calls: tools are offered
+        self.talk = talk            # the chat module of the model: its marks
         self.text = ""              # not sorted yet: it may be the start of a control word
         self.name = False           # the channel's name may come next
         self.thought = ""
@@ -41,18 +39,20 @@ class Thoughts:
 
     def feed(self, piece, last=False):
         """(new thought, new answer text). last: nothing more comes."""
+        talk = self.talk
         self.text += piece
         self.thought = self.answer = ""
         while True:
             if self.name:
-                if "thought\n".startswith(self.text) and self.text != "thought\n" and not last:
+                channel = talk.CHANNEL_NAME
+                if channel.startswith(self.text) and self.text != channel and not last:
                     break
-                self.text, self.name = self.text.removeprefix("thought\n"), False
-            marks = [chat.THOUGHT_END, CHANNEL]
+                self.text, self.name = self.text.removeprefix(channel), False
+            marks = [talk.THOUGHT_END, talk.CHANNEL]
             if self.inside:         # the newline before the end is not part of the thought
-                marks.append("\n" + chat.THOUGHT_END)
+                marks.append("\n" + talk.THOUGHT_END)
                 if self.calls:      # the model forgot to close the thought
-                    marks += [tools.CALL, "\n" + tools.CALL]
+                    marks += [talk.CALL, "\n" + talk.CALL]
             found = [(self.text.find(m), m) for m in marks if m in self.text]
             if not found:
                 hold = 0
@@ -64,12 +64,12 @@ class Thoughts:
                 break
             at, mark = min(found)
             self._take(self.text[:at])
-            if mark.endswith(tools.CALL):       # the call stays: it is part of the answer
+            if mark.endswith(talk.CALL):        # the call stays: it is part of the answer
                 self.text = self.text[at:].lstrip("\n")
                 self._close()
             else:
                 self.text = self.text[at + len(mark):]
-                if mark == CHANNEL:
+                if mark == talk.CHANNEL:
                     self.inside = self.name = True
                 elif self.inside:
                     self._close()
@@ -93,11 +93,12 @@ class Thoughts:
 class Calls:
     """Takes the thoughts out, and holds back text that may be the start of a tool call."""
 
-    def __init__(self, names, forced=False, inside=False):
+    def __init__(self, names, forced=False, inside=False, talk=chat, tool_list=()):
         self.names, self.forced = names, forced
+        self.talk, self.tool_list = talk, tool_list
         self.text, self.shown = "", 0               # the answer without thoughts
         self.new = ""                               # thoughts not yet fetched
-        self.thoughts = Thoughts(inside, bool(names))
+        self.thoughts = Thoughts(inside, bool(names), talk)
 
     def thought(self):
         """The thoughts that are new since the last call."""
@@ -112,11 +113,12 @@ class Calls:
         if not self.names:
             end = len(self.text)
         else:
-            end = self.text.find(tools.CALL)
+            mark = self.talk.CALL
+            end = self.text.find(mark)
             if end < 0:
                 end = len(self.text)
-                for n in range(min(len(tools.CALL) - 1, end), 0, -1):
-                    if self.text.endswith(tools.CALL[:n]):
+                for n in range(min(len(mark) - 1, end), 0, -1):
+                    if self.text.endswith(mark[:n]):
                         end -= n
                         break
         out, self.shown = self.text[self.shown:end], max(self.shown, end)
@@ -132,7 +134,7 @@ class Calls:
             return rest, []
         # Every call that can be read goes to the program as the model wrote it, also one
         # of a tool it did not offer: the program says so, and the model goes on.
-        rest, calls = tools.parse_calls(rest, None, self.forced)
+        rest, calls = self.talk.tools.parse_calls(rest, None, self.forced, self.tool_list)
         return rest, [{"id": "call_" + secrets.token_hex(12), "type": "function",
                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
                       for name, args in calls]
@@ -275,7 +277,7 @@ class Dashboard(Base):
             return self.fail(503, str(e))
         self.head(200, "application/x-ndjson")
         events = self.app.engine.follow(asked.job, self.gone)
-        calls = Calls(set(), inside=asked.inside)
+        calls = Calls(set(), inside=asked.inside, talk=asked.talk)
 
         def write(text):
             thought = calls.thought()
@@ -314,10 +316,11 @@ class Api(Base):
     def about(self):
         """The model and its limits. There is no standard for the limits, so the
         names used by OpenRouter (context_length, pricing, ...) and vLLM (max_model_len)."""
+        model = self.app.active()
         context = self.app.settings.get()["context"]
         answer = context // 4           # longer ones are allowed; this leaves room for the question
-        out = {"id": MODEL, "object": "model", "created": self.app.model_time(), "owned_by": "local",
-                "name": catalog.MODELS[self.app.active()]["name"],
+        out = {"id": model, "object": "model", "created": self.app.model_time(), "owned_by": "local",
+                "name": catalog.MODELS[model]["name"],
                 "context_length": context, "max_model_len": context, "max_completion_tokens": answer,
                 "top_provider": {"context_length": context, "max_completion_tokens": answer},
                 "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
@@ -332,7 +335,7 @@ class Api(Base):
     def do_GET(self):
         if self.api_path() == "/models":
             return self.reply(200, {"object": "list", "data": [self.about()]})
-        if self.api_path() == "/models/" + MODEL:
+        if self.api_path() == "/models/" + self.app.active():
             return self.reply(200, self.about())
         self.fail(404, "not found")
 
@@ -359,7 +362,8 @@ class Api(Base):
         events = self.app.engine.follow(asked.job, self.gone)
         try:
             self.answer(body, events, asked.job, asked.limit,
-                        Calls(asked.names, asked.forced, asked.inside), asked.confirm)
+                        Calls(asked.names, asked.forced, asked.inside, asked.talk, asked.tool_list),
+                        asked.confirm)
         except OSError:
             pass                # the client left
         finally:
@@ -367,7 +371,7 @@ class Api(Base):
 
     def answer(self, body, events, job, limit, calls, confirm):
         base = {"id": "chatcmpl-%d-%d" % (time.time(), job.fields["id"]),
-                "created": int(time.time()), "model": MODEL}
+                "created": int(time.time()), "model": self.app.active()}
         context = self.app.settings.get()["context"]
 
         def usage(done):

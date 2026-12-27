@@ -2347,4 +2347,826 @@ func k_n2_rows
 9:      restorelow
         ret
 endfunc k_n2_rows
+
+// ---- the model with experts --------------------------------------------------
+// All of these give the same bits as kernels_ref.c, floats too: the same steps
+// in the same order, fused where the C code says fmaf.
+
+// k_q8_gemm(w0 nblk, x1 w, x2 sw, x3 a, x4 sa, w5 nin, x6 out, x7 prefetch)
+// Register g of a block (16 bytes) is columns 4g..4g+3 of the four rows, ready
+// for SDOT by element: 8 per input and block, no unpacking. A block is two
+// cache lines, both asked for ahead.
+
+        .macro  q8load
+        ldp     q0, q1, [x1], #32
+        ldp     q2, q3, [x1], #32
+        ldp     q4, q5, [x1], #32
+        ldp     q6, q7, [x1], #32
+        prfm    pldl1strm, [x1, x7]
+        prfm    pldl1strm, [x1, x8]
+        .endm
+
+        // one input into four accumulators (nin 1, 2)
+        .macro  q8dot4 a, b, c, d
+        ldp     q16, q17, [x3], #32
+        movi    \a\().2d, #0
+        movi    \b\().2d, #0
+        movi    \c\().2d, #0
+        movi    \d\().2d, #0
+        sdot    \a\().4s, v0.16b, v16.4b[0]
+        sdot    \b\().4s, v1.16b, v16.4b[1]
+        sdot    \c\().4s, v2.16b, v16.4b[2]
+        sdot    \d\().4s, v3.16b, v16.4b[3]
+        sdot    \a\().4s, v4.16b, v17.4b[0]
+        sdot    \b\().4s, v5.16b, v17.4b[1]
+        sdot    \c\().4s, v6.16b, v17.4b[2]
+        sdot    \d\().4s, v7.16b, v17.4b[3]
+        add     \a\().4s, \a\().4s, \b\().4s
+        add     \c\().4s, \c\().4s, \d\().4s
+        add     \a\().4s, \a\().4s, \c\().4s
+        .endm
+
+        // into two (nin 3, 4: enough chains together)
+        .macro  q8dot2 a, b
+        ldp     q16, q17, [x3], #32
+        movi    \a\().2d, #0
+        movi    \b\().2d, #0
+        sdot    \a\().4s, v0.16b, v16.4b[0]
+        sdot    \b\().4s, v1.16b, v16.4b[1]
+        sdot    \a\().4s, v2.16b, v16.4b[2]
+        sdot    \b\().4s, v3.16b, v16.4b[3]
+        sdot    \a\().4s, v4.16b, v17.4b[0]
+        sdot    \b\().4s, v5.16b, v17.4b[1]
+        sdot    \a\().4s, v6.16b, v17.4b[2]
+        sdot    \b\().4s, v7.16b, v17.4b[3]
+        add     \a\().4s, \a\().4s, \b\().4s
+        .endm
+
+        .macro  q8add out, acc, lane
+        scvtf   \acc\().4s, \acc\().4s
+        fmul    v28.4s, v27.4s, v26.s[\lane]
+        fmla    \out\().4s, \acc\().4s, v28.4s
+        .endm
+
+func k_q8_gemm
+        movi    v29.2d, #0
+        movi    v30.2d, #0
+        stp     d8, d9, [sp, #-16]!
+        movi    v8.2d, #0
+        movi    v9.2d, #0
+        sxtw    x0, w0
+        add     x8, x7, #64
+        cmp     w5, #2
+        b.eq    20f
+        cmp     w5, #3
+        b.eq    30f
+        b.hi    40f
+
+        cbz     x0, 19f
+        .p2align 5
+10:     q8load
+        ldr     d27, [x2], #8
+        ldr     s26, [x4], #4
+        fcvtl   v27.4s, v27.4h
+        q8dot4  v18, v19, v20, v21
+        q8add   v29, v18, 0
+        subs    x0, x0, #1
+        b.ne    10b
+19:     str     q29, [x6]
+        b       99f
+
+20:     cbz     x0, 29f
+        .p2align 5
+21:     q8load
+        ldr     d27, [x2], #8
+        ldr     d26, [x4], #8
+        fcvtl   v27.4s, v27.4h
+        q8dot4  v18, v19, v20, v21
+        q8dot4  v22, v23, v24, v25
+        q8add   v29, v18, 0
+        q8add   v30, v22, 1
+        subs    x0, x0, #1
+        b.ne    21b
+29:     stp     q29, q30, [x6]
+        b       99f
+
+30:     cbz     x0, 39f
+        .p2align 5
+31:     q8load
+        ldr     d27, [x2], #8
+        ldr     d26, [x4], #8
+        ld1     {v26.s}[2], [x4], #4
+        fcvtl   v27.4s, v27.4h
+        q8dot2  v18, v19
+        q8dot2  v20, v21
+        q8dot2  v22, v23
+        q8add   v29, v18, 0
+        q8add   v30, v20, 1
+        q8add   v8, v22, 2
+        subs    x0, x0, #1
+        b.ne    31b
+39:     stp     q29, q30, [x6]
+        str     q8, [x6, #32]
+        b       99f
+
+40:     cbz     x0, 49f
+        .p2align 5
+41:     q8load
+        ldr     d27, [x2], #8
+        ldr     q26, [x4], #16
+        fcvtl   v27.4s, v27.4h
+        q8dot2  v18, v19
+        q8dot2  v20, v21
+        q8dot2  v22, v23
+        q8dot2  v24, v25
+        q8add   v29, v18, 0
+        q8add   v30, v20, 1
+        q8add   v8, v22, 2
+        q8add   v9, v24, 3
+        subs    x0, x0, #1
+        b.ne    41b
+49:     stp     q29, q30, [x6]
+        stp     q8, q9, [x6, #32]
+99:     ldp     d8, d9, [sp], #16
+        ret
+endfunc k_q8_gemm
+
+// k_block_sums(x0 a, x1 sa, w2 nblk, w3 nin, x4 sum): nblk * nin pieces of 32
+// bytes, four at a time.
+        .macro  sum32 d
+        ldp     q0, q1, [x0], #32
+        saddlp  \d\().8h, v0.16b
+        sadalp  \d\().8h, v1.16b
+        saddlp  \d\().4s, \d\().8h
+        .endm
+
+func k_block_sums
+        smull   x9, w2, w3
+        lsr     x10, x9, #2
+        cbz     x10, 2f
+1:      sum32   v16
+        sum32   v17
+        sum32   v18
+        sum32   v19
+        addp    v16.4s, v16.4s, v17.4s
+        addp    v18.4s, v18.4s, v19.4s
+        addp    v16.4s, v16.4s, v18.4s
+        scvtf   v16.4s, v16.4s
+        ldr     q1, [x1], #16
+        fmul    v16.4s, v16.4s, v1.4s
+        str     q16, [x4], #16
+        subs    x10, x10, #1
+        b.ne    1b
+2:      ands    x10, x9, #3
+        b.eq    4f
+3:      sum32   v16
+        addv    s16, v16.4s
+        scvtf   s16, s16
+        ldr     s1, [x1], #4
+        fmul    s16, s16, s1
+        str     s16, [x4], #4
+        subs    x10, x10, #1
+        b.ne    3b
+4:      ret
+endfunc k_block_sums
+
+// k_offsets_add(w0 nblk, x1 off, x2 sum, w3 nin, x4 out)
+func k_offsets_add
+        sxtw    x0, w0
+        cbz     x0, 9f
+        cmp     w3, #2
+        b.eq    20f
+        cmp     w3, #3
+        b.eq    30f
+        b.hi    40f
+
+        ldr     q16, [x4]
+10:     ldr     d0, [x1], #8
+        ldr     s1, [x2], #4
+        fcvtl   v0.4s, v0.4h
+        fmla    v16.4s, v0.4s, v1.s[0]
+        subs    x0, x0, #1
+        b.ne    10b
+        str     q16, [x4]
+        ret
+
+20:     ldp     q16, q17, [x4]
+21:     ldr     d0, [x1], #8
+        ldr     d1, [x2], #8
+        fcvtl   v0.4s, v0.4h
+        fmla    v16.4s, v0.4s, v1.s[0]
+        fmla    v17.4s, v0.4s, v1.s[1]
+        subs    x0, x0, #1
+        b.ne    21b
+        stp     q16, q17, [x4]
+        ret
+
+30:     ldp     q16, q17, [x4]
+        ldr     q18, [x4, #32]
+31:     ldr     d0, [x1], #8
+        ldr     d1, [x2], #8
+        ld1     {v1.s}[2], [x2], #4
+        fcvtl   v0.4s, v0.4h
+        fmla    v16.4s, v0.4s, v1.s[0]
+        fmla    v17.4s, v0.4s, v1.s[1]
+        fmla    v18.4s, v0.4s, v1.s[2]
+        subs    x0, x0, #1
+        b.ne    31b
+        stp     q16, q17, [x4]
+        str     q18, [x4, #32]
+        ret
+
+40:     ldp     q16, q17, [x4]
+        ldp     q18, q19, [x4, #32]
+41:     ldr     d0, [x1], #8
+        ldr     q1, [x2], #16
+        fcvtl   v0.4s, v0.4h
+        fmla    v16.4s, v0.4s, v1.s[0]
+        fmla    v17.4s, v0.4s, v1.s[1]
+        fmla    v18.4s, v0.4s, v1.s[2]
+        fmla    v19.4s, v0.4s, v1.s[3]
+        subs    x0, x0, #1
+        b.ne    41b
+        stp     q16, q17, [x4]
+        stp     q18, q19, [x4, #32]
+9:      ret
+endfunc k_offsets_add
+
+// The 8 lanes of a dot product (lanes 0-3 in \a, 4-7 in \b) added up in the
+// order of kernels.h, into the scalar \s. \a and \t are lost.
+        .macro  lanes s, a, b, t
+        fadd    \a\().4s, \a\().4s, \b\().4s
+        ext     \t\().16b, \a\().16b, \a\().16b, #8
+        fadd    \a\().2s, \a\().2s, \t\().2s
+        faddp   \s, \a\().2s
+        .endm
+
+// k_f32_rows(w0 nrows, w1 cols, x2 w, x3 x, x4 y)
+// Four rows at a time: x is loaded once for them, and 8 chains of FMLA run
+// side by side.
+func k_f32_rows
+        sxtw    x0, w0
+        sxtw    x1, w1
+        lsl     x5, x1, #2                      // bytes of a row
+        lsr     x6, x1, #3                      // pieces of 8 columns
+        lsr     x7, x0, #2
+        cbz     x7, 5f
+1:      mov     x9, x2
+        add     x10, x9, x5
+        add     x11, x10, x5
+        add     x12, x11, x5
+        mov     x13, x3
+        movi    v18.2d, #0
+        movi    v19.2d, #0
+        movi    v20.2d, #0
+        movi    v21.2d, #0
+        movi    v22.2d, #0
+        movi    v23.2d, #0
+        movi    v24.2d, #0
+        movi    v25.2d, #0
+        mov     x14, x6
+        cbz     x14, 3f
+        .p2align 4
+2:      ldp     q0, q1, [x13], #32
+        ldp     q2, q3, [x9], #32
+        ldp     q4, q5, [x10], #32
+        ldp     q6, q7, [x11], #32
+        ldp     q16, q17, [x12], #32
+        fmla    v18.4s, v2.4s, v0.4s
+        fmla    v19.4s, v3.4s, v1.4s
+        fmla    v20.4s, v4.4s, v0.4s
+        fmla    v21.4s, v5.4s, v1.4s
+        fmla    v22.4s, v6.4s, v0.4s
+        fmla    v23.4s, v7.4s, v1.4s
+        fmla    v24.4s, v16.4s, v0.4s
+        fmla    v25.4s, v17.4s, v1.4s
+        subs    x14, x14, #1
+        b.ne    2b
+3:      lanes   s18, v18, v19, v0
+        lanes   s20, v20, v21, v0
+        lanes   s22, v22, v23, v0
+        lanes   s24, v24, v25, v0
+        stp     s18, s20, [x4], #8
+        stp     s22, s24, [x4], #8
+        add     x2, x2, x5, lsl #2
+        subs    x7, x7, #1
+        b.ne    1b
+5:      ands    x7, x0, #3
+        b.eq    9f
+6:      mov     x13, x3
+        movi    v18.2d, #0
+        movi    v19.2d, #0
+        mov     x14, x6
+        cbz     x14, 8f
+7:      ldp     q0, q1, [x13], #32
+        ldp     q2, q3, [x2], #32
+        fmla    v18.4s, v2.4s, v0.4s
+        fmla    v19.4s, v3.4s, v1.4s
+        subs    x14, x14, #1
+        b.ne    7b
+8:      lanes   s18, v18, v19, v0
+        str     s18, [x4], #4
+        subs    x7, x7, #1
+        b.ne    6b
+9:      ret
+endfunc k_f32_rows
+
+// k_kda_step(x0 m, x1 keep, x2 k, x3 v, x4 q, x5 out, s0 beta, s1 scale)
+// Four rows (2 KB) at a time, so that the state is streamed from RAM once: the
+// first pass reads them (dot with k), the second one, from L1, makes the new
+// state, stores it and takes the dot with q. The kept state is not stored in
+// between: multiplying again costs less than a store and a load.
+// v0/v1 q, v2/v3 keep, v4/v5 k, the rows in v6/v7 and v24..v29, two sums per
+// row in v16..v23, v8 = {beta, scale}, v9 = d of the four rows.
+
+        .macro  kdarows
+        mov     x9, x0
+        add     x10, x0, #512
+        add     x11, x0, #1024
+        add     x12, x0, #1536
+        mov     x13, x1
+        mov     x14, x2
+        movi    v16.2d, #0
+        movi    v17.2d, #0
+        movi    v18.2d, #0
+        movi    v19.2d, #0
+        movi    v20.2d, #0
+        movi    v21.2d, #0
+        movi    v22.2d, #0
+        movi    v23.2d, #0
+        mov     x15, #16                        // 16 x 8 columns
+        .endm
+
+        .macro  kdadot a, b, s0, s1
+        fmul    \a\().4s, \a\().4s, v2.4s
+        fmul    \b\().4s, \b\().4s, v3.4s
+        fmla    \s0\().4s, \a\().4s, v4.4s
+        fmla    \s1\().4s, \b\().4s, v5.4s
+        .endm
+        // the four dot products into v16.4s
+        .macro  kdasums
+        fadd    v16.4s, v16.4s, v17.4s
+        fadd    v18.4s, v18.4s, v19.4s
+        fadd    v20.4s, v20.4s, v21.4s
+        fadd    v22.4s, v22.4s, v23.4s
+        ext     v17.16b, v16.16b, v16.16b, #8
+        ext     v19.16b, v18.16b, v18.16b, #8
+        ext     v21.16b, v20.16b, v20.16b, #8
+        ext     v23.16b, v22.16b, v22.16b, #8
+        fadd    v16.4s, v16.4s, v17.4s
+        fadd    v18.4s, v18.4s, v19.4s
+        fadd    v20.4s, v20.4s, v21.4s
+        fadd    v22.4s, v22.4s, v23.4s
+        zip1    v16.2d, v16.2d, v18.2d
+        zip1    v20.2d, v20.2d, v22.2d
+        faddp   v16.4s, v16.4s, v20.4s
+        .endm
+
+func k_kda_step
+        stp     d8, d9, [sp, #-16]!
+        mov     v8.16b, v0.16b
+        mov     v8.s[1], v1.s[0]
+        mov     x16, #32                        // 32 x 4 rows
+1:      kdarows
+        .p2align 4
+2:      ldp     q2, q3, [x13], #32
+        ldp     q4, q5, [x14], #32
+        prfm    pldl1keep, [x9, #2048]
+        prfm    pldl1keep, [x10, #2048]
+        prfm    pldl1keep, [x11, #2048]
+        prfm    pldl1keep, [x12, #2048]
+        ldp     q6, q7, [x9], #32
+        ldp     q24, q25, [x10], #32
+        ldp     q26, q27, [x11], #32
+        ldp     q28, q29, [x12], #32
+        kdadot  v6, v7, v16, v17
+        kdadot  v24, v25, v18, v19
+        kdadot  v26, v27, v20, v21
+        kdadot  v28, v29, v22, v23
+        subs    x15, x15, #1
+        b.ne    2b
+        kdasums
+        ldr     q9, [x3], #16
+        fsub    v9.4s, v9.4s, v16.4s
+        fmul    v9.4s, v9.4s, v8.s[0]
+        kdarows
+        mov     x17, x4
+        .p2align 4
+3:      ldp     q2, q3, [x13], #32
+        ldp     q4, q5, [x14], #32
+        ldp     q0, q1, [x17], #32
+        ldp     q6, q7, [x9]
+        ldp     q24, q25, [x10]
+        ldp     q26, q27, [x11]
+        ldp     q28, q29, [x12]
+        fmul    v6.4s, v6.4s, v2.4s
+        fmul    v7.4s, v7.4s, v3.4s
+        fmul    v24.4s, v24.4s, v2.4s
+        fmul    v25.4s, v25.4s, v3.4s
+        fmul    v26.4s, v26.4s, v2.4s
+        fmul    v27.4s, v27.4s, v3.4s
+        fmul    v28.4s, v28.4s, v2.4s
+        fmul    v29.4s, v29.4s, v3.4s
+        fmla    v6.4s, v4.4s, v9.s[0]
+        fmla    v7.4s, v5.4s, v9.s[0]
+        fmla    v24.4s, v4.4s, v9.s[1]
+        fmla    v25.4s, v5.4s, v9.s[1]
+        fmla    v26.4s, v4.4s, v9.s[2]
+        fmla    v27.4s, v5.4s, v9.s[2]
+        fmla    v28.4s, v4.4s, v9.s[3]
+        fmla    v29.4s, v5.4s, v9.s[3]
+        fmla    v16.4s, v6.4s, v0.4s
+        fmla    v17.4s, v7.4s, v1.4s
+        fmla    v18.4s, v24.4s, v0.4s
+        fmla    v19.4s, v25.4s, v1.4s
+        fmla    v20.4s, v26.4s, v0.4s
+        fmla    v21.4s, v27.4s, v1.4s
+        fmla    v22.4s, v28.4s, v0.4s
+        fmla    v23.4s, v29.4s, v1.4s
+        stp     q6, q7, [x9], #32
+        stp     q24, q25, [x10], #32
+        stp     q26, q27, [x11], #32
+        stp     q28, q29, [x12], #32
+        subs    x15, x15, #1
+        b.ne    3b
+        kdasums
+        fmul    v16.4s, v16.4s, v8.s[1]
+        str     q16, [x5], #16
+        add     x0, x0, #2048
+        subs    x16, x16, #1
+        b.ne    1b
+        ldp     d8, d9, [sp], #16
+        ret
+endfunc k_kda_step
+
+// ---- our exp ----------------------------------------------------------------
+// The steps of exp1() in kernels_ref.c. Constants: v22 88, v23 -87, v24 log2 e,
+// v25/v26 ln 2 high/low, v27..v30 the polynomial (5th to 2nd power), v31 1.
+        .macro  e1consts
+        const   v22, 0x42b00000                 // 88
+        const   v23, 0xc2ae0000                 // -87
+        const   v24, 0x3fb8aa3b                 // log2 e
+        const   v25, 0x3f317200                 // ln 2, high part
+        const   v26, 0x35bfbe8e                 // ln 2, low part
+        const   v27, 0x3c08310f
+        const   v28, 0x3d2b956d
+        const   v29, 0x3e2aabd8
+        const   v30, 0x3efffefd
+        fmov    v31.4s, #1.0
+        .endm
+        // out = e^x. x, v20 and v21 are lost.
+        .macro  e1 out, x
+        fmin    \x\().4s, \x\().4s, v22.4s
+        fmax    \x\().4s, \x\().4s, v23.4s
+        fmul    v20.4s, \x\().4s, v24.4s
+        fcvtns  v20.4s, v20.4s
+        scvtf   v21.4s, v20.4s
+        fmls    \x\().4s, v21.4s, v25.4s
+        fmls    \x\().4s, v21.4s, v26.4s        // x is now r
+        mov     \out\().16b, v28.16b
+        fmla    \out\().4s, v27.4s, \x\().4s
+        mov     v21.16b, v29.16b
+        fmla    v21.4s, \out\().4s, \x\().4s
+        mov     \out\().16b, v30.16b
+        fmla    \out\().4s, v21.4s, \x\().4s
+        mov     v21.16b, v31.16b
+        fmla    v21.4s, \out\().4s, \x\().4s
+        mov     \out\().16b, v31.16b
+        fmla    \out\().4s, v21.4s, \x\().4s
+        shl     v20.4s, v20.4s, #23
+        add     \out\().4s, \out\().4s, v20.4s
+        .endm
+
+// k_exp_mul(x0 y, x1 x, s0 mul, w2 n)
+        .macro  expmul v, e
+        fmul    \v\().4s, \v\().4s, v19.4s
+        e1      \e, \v
+        .endm
+func k_exp_mul
+        sxtw    x2, w2
+        dup     v19.4s, v0.s[0]
+        e1consts
+        lsr     x9, x2, #4
+        cbz     x9, 2f
+1:      ldp     q0, q1, [x1], #32
+        ldp     q2, q3, [x1], #32
+        expmul  v0, v4
+        expmul  v1, v5
+        expmul  v2, v6
+        expmul  v3, v7
+        stp     q4, q5, [x0], #32
+        stp     q6, q7, [x0], #32
+        subs    x9, x9, #1
+        b.ne    1b
+2:      ands    x9, x2, #15
+        b.eq    4f
+3:      ldr     s0, [x1], #4                    // one value in lane 0
+        expmul  v0, v4
+        str     s4, [x0], #4
+        subs    x9, x9, #1
+        b.ne    3b
+4:      ret
+endfunc k_exp_mul
+
+// k_silu_mul(x0 y, x1 gate, x2 up, w3 n): gate / (1 + e^-gate) * up
+        .macro  silu g, neg, e, up
+        fneg    \neg\().4s, \g\().4s
+        e1      \e, \neg
+        fadd    \e\().4s, \e\().4s, v31.4s
+        fdiv    \g\().4s, \g\().4s, \e\().4s
+        fmul    \g\().4s, \g\().4s, \up\().4s
+        .endm
+func k_silu_mul
+        sxtw    x3, w3
+        e1consts
+        lsr     x9, x3, #4
+        cbz     x9, 2f
+        .p2align 4
+1:      ldp     q0, q1, [x1], #32
+        ldp     q2, q3, [x1], #32
+        ldp     q16, q17, [x2], #32
+        ldp     q18, q19, [x2], #32
+        silu    v0, v4, v5, v16
+        silu    v1, v6, v7, v17
+        silu    v2, v4, v5, v18
+        silu    v3, v6, v7, v19
+        stp     q0, q1, [x0], #32
+        stp     q2, q3, [x0], #32
+        subs    x9, x9, #1
+        b.ne    1b
+2:      ands    x9, x3, #15
+        b.eq    4f
+3:      ldr     s0, [x1], #4
+        ldr     s16, [x2], #4
+        silu    v0, v4, v5, v16
+        str     s0, [x0], #4
+        subs    x9, x9, #1
+        b.ne    3b
+4:      ret
+endfunc k_silu_mul
+
+// k_sigmoid(x0 y, x1 x, w2 n)
+        .macro  sigm v, e
+        fneg    \v\().4s, \v\().4s
+        e1      \e, \v
+        fadd    \e\().4s, \e\().4s, v31.4s
+        fdiv    \e\().4s, v31.4s, \e\().4s
+        .endm
+func k_sigmoid
+        sxtw    x2, w2
+        e1consts
+        lsr     x9, x2, #4
+        cbz     x9, 2f
+        .p2align 4
+1:      ldp     q0, q1, [x1], #32
+        ldp     q2, q3, [x1], #32
+        sigm    v0, v4
+        sigm    v1, v5
+        sigm    v2, v6
+        sigm    v3, v7
+        stp     q4, q5, [x0], #32
+        stp     q6, q7, [x0], #32
+        subs    x9, x9, #1
+        b.ne    1b
+2:      ands    x9, x2, #15
+        b.eq    4f
+3:      ldr     s0, [x1], #4
+        sigm    v0, v4
+        str     s4, [x0], #4
+        subs    x9, x9, #1
+        b.ne    3b
+4:      ret
+endfunc k_sigmoid
+
+// k_conv_silu(x0 y, x1 a, x2 b, x3 c, x4 d, x5 w, w6 n): LD4 takes the four
+// weights of each channel apart.
+func k_conv_silu
+        sxtw    x6, w6
+        e1consts
+        lsr     x6, x6, #2
+        cbz     x6, 2f
+        .p2align 4
+1:      ld4     {v0.4s, v1.4s, v2.4s, v3.4s}, [x5], #64
+        ldr     q4, [x1], #16
+        ldr     q5, [x2], #16
+        ldr     q6, [x3], #16
+        ldr     q7, [x4], #16
+        fmul    v16.4s, v4.4s, v0.4s
+        fmla    v16.4s, v5.4s, v1.4s
+        fmla    v16.4s, v6.4s, v2.4s
+        fmla    v16.4s, v7.4s, v3.4s
+        fneg    v17.4s, v16.4s
+        e1      v18, v17
+        fadd    v18.4s, v18.4s, v31.4s
+        fdiv    v16.4s, v16.4s, v18.4s
+        str     q16, [x0], #16
+        subs    x6, x6, #1
+        b.ne    1b
+2:      ret
+endfunc k_conv_silu
+
+// k_l2_norm(x0 y, x1 x, s0 eps, w2 d)
+func k_l2_norm
+        sxtw    x2, w2
+        movi    v1.2d, #0
+        movi    v2.2d, #0
+        lsr     x9, x2, #3
+        cbz     x9, 5f
+        mov     x10, x1
+1:      ldp     q3, q4, [x10], #32
+        fmla    v1.4s, v3.4s, v3.4s
+        fmla    v2.4s, v4.4s, v4.4s
+        subs    x9, x9, #1
+        b.ne    1b
+        lanes   s1, v1, v2, v3
+        fadd    s1, s1, s0
+        fsqrt   s1, s1
+        fmov    s3, #1.0
+        fdiv    s1, s3, s1
+        lsr     x9, x2, #3
+2:      ldp     q3, q4, [x1], #32
+        fmul    v3.4s, v3.4s, v1.s[0]
+        fmul    v4.4s, v4.4s, v1.s[0]
+        stp     q3, q4, [x0], #32
+        subs    x9, x9, #1
+        b.ne    2b
+5:      ret
+endfunc k_l2_norm
+
+// k_rope_pairs(x0 x, x1 cos, x2 sin, w3 d): products rounded one by one, as the
+// C code does.
+func k_rope_pairs
+        sxtw    x3, w3
+        lsr     x3, x3, #1                      // pairs
+        lsr     x9, x3, #2
+        cbz     x9, 2f
+1:      ld2     {v0.4s, v1.4s}, [x0]
+        ldr     q2, [x1], #16
+        ldr     q3, [x2], #16
+        fmul    v4.4s, v0.4s, v2.4s
+        fmul    v6.4s, v1.4s, v3.4s
+        fmul    v5.4s, v0.4s, v3.4s
+        fmul    v7.4s, v1.4s, v2.4s
+        fsub    v4.4s, v4.4s, v6.4s
+        fadd    v5.4s, v5.4s, v7.4s
+        st2     {v4.4s, v5.4s}, [x0], #32
+        subs    x9, x9, #1
+        b.ne    1b
+2:      ands    x9, x3, #3
+        b.eq    4f
+3:      ldp     s0, s1, [x0]
+        ldr     s2, [x1], #4
+        ldr     s3, [x2], #4
+        fmul    s4, s0, s2
+        fmul    s6, s1, s3
+        fmul    s5, s0, s3
+        fmul    s7, s1, s2
+        fsub    s4, s4, s6
+        fadd    s5, s5, s7
+        stp     s4, s5, [x0], #8
+        subs    x9, x9, #1
+        b.ne    3b
+4:      ret
+endfunc k_rope_pairs
+
+// k_fix_add(x0 acc, x1 x, s0 weight, w2 n): x * (weight * 2^32) is exact in
+// double, so only FCVTNS rounds.
+func k_fix_add
+        sxtw    x2, w2
+        fcvt    d0, s0
+        movz    x9, #0x41f0, lsl #48            // 2^32
+        fmov    d1, x9
+        fmul    d0, d0, d1
+        dup     v16.2d, v0.d[0]
+        lsr     x9, x2, #3
+        cbz     x9, 2f
+1:      ldp     q0, q1, [x1], #32
+        ldp     q6, q7, [x0]
+        ldp     q17, q18, [x0, #32]
+        fcvtl   v2.2d, v0.2s
+        fcvtl2  v3.2d, v0.4s
+        fcvtl   v4.2d, v1.2s
+        fcvtl2  v5.2d, v1.4s
+        fmul    v2.2d, v2.2d, v16.2d
+        fmul    v3.2d, v3.2d, v16.2d
+        fmul    v4.2d, v4.2d, v16.2d
+        fmul    v5.2d, v5.2d, v16.2d
+        fcvtns  v2.2d, v2.2d
+        fcvtns  v3.2d, v3.2d
+        fcvtns  v4.2d, v4.2d
+        fcvtns  v5.2d, v5.2d
+        add     v6.2d, v6.2d, v2.2d
+        add     v7.2d, v7.2d, v3.2d
+        add     v17.2d, v17.2d, v4.2d
+        add     v18.2d, v18.2d, v5.2d
+        stp     q6, q7, [x0]
+        stp     q17, q18, [x0, #32]
+        add     x0, x0, #64
+        subs    x9, x9, #1
+        b.ne    1b
+2:      ands    x9, x2, #7
+        b.eq    4f
+3:      ldr     s2, [x1], #4
+        ldr     x10, [x0]
+        fcvt    d2, s2
+        fmul    d2, d2, d16
+        fcvtns  x11, d2
+        add     x10, x10, x11
+        str     x10, [x0], #8
+        subs    x9, x9, #1
+        b.ne    3b
+4:      ret
+endfunc k_fix_add
+
+// k_fix_out(x0 y, x1 acc, x2 add, w3 n)
+func k_fix_out
+        sxtw    x3, w3
+        lsr     x9, x3, #3
+        cbz     x9, 2f
+1:      ldp     q0, q1, [x1], #32
+        ldp     q2, q3, [x1], #32
+        ldp     q4, q5, [x2], #32
+        ldp     q6, q7, [x0]
+        scvtf   v0.2d, v0.2d, #32
+        scvtf   v1.2d, v1.2d, #32
+        scvtf   v2.2d, v2.2d, #32
+        scvtf   v3.2d, v3.2d, #32
+        fcvtn   v0.2s, v0.2d
+        fcvtn2  v0.4s, v1.2d
+        fcvtn   v2.2s, v2.2d
+        fcvtn2  v2.4s, v3.2d
+        fadd    v0.4s, v0.4s, v4.4s
+        fadd    v2.4s, v2.4s, v5.4s
+        fadd    v0.4s, v0.4s, v6.4s
+        fadd    v2.4s, v2.4s, v7.4s
+        stp     q0, q2, [x0], #32
+        subs    x9, x9, #1
+        b.ne    1b
+2:      ands    x9, x3, #7
+        b.eq    4f
+3:      ldr     x10, [x1], #8
+        ldr     s4, [x2], #4
+        ldr     s6, [x0]
+        scvtf   d0, x10, #32
+        fcvt    s0, d0
+        fadd    s0, s0, s4
+        fadd    s0, s0, s6
+        str     s0, [x0], #4
+        subs    x9, x9, #1
+        b.ne    3b
+4:      ret
+endfunc k_fix_out
+
+// k_repack_q4(x0 out, x1 src, w2 rows, w3 nblk, w4 step)
+// The 16 nibble bytes of the 4 rows of a block are a 4 x 4 matrix of 32-bit
+// words; turned over, word g of the rows stands together (group g of q4x4).
+// Nibble n - 8 -> two's complement by flipping the top bit of each.
+func k_repack_q4
+        lsr     w2, w2, #2
+        cbz     w2, 9f
+        cbz     w3, 9f
+        sxtw    x3, w3
+        sxtw    x4, w4
+        mul     x5, x4, x3                      // bytes of a row in the source
+        sub     x6, x4, #16                     // where the nibbles start
+        movi    v31.16b, #0x88
+1:      mov     x9, x1
+        add     x10, x9, x5
+        add     x11, x10, x5
+        add     x12, x11, x5
+        add     x14, x0, x3, lsl #6             // the scales of these 4 rows
+        mov     x15, x3
+        .p2align 4
+2:      ldr     q0, [x9, x6]
+        ldr     q1, [x10, x6]
+        ldr     q2, [x11, x6]
+        ldr     q3, [x12, x6]
+        ld1     {v16.h}[0], [x9], x4
+        ld1     {v16.h}[1], [x10], x4
+        ld1     {v16.h}[2], [x11], x4
+        ld1     {v16.h}[3], [x12], x4
+        trn1    v4.4s, v0.4s, v1.4s
+        trn2    v5.4s, v0.4s, v1.4s
+        trn1    v6.4s, v2.4s, v3.4s
+        trn2    v7.4s, v2.4s, v3.4s
+        trn1    v0.2d, v4.2d, v6.2d
+        trn1    v1.2d, v5.2d, v7.2d
+        trn2    v2.2d, v4.2d, v6.2d
+        trn2    v3.2d, v5.2d, v7.2d
+        eor     v0.16b, v0.16b, v31.16b
+        eor     v1.16b, v1.16b, v31.16b
+        eor     v2.16b, v2.16b, v31.16b
+        eor     v3.16b, v3.16b, v31.16b
+        stp     q0, q1, [x0], #32
+        stp     q2, q3, [x0], #32
+        str     d16, [x14], #8
+        subs    x15, x15, #1
+        b.ne    2b
+        mov     x0, x14
+        add     x1, x1, x5, lsl #2
+        subs    w2, w2, #1
+        b.ne    1b
+9:      ret
+endfunc k_repack_q4
+
         .section .note.GNU-stack, "", %progbits

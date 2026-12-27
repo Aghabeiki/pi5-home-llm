@@ -1,5 +1,5 @@
 // Runs one kernel call from stdin and writes back the memory (for the tests).
-// Job: 128-byte header {u32 kernel, u32 pointers, u64 x0..x7, f32 s0, 4 zeros,
+// Job: 128-byte header {u32 kernel, u32 pointers, u64 x0..x7, f32 s0, f32 s1,
 // u64 ninth argument (on the stack), zeros},
 // then a memory image. If bit i of "pointers" is set, xi is an offset into the
 // image. Output: the 4 bytes of s0 after the call, then the whole image.
@@ -50,7 +50,7 @@ _start:
         add     x\r, x\r, x23
 3:
         .endr
-        ldr     s0, [x19, #72]
+        ldp     s0, s1, [x19, #72]
         ldr     x9, [x19, #80]                  // a ninth argument, on the stack
         str     x9, [sp, #-16]!
 
@@ -123,6 +123,11 @@ kernels:
         .quad   k_quant_fixed, k_n4_gemm, k_n2_gemm            // 19..21
         .quad   k_fixed_out, k_fixed_round, k_n2_rows           // 22..24
         .quad   k_mix_heads, k_mix_round, k_top_of              // 25..27
+        .quad   k_q8_gemm, k_block_sums, k_offsets_add          // 28..30
+        .quad   k_f32_rows, k_kda_step, k_exp_mul               // 31..33
+        .quad   k_silu_mul, k_sigmoid, k_conv_silu              // 34..36
+        .quad   k_l2_norm, k_rope_pairs, k_fix_add              // 37..39
+        .quad   k_fix_out, k_repack_q4                          // 40..41
 kernels_end:
 
         .bss

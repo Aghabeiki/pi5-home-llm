@@ -4,7 +4,7 @@
 #                               make sme CC="$CC_ARM"
 # OUT=dir puts objects and programs somewhere else.
 OUT ?= .
-SRC = convert.c convert_phone.c model.c engine.c tokenizer.c pool.c
+SRC = convert.c convert_phone.c model.c engine.c tokenizer.c pool.c moe.c moe_store.c moe_list.c convert_moe.c
 HDR = $(wildcard *.h)
 
 CFLAGS = -std=c11 -O3 -Wall -Wextra -D_GNU_SOURCE=

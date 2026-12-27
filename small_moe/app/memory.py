@@ -11,6 +11,18 @@ GB = 10 ** 9
 DANGER = 3 * GB // 10        # below this room new requests wait
 PSI_LIMIT = 5.0              # percent, "some avg10"
 
+# The memory for the experts of a model that has them, in MB.
+STEP = 50                    # it changes in whole steps
+MARGIN = 100 * 10 ** 6       # taken away besides what is missing
+MORE = 300 * 10 ** 6         # this much above the reserve before it grows again
+CALM = 60                    # seconds it has to be that way
+SPARE = 150 * 10 ** 6        # kept above the reserve
+SETTLE = 6                   # seconds for the engine to act before it shrinks again
+
+
+def steps(mb, up=False):
+    return (int(mb) + (STEP - 1 if up else 0)) // STEP * STEP
+
 
 def level(room, psi, reserve):
     """Plain memory level."""
@@ -43,6 +55,47 @@ class Policy:
         else:
             state = "quiet" if quiet or (given_back and not busy) else "working"
         return state, not busy and not given_back and (quiet or low != "ok")
+
+
+def experts_room(free, limit, least, most):
+    """The automatic amount, or a fixed one (limit, 0 = none), in MB between least and most.
+
+    free: bytes left for the experts.
+    """
+    low, high = steps(least, True), steps(most, True)
+    return max(low, min(high, limit or steps(max(0, free) / 10 ** 6)))
+
+
+class ExpertRoom:
+    """What the engine is told: less at once when memory gets short, more only
+    after it was free for a while, so that it does not go back and forth."""
+
+    def __init__(self):
+        self.mb, self.key = None, None
+        self.ample, self.shrunk = None, None
+
+    def start(self, key, mb):
+        """A new model or new settings: begin with mb."""
+        self.key, self.mb = key, mb
+        self.ample, self.shrunk = None, None
+
+    def tick(self, now, free, reserve, ceiling, least, grow=True):
+        """free: bytes free without giving experts back. ceiling: the most, in MB."""
+        if free < reserve:
+            self.ample = None
+            if self.shrunk is None or now - self.shrunk >= SETTLE:
+                less = max(steps(least, True), steps(self.mb - (reserve - free + MARGIN) / 10 ** 6))
+                if less < self.mb:
+                    self.mb, self.shrunk = less, now
+        elif grow and free >= reserve + MORE and self.mb < ceiling:
+            if self.ample is None:
+                self.ample = now
+            elif now - self.ample >= CALM:
+                more = min(ceiling, steps(self.mb + (free - reserve - SPARE) / 10 ** 6))
+                self.mb, self.ample = max(self.mb, more), None
+        else:
+            self.ample = None
+        return self.mb
 
 
 class Pages:

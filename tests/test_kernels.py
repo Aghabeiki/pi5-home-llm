@@ -42,7 +42,9 @@ def no_arm(*also):
 (Q4_GEMV, Q3_GEMV, Q4_GEMM4, QUANT_ROWS, QUANT_VEC, Q4_GEMM, Q8_ROWS, RMS, SCALE_MUL,
  GELU_MUL, ATTN, SOFTMAX, ADD_VALUES, ROPE, ADD, SKETCH, TURN, BEST, HEADS,
  QUANT_FIXED, N4_GEMM, N2_GEMM, FIXED_OUT, FIXED_ROUND, N2_ROWS,
- MIX_HEADS, MIX_ROUND, TOP_OF) = range(28)
+ MIX_HEADS, MIX_ROUND, TOP_OF, Q8_GEMM, BLOCK_SUMS, OFFSETS_ADD, F32_ROWS, KDA_STEP,
+ EXP_MUL, SILU_MUL, SIGMOID, CONV_SILU, L2_NORM, ROPE_PAIRS, FIX_ADD, FIX_OUT,
+ REPACK_Q4) = range(42)
 SKETCH_PLACES = (384, 640)
 
 
@@ -139,6 +141,20 @@ class Engine(unittest.TestCase):
             MIX_HEADS: ('k_mix_heads', [p, l, i, p, l, p, p, i, i], None),
             MIX_ROUND: ('k_mix_round', [p, f, i, p], f),
             TOP_OF: ('k_top_of', [p, i], f),
+            Q8_GEMM: ('k_q8_gemm', [i, p, p, p, p, i, p, l], None),
+            BLOCK_SUMS: ('k_block_sums', [p, p, i, i, p], None),
+            OFFSETS_ADD: ('k_offsets_add', [i, p, p, i, p], None),
+            F32_ROWS: ('k_f32_rows', [i, i, p, p, p], None),
+            KDA_STEP: ('k_kda_step', [p, p, p, p, p, f, f, p], None),
+            EXP_MUL: ('k_exp_mul', [p, p, f, i], None),
+            SILU_MUL: ('k_silu_mul', [p, p, p, i], None),
+            SIGMOID: ('k_sigmoid', [p, p, i], None),
+            CONV_SILU: ('k_conv_silu', [p, p, p, p, p, p, i], None),
+            L2_NORM: ('k_l2_norm', [p, p, f, i], None),
+            ROPE_PAIRS: ('k_rope_pairs', [p, p, p, i], None),
+            FIX_ADD: ('k_fix_add', [p, p, f, i], None),
+            FIX_OUT: ('k_fix_out', [p, p, p, i], None),
+            REPACK_Q4: ('k_repack_q4', [p, p, i, i, i], None),
         }
         cls.ref = {}
         for number, (name, args, result) in signatures.items():
@@ -150,13 +166,13 @@ class Engine(unittest.TestCase):
         return subprocess.run([QEMU, '-cpu', cpu, os.path.join(self.build, name), *args],
                               input=data, env=ENV, capture_output=True, timeout=50)
 
-    def arm(self, kernel, args, image, s0=0.0):
+    def arm(self, kernel, args, image, s0=0.0, s1=0.0):
         mask, values = 0, [0] * 9
         for n, a in enumerate(args):
             if isinstance(a, Pointer):
                 mask |= 1 << n
             values[n] = a % (1 << 64)               # negative ints too
-        job = struct.pack('<2I8Qf4xQ40x', kernel, mask, *values[:8], s0, values[8]) + image
+        job = struct.pack('<2I8QffQ40x', kernel, mask, *values[:8], s0, s1, values[8]) + image
         done = self.emulate('kcheck', data=job)
         self.assertEqual(done.returncode, 0, 'kcheck failed, kernel %d' % kernel)
         self.assertEqual(len(done.stdout), 4 + len(image))
@@ -167,15 +183,18 @@ class Engine(unittest.TestCase):
         base = (ctypes.addressof(room) + 63) & ~63
         ctypes.memmove(base, image, len(image))
         call = [base + a if isinstance(a, Pointer) else a for a in args]
-        if s0 is not None:                  # the float argument's place in C
-            call.insert({Q8_ROWS: 5, SCALE_MUL: 3, QUANT_FIXED: 3, FIXED_OUT: 3,
-                         FIXED_ROUND: 2, MIX_ROUND: 1}[kernel], s0)
+        if s0 is not None:                  # the float arguments' place in C
+            floats = s0 if isinstance(s0, tuple) else (s0,)
+            at = {Q8_ROWS: 5, SCALE_MUL: 3, QUANT_FIXED: 3, FIXED_OUT: 3, FIXED_ROUND: 2,
+                  MIX_ROUND: 1, KDA_STEP: 5, EXP_MUL: 2, L2_NORM: 2, FIX_ADD: 2}[kernel]
+            call[at:at] = floats
         result = self.ref[kernel](*call)
         return result, ctypes.string_at(base, len(image))
 
     def both(self, kernel, args, image, outputs=(), s0=None, what=''):
         """outputs: (pointer, count, absolute floor per value) of float results."""
-        r_arm, m_arm = self.arm(kernel, args, image, 0.0 if s0 is None else s0)
+        floats = s0 if isinstance(s0, tuple) else (0.0 if s0 is None else s0,)
+        r_arm, m_arm = self.arm(kernel, args, image, *floats)
         r_c, m_c = self.plain_c(kernel, args, image, s0)
         rest_arm, rest_c = bytearray(m_arm), bytearray(m_c)
         for at, count, rel, floor in outputs:
@@ -514,6 +533,179 @@ class Engine(unittest.TestCase):
                 first = struct.unpack_from('<f', got, args[0])[0]
                 self.assertAlmostEqual(first, x[0] * math.cos(angle[0])
                                        - x[d // 2] * math.sin(angle[0]), 4)
+
+    # ---- the model with experts: the same bits as the C code ----
+
+    def some(self, rng, n, size=1.0):
+        return f32([single(rng.gauss(0, size)) for _ in range(n)])
+
+    def test_q8_gemm(self):
+        rng = random.Random(40)
+        for nin in (1, 2, 3, 4):
+            # 48: the model's matrices; 8, 16, 144: the other widths
+            for nblk, extreme in [(n, None) for n in (0, 1, 2, 5, 8, 16, 48, 96)] + [
+                    (48, (-128, -128)), (48, (127, -128)), (3, (127, 127))]:
+                value = lambda i: extreme[i] if extreme else rng.choice(
+                    (-128, 127, rng.randint(-128, 127), rng.randint(-20, 20)))
+                w = [value(0) for _ in range(128 * nblk)]
+                sw = [half(rng.choice((0.0, 1.0, rng.uniform(1e-5, 2.0)))) for _ in range(4 * nblk)]
+                a = [value(1) for _ in range(32 * nblk * nin)]
+                sa = [single(rng.choice((0.0, rng.uniform(1e-4, 0.1)))) for _ in range(nblk * nin)]
+                m = Memory(rng)
+                args = [nblk, m.add(i8(w), 1), m.add(f16(sw), 2), m.add(i8(a), 1), m.add(f32(sa)),
+                        nin, m.add(16 * nin), rng.choice((0, 1024, 4096))]
+                *_, got, _ = self.both(Q8_GEMM, args, m.done(), what='nin %d, %d' % (nin, nblk))
+                out = struct.unpack_from('<%df' % (4 * nin), got, args[6])
+                j, row = rng.randrange(nin), rng.randrange(4)
+                terms = [sw[4 * b + row] * sa[b * nin + j]
+                         * sum(w[128 * b + 16 * (c // 4) + 4 * row + c % 4]
+                               * a[32 * (b * nin + j) + c] for c in range(32)) for b in range(nblk)]
+                self.assertAlmostEqual(out[4 * j + row], sum(terms),
+                                       delta=1e-5 * sum(map(abs, terms)) + 1e-30)
+
+    def test_block_sums_and_offsets(self):
+        rng = random.Random(41)
+        for nin in (1, 2, 3, 4):
+            for nblk in (0, 1, 2, 3, 5, 16, 48, 97):
+                a = [rng.choice((-128, 127, rng.randint(-128, 127))) for _ in range(32 * nblk * nin)]
+                if nblk == 3:
+                    a = [-128] * len(a)
+                m = Memory(rng)
+                args = [m.add(i8(a), 1), m.add(self.some(rng, nblk * nin, 0.01)), nblk, nin,
+                        m.add(4 * nblk * nin)]
+                self.both(BLOCK_SUMS, args, m.done(), what='%d x %d' % (nblk, nin))
+                m = Memory(rng)
+                off = [half(rng.gauss(0, 1)) for _ in range(4 * nblk)]
+                args = [nblk, m.add(f16(off), 2), m.add(self.some(rng, nblk * nin, 3)), nin,
+                        m.add(self.some(rng, 4 * nin))]
+                self.both(OFFSETS_ADD, args, m.done(), what='%d x %d' % (nblk, nin))
+
+    def test_f32_rows(self):
+        rng = random.Random(42)
+        for nrows in (0, 1, 2, 3, 4, 5, 7, 16, 128, 130):
+            for cols in (0, 8, 16, 64, 1536):
+                if nrows * cols > 200000:
+                    continue
+                m = Memory(rng)
+                args = [nrows, cols, m.add(self.some(rng, nrows * cols)),
+                        m.add(self.some(rng, cols)), m.add(4 * nrows)]
+                self.both(F32_ROWS, args, m.done(), what='%d x %d' % (nrows, cols))
+
+    def test_kda_step(self):
+        rng = random.Random(43)
+        for kind in ('plain', 'large', 'fresh', 'tiny'):
+            size = {'plain': 0.1, 'large': 100.0, 'fresh': 0.0, 'tiny': 1e-20}[kind]
+            m = Memory(rng)
+            state = self.some(rng, 128 * 128, size)
+            keep = f32([single(rng.choice((0.0, 1.0, rng.random()))) for _ in range(128)])
+            args = [m.add(state), m.add(keep), m.add(self.some(rng, 128, 0.1)),
+                    m.add(self.some(rng, 128)), m.add(self.some(rng, 128, 0.1)), m.add(512)]
+            floats = (single(rng.uniform(0, 1)), single(1 / math.sqrt(128)))
+            image = m.done()
+            *_, got, _ = self.both(KDA_STEP, args, image, s0=floats, what=kind)
+            self.assertNotEqual(got[args[0]:args[0] + 65536], image[args[0]:args[0] + 65536])
+
+    def exp_values(self, rng, n):
+        special = [0.0, -0.0, 1.0, -1.0, 87.0, 87.9, 88.0, 88.1, -86.9, -87.0, -87.1, 1e4, -1e4,
+                   float('inf'), float('-inf'), 1e-40, 0.34657359, -0.34657359]
+        x = [single(rng.choice((rng.uniform(-90, 90), rng.uniform(-10, 10), rng.gauss(0, 1))))
+             for _ in range(n)]
+        for i, v in zip(range(n), special):
+            x[i] = single(v)
+        return x
+
+    def test_exp_silu_sigmoid(self):
+        rng = random.Random(44)
+        for n in (0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 35, 128, 512, 2048, 6144):
+            x = self.exp_values(rng, n)
+            m = Memory(rng)
+            y, at = m.add(4 * n), m.add(f32(x))
+            mul = single(rng.uniform(-2, 2))
+            image = m.done()
+            *_, got, _ = self.both(EXP_MUL, [y, at, n], image, s0=mul, what='exp %d' % n)
+            for v, value in zip(x, struct.unpack_from('<%df' % n, got, y)):
+                z = single(max(-87.0, min(88.0, v * mul if v * mul == v * mul else 0.0)))
+                if abs(v) < 1e30:
+                    self.assertLessEqual(abs(value / math.exp(z) - 1), 1e-6, z)
+            self.both(EXP_MUL, [at, at, n], image, s0=mul, what='exp in place %d' % n)
+
+            m = Memory(rng)
+            y, at = m.add(4 * n), m.add(f32(x))
+            image = m.done()
+            *_, got, _ = self.both(SIGMOID, [y, at, n], image, what='sigmoid %d' % n)
+            for v, value in zip(x, struct.unpack_from('<%df' % n, got, y)):
+                if -80 < v < 80:
+                    exact = 1 / (1 + math.exp(-v))
+                    self.assertLessEqual(abs(value - exact), 1e-6 * exact, v)
+            self.both(SIGMOID, [at, at, n], image, what='sigmoid in place %d' % n)
+
+            m = Memory(rng)
+            y, gate = m.add(4 * n), m.add(f32([v if abs(v) < 1e30 else 1.0 for v in x]))
+            up = m.add(self.some(rng, n, 3))
+            image = m.done()
+            for out in (y, gate, up):
+                self.both(SILU_MUL, [out, gate, up, n], image, what='silu %d' % n)
+
+    def test_conv_silu(self):
+        rng = random.Random(45)
+        for n in (0, 4, 8, 12, 64, 128, 132):
+            m = Memory(rng)
+            args = [m.add(4 * n)] + [m.add(self.some(rng, n, rng.choice((0.1, 3, 40))))
+                                     for _ in range(4)] + [m.add(self.some(rng, 4 * n)), n]
+            self.both(CONV_SILU, args, m.done(), what='n %d' % n)
+
+    def test_l2_norm_and_rope_pairs(self):
+        rng = random.Random(46)
+        eps = single(1e-6)
+        for d in (0, 8, 16, 64, 128, 256, 1536):
+            for size in (1.0, 0.0, 1e-25, 1e10):
+                m = Memory(rng)
+                y, x = m.add(4 * d), m.add(self.some(rng, d, size))
+                image = m.done()
+                self.both(L2_NORM, [y, x, d], image, s0=eps, what='%d %g' % (d, size))
+                self.both(L2_NORM, [x, x, d], image, s0=eps, what='in place %d' % d)
+        for d in (0, 2, 4, 6, 8, 10, 16, 62, 64, 66, 256):
+            angle = [rng.uniform(-math.pi, math.pi) for _ in range(d // 2)]
+            m = Memory(rng)
+            args = [m.add(self.some(rng, d, 2)), m.add(f32([math.cos(a) for a in angle])),
+                    m.add(f32([math.sin(a) for a in angle])), d]
+            self.both(ROPE_PAIRS, args, m.done(), what='d %d' % d)
+
+    def test_fix_add_and_out(self):
+        rng = random.Random(47)
+        for n in (0, 1, 2, 3, 7, 8, 9, 15, 16, 31, 1536, 1537):
+            values = [single(rng.choice((rng.gauss(0, 1), rng.gauss(0, 1000), 2.0 ** -34,
+                                         -2.0 ** -34, 3 * 2.0 ** -34, 0.0, -0.0))) for _ in range(n)]
+            acc = [rng.choice((0, 1, -1, rng.randint(-2 ** 50, 2 ** 50))) for _ in range(n)]
+            for weight in (1.0, 2.0, single(rng.uniform(0, 1.5)), single(-0.3)):
+                m = Memory(rng)
+                args = [m.add(struct.pack('<%dq' % n, *acc), 8), m.add(f32(values)), n]
+                *_, got, _ = self.both(FIX_ADD, args, m.done(), s0=weight, what='n %d' % n)
+                for a, v, new_ in zip(acc, values, struct.unpack_from('<%dq' % n, got, args[0])):
+                    self.assertEqual(new_, a + round(v * weight * 2.0 ** 32))
+            big = [rng.choice((v, rng.randint(-2 ** 62, 2 ** 62), 2 ** 55 + 1)) for v in acc]
+            m = Memory(rng)
+            args = [m.add(f32(values)), m.add(struct.pack('<%dq' % n, *big), 8),
+                    m.add(self.some(rng, n)), n]
+            self.both(FIX_OUT, args, m.done(), what='n %d' % n)
+
+    def test_repack_q4(self):
+        rng = random.Random(48)
+        for rows, nblk, step in ((0, 1, 18), (4, 1, 18), (4, 1, 20), (8, 3, 18), (8, 3, 20),
+                                 (16, 16, 18), (512, 48, 18), (512, 48, 20), (1536, 16, 18)):
+            src = rng.randbytes(rows * nblk * step)
+            m = Memory(rng)
+            # the source may stand anywhere
+            args = [m.add(rows // 4 * nblk * 72), m.add(src, rng.choice((1, 2, 4))),
+                    rows, nblk, step]
+            *_, got, _ = self.both(REPACK_Q4, args, m.done(), what='%d %d %d' % (rows, nblk, step))
+            if rows:
+                g, b, r, c = (rng.randrange(rows // 4), rng.randrange(nblk), rng.randrange(4),
+                              rng.randrange(16))
+                q = src[step * ((4 * g + r) * nblk + b):][:step]
+                out = got[args[0] + g * nblk * 72:][:nblk * 72]
+                self.assertEqual(out[64 * b + 16 * (c // 4) + 4 * r + c % 4], q[step - 16 + c] ^ 0x88)
+                self.assertEqual(out[64 * nblk + 8 * b + 2 * r:][:2], q[:2])
 
     # ---- the sketch of the output list ----
 

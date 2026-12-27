@@ -14,6 +14,7 @@ import time
 import answers
 import catalog
 import chat
+import chat_ling
 import coretest
 import cost
 import debuglog
@@ -26,11 +27,12 @@ import sdtest
 import tools
 import wordlists
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
-          "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
+          "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "expert_mb": (0, 7000, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
 HISTORY_STEP, HISTORY_LEN = 30, 120
 TICK = 2                        # seconds between two looks at memory
+SLOW_BELOW = 2000 * 10 ** 6     # bytes for experts; with less, a model with experts is slow
 # a change of model is undone when the engine then cannot start this often in a row
 STARTS = 3
 SETTLED = 120           # seconds the engine has to live before the change counts as good
@@ -40,6 +42,23 @@ MAX_TOKENS = 1024
 # what "reasoning_effort" means: the model can only think or not
 EFFORTS = {"none": False, "minimal": False, "low": True, "medium": True, "high": True, "xhigh": True}
 TRY = {"cap": (0, 4), "read_cap": (0, 4), "tile_kb": (16, 512), "prefetch": (0, 4096), "guess": (-1, 4), "exact": (0, 1)}
+
+
+# the module that writes a model's chat text and reads its tool calls, by catalog "talk"
+TALK = {"chat": chat, "chat_ling": chat_ling}
+
+
+def talking(name):
+    """What a request to the engine needs to know of the model's chat form."""
+    talk = catalog.MODELS[name]["talk"]
+    # the word numbers that are never shown are Gemma's; Ling's engine sends no end words
+    return {"talk": talk, "end_words": engine.END_WORDS if talk == "chat" else ()}
+
+
+def expert_limits(name):
+    """(least, all) memory for the experts of a model, in MB."""
+    e = catalog.MODELS[name]["experts"]
+    return e["least"] * e["bytes"] / 10 ** 6, e["count"] * e["bytes"] / 10 ** 6
 
 
 def read(path):
@@ -345,19 +364,43 @@ def rss_anon(pid):
     return 0
 
 
-def memory_warnings(name, chosen, space, reserve):
+def memory_warnings(name, chosen, space, reserve, limit=0):
     """{words: sentence} for the lengths of a chat (the offered ones and the
     chosen one) with which the model may not fit into `space`, the bytes that
-    the rest of the system leaves. Only said, never forbidden."""
+    the rest of the system leaves. Only said, never forbidden.
+    limit: the setting "expert_mb", for a model with experts."""
     m, out = catalog.MODELS[name], {}
     if not space:           # unknown
         return out
     for words in {chosen, *(n for n, _ in catalog.contexts(name))}:
+        if m["experts"]:
+            warning = experts_warning(name, m["ram"] + m["chat_ram"][0] + words * m["chat_ram"][1] + reserve,
+                                      space, limit)
+            if warning:
+                out[words] = warning
+            continue
         need = m["ram"] + m["chat_ram"][0] + words * m["chat_ram"][1] + reserve
         if need > space:
             out[words] = ("This may be too much for this Pi: the model, a full chat and the memory "
                           "left free need about %.1f GB; what else runs leaves %.1f GB." % (need / 1e9, space / 1e9))
     return out
+
+
+def experts_warning(name, base, space, limit):
+    """For a model with experts. base: bytes needed besides the experts."""
+    least = expert_limits(name)[0] * 10 ** 6
+    free = space - base
+    if free < least:
+        return ("This does not fit this Pi: the model, a full chat, the least it needs of its parts and "
+                "the memory left free need about %.1f GB; what else runs leaves %.1f GB."
+                % ((base + least) / 1e9, space / 1e9))
+    if limit and limit * 10 ** 6 < min(free, SLOW_BELOW):
+        return ("This will be slow: “Memory for the model” is set to %d MB; about 2000 MB or more "
+                "is good." % limit)
+    if free < SLOW_BELOW:
+        return ("This will be slow on this Pi: only about %.1f GB are free for the parts the model "
+                "reads from the card; 2 GB or more is good." % (free / 1e9))
+    return ""
 
 
 class Converter:
@@ -394,7 +437,8 @@ class Converter:
             if shutil.disk_usage(self.folder).free < need:
                 self.error = "Not enough free space to prepare the model: %.1f GB needed." % (need / 1e9)
                 return
-            helper = os.path.join(self.folder, catalog.MODELS[self.name]["helper"][1])
+            helper = catalog.MODELS[self.name]["helper"]
+            helper = os.path.join(self.folder, helper[1]) if helper else "-"
             p = subprocess.Popen([self.sme, "convert", self.source, helper, self.out],
                                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                  errors="replace")
@@ -444,8 +488,10 @@ def wants_thinking(body, default):
 class Asked:
     """A request that was handed to the engine."""
 
-    def __init__(self, job, limit, fields, tool_list, forced, confirm="", inside=False):
+    def __init__(self, job, limit, fields, tool_list, forced, confirm="", inside=False,
+                 talk=chat, offered=()):
         self.job, self.limit, self.fields = job, limit, fields
+        self.talk, self.tool_list = talk, offered       # the module the text was written with
         self.names = {t["function"]["name"] for t in tool_list}
         self.forced = forced        # the calls are written in the engine's form
         self.confirm = confirm      # sentence for an empty answer after an action, or ""
@@ -483,13 +529,19 @@ class App:
         self.memory_state = "working"
         self.keeper = keeper.Keeper(data_dir, self._stamp,
                                     lambda: self.settings.get()["keep_tool_list"],
-                                    lambda: self.memory_state)
+                                    lambda: self.memory_state,
+                                    back=lambda: catalog.MODELS[self.running_model()]["back"],
+                                    talk=lambda: catalog.MODELS[self.running_model()]["talk"])
+        # the memory for experts, and how many experts the engine says it has in RAM
+        self.room, self.room_lock = memory.ExpertRoom(), threading.Lock()
+        self.experts_ram = 0
         self.debug = debuglog.Debug(data_dir, lambda: self.settings.get()["debug_log"], self.debug_start)
         self.system = debuglog.System()
         self.engine = engine.Engine(self.command, self._log, self._may_start, pauses=pauses,
                                     keeper=self.keeper, knobs=self.knobs, debug=self.debug,
-                                    sampler=self.sampler)
-        self.coretest = coretest.CoreTest(self.engine, report)
+                                    sampler=self.sampler, room=self.expert_room,
+                                    on_experts=self._experts_said, fits=self._can_read)
+        self.coretest = coretest.CoreTest(self.engine, report, self._test_talk)
         self.demo = Demo() if demo else None
         self.history = collections.deque(maxlen=HISTORY_LEN)
         self.log_file = os.path.join(data_dir, "requests.json")
@@ -542,23 +594,32 @@ class App:
                     return name
         return self.active()
 
+    def _can_read(self, job):
+        return catalog.MODELS[self.running_model()]["talk"] == job.talk
+
+    def _test_talk(self):
+        name = self.active()
+        return TALK[catalog.MODELS[name]["talk"]], talking(name)
+
     def source_in_use(self):
         name = self.active()
         return self.converters[name].source if self.downloaders[name].complete() else None
 
     def gguf(self):
-        """A GGUF with the words of the models (all have the same), or None."""
-        for name, m in catalog.MODELS.items():
-            if m["stored"].endswith(".gguf") and self.downloaders[name].complete():
+        """A GGUF with the words of the Gemma models (all have the same), or None.
+        Word lists are made for them only."""
+        gemma = [n for n, m in catalog.MODELS.items() if m["talk"] == "chat"]
+        for name in gemma:
+            if catalog.MODELS[name]["stored"].endswith(".gguf") and self.downloaders[name].complete():
                 return self.converters[name].source
-        if any(d.complete() for d in self.downloaders.values()):
+        if any(self.downloaders[n].complete() for n in gemma):
             return self._any_helper()
         return None
 
     def _any_helper(self):
         """The first helper file on the card (all have the same words), or None."""
         for m in catalog.MODELS.values():
-            path = os.path.join(self.folder, m["helper"][1])
+            path = os.path.join(self.folder, m["helper"][1]) if m["helper"] else ""
             if os.path.isfile(path):
                 return path
         return None
@@ -642,21 +703,22 @@ class App:
 
     def _own_bytes(self, name):
         """Bytes of the files only this model has: not its helper."""
-        return self._bytes_of((self.converters[name].source, self.converters[name].out))
+        converter = self.converters[name]     # ".use": the engine's note of the experts used
+        return self._bytes_of((converter.source, converter.out, converter.out + ".use"))
 
     def helpers_in_use(self, but):
         """Helper files that a model other than `but` needs: one that is on the
         card or being downloaded."""
         return {m["helper"][1] for name, m in catalog.MODELS.items()
-                if name != but and (self._own_bytes(name) or self.downloaders[name].busy())}
+                if m["helper"] and name != but and (self._own_bytes(name) or self.downloaders[name].busy())}
 
     def model_bytes_on_card(self, name):
         """What "Remove from the card" would free; the helper only if no other
         model needs it."""
         total = self._own_bytes(name)
-        helper = catalog.MODELS[name]["helper"][1]
-        if total and helper not in self.helpers_in_use(name):
-            total += self._bytes_of((os.path.join(self.folder, helper),))
+        helper = catalog.MODELS[name]["helper"]
+        if total and helper and helper[1] not in self.helpers_in_use(name):
+            total += self._bytes_of((os.path.join(self.folder, helper[1]),))
         return total
 
     def remove_model(self, name):
@@ -672,7 +734,7 @@ class App:
             self.settings.set({"model": active})
         if not self.downloaders[name].delete(keep=self.helpers_in_use(name)):
             return False
-        for path in (converter.out, converter.out + ".part"):
+        for path in (converter.out, converter.out + ".part", converter.out + ".use"):
             if os.path.exists(path):
                 os.remove(path)
         converter.error = ""
@@ -690,7 +752,9 @@ class App:
             out["all"][name] = {
                 "name": m["name"], "download": downloader.size, "card": downloader.size + m["prepared_size"],
                 "ram": m["ram"], "contexts": catalog.contexts(name), "note": m["note"],
-                "warnings": memory_warnings(name, s["context"], space, s["reserve_mb"] * 10 ** 6),
+                "warnings": memory_warnings(name, s["context"], space, s["reserve_mb"] * 10 ** 6,
+                                            s["expert_mb"]),
+                "experts": bool(m["experts"]),
                 "ready": self.layers(name) is not None, "downloaded": downloader.complete(),
                 "missing": missing, "short": max(0, downloader.need() - out["free"]),
                 "on_card": self.model_bytes_on_card(name), "preparing": converter.running,
@@ -831,7 +895,7 @@ class App:
         s = self.settings.get()
         args = [self.sme, "run", self.converters[name].out, "-t", "0", "-c", str(s["context"])]
         words = self.wordlists.path(s["word_list"])
-        if words:
+        if words and catalog.MODELS[name]["talk"] == "chat":    # a list of Gemma's words
             args += ["-l", words]
         return args
 
@@ -852,7 +916,7 @@ class App:
             if not downloader.delete():
                 return False
         for converter in self.converters.values():
-            for name in (converter.out, converter.out + ".part"):
+            for name in (converter.out, converter.out + ".part", converter.out + ".use"):
                 if os.path.exists(name):
                     os.remove(name)
             converter.error = ""
@@ -867,6 +931,9 @@ class App:
 
     def ask(self, body, source):
         """Check a request and hand it to the engine."""
+        name = self.active()
+        model_spec = catalog.MODELS[name]
+        talk = TALK[model_spec["talk"]]       # kept until the answer is finished
         tool_list = tools.check(body.get("tools"))
         choice = body.get("tool_choice") or "auto"
         only = None
@@ -894,7 +961,8 @@ class App:
         thinking = settings["thinking"]
         if source == "api":
             thinking = wants_thinking(body, thinking)
-        text = chat.render(body.get("messages"), tool_list, thinking)
+        text = talk.render(body.get("messages"), tool_list, thinking)
+        usual = model_spec["sampling"]        # the maker's, when the request says nothing
         most = settings["context"]
         limit = body.get("max_completion_tokens", body.get("max_tokens"))
         default = MAX_TOKENS * 4 if thinking else MAX_TOKENS     # thoughts count too
@@ -905,32 +973,36 @@ class App:
                 and all(isinstance(t, str) and 0 < len(t) <= 100 for t in stop)):
             raise chat.BadChat("stop must be up to 4 short texts.")
         fields = {"text": text, "max": limit,
-                  "temp": number_of(body.get("temperature"), 0, 2, 1.0, "temperature"),
-                  "top_k": number_of(body.get("top_k"), 0, 1000, 64, "top_k", whole=True),
-                  "top_p": number_of(body.get("top_p"), 0, 1, 0.95, "top_p"), "stop": stop}
+                  "temp": number_of(body.get("temperature"), 0, 2, usual["temperature"], "temperature"),
+                  "top_k": number_of(body.get("top_k"), 0, 1000, usual["top_k"], "top_k", whole=True),
+                  "top_p": number_of(body.get("top_p"), 0, 1, usual["top_p"], "top_p"), "stop": stop}
         if "sme_try" in body:
             fields["try"] = engine_try(body["sme_try"])
         allowed = [t for t in tool_list if only in (None, t["function"]["name"])]
         if form["type"] == "json_schema":
-            fields["choices"] = tools.choices_json(schema)
+            fields["choices"] = talk.tools.choices_json(schema)
         elif allowed and choice != "auto":      # with "auto" the model writes freely
-            fields["choices"] = tools.choices_calls(allowed)
+            fields["choices"] = talk.tools.choices_calls(allowed)
         if thinking and "choices" in fields:
             # A form leaves no room for thoughts. The start stays as with thinking, so
             # that nothing is read again, and the thought is closed at once.
-            fields["text"] += (chat.THOUGHT_END if text.endswith(chat.THOUGHT)
-                               else chat.THOUGHT + chat.THOUGHT_END)
+            fields["text"] += (talk.THOUGHT_END if text.endswith(talk.THOUGHT)
+                               else talk.THOUGHT + talk.THOUGHT_END)
         if self.memory_state == "danger":
             raise engine.Unavailable("Too little memory is free. Try again later.")
         forced = "choices" in fields and form["type"] == "text"
         confirm = ""
         if schema is None:
             confirm = answers.confirmation(body["messages"], self.settings.get()["short_answer"])
-        head = chat.beginning(body["messages"], tool_list, thinking) if tool_list else None
+        head = talk.beginning(body["messages"], tool_list, thinking) if tool_list else None
+        # an engine that cannot go back is told where system text and tools end
+        if not model_spec["back"] and (tool_list or body["messages"][0]["role"] in ("system", "developer")):
+            beginning = head or talk.beginning(body["messages"], tool_list, thinking)
+            fields["mark"] = len(beginning.encode("utf-8", "replace"))
         self.coretest.stop()
-        job = self.engine.submit(fields, source, head)
+        job = self.engine.submit(fields, source, head, **talking(name))
         return Asked(job, limit, fields, allowed, forced, confirm,
-                     fields["text"].endswith(chat.THOUGHT))
+                     fields["text"].endswith(talk.THOUGHT), talk, tool_list)
 
     def _log(self, job, done):
         if job.source == "test":
@@ -943,12 +1015,20 @@ class App:
                  "written": num("n"), "thought": num("think_n"),
                  "read_s": num("read_s"), "write_s": num("write_s"),
                  "draft_n": num("draft_n"), "draft_ok": num("draft_ok")}
+        said = done.get("experts")
+        experts = {k: said[k] for k in ("ram", "loads", "mb", "wait_s")
+                   if type(said.get(k)) in (int, float) and said[k] >= 0} if isinstance(said, dict) else {}
+        if "mb" in experts:
+            entry["card_mb"] = experts["mb"]        # read from the card for this answer
+        if experts:
+            self.debug.line("experts", job.fields["id"], experts)
         m = self.memory_now()
         price = self.answer_cost(cost.seconds_of(entry))
         report("answer", dict(entry, temp_c=pi_info()["temp_c"],
                               room_mb=m["room"] // 10 ** 6, model_mb=m["model_resident"] // 10 ** 6,
                               **({} if price is None else {"cost": price}),
-                              **({"start": job.start} if job.start else {}), **engine_times(done)))
+                              **({"start": job.start} if job.start else {}), **engine_times(done),
+                              **({"experts": experts} if experts else {})))
         with self.log_lock:
             self.log.append(entry)
             self.total = cost.add(self.total, entry)
@@ -1029,12 +1109,72 @@ class App:
     def memory_now(self):
         total, available = meminfo()
         resident = min(self.resident()[0], available)
-        room, psi = available - resident, psi_some10()
+        psi = psi_some10()
         reserve = self.settings.get()["reserve_mb"] * 10 ** 6
         pid = self.engine.pid()
-        return {"total": total, "available": available, "model_resident": resident,
-                "engine_own": rss_anon(pid) if pid else 0, "room": room, "reserve": reserve,
+        own = rss_anon(pid) if pid else 0
+        # Experts are the engine's own memory, but it can give them back: count them as room.
+        spec = catalog.MODELS[self.running_model()]["experts"] if pid else None
+        experts = min(self.experts_ram * spec["bytes"], own) if spec else 0
+        return {"total": total, "available": available, "model_resident": resident, "experts": experts,
+                "engine_own": own - experts, "room": available - resident + experts, "reserve": reserve,
                 "psi_some10": psi, "state": self.memory_state}
+
+    # ---- memory for experts ----
+
+    def _experts_said(self, numbers):
+        """What the engine says of its experts; None: it has none."""
+        ram = numbers.get("ram") if isinstance(numbers, dict) else None
+        if numbers is None:
+            self.experts_ram = 0
+        elif type(ram) is int and ram >= 0:
+            self.experts_ram = ram
+
+    def _free_for_experts(self, name):
+        """Bytes left for experts: what is free without the engine, minus the reserve,
+        the prepared file, a full chat and a little to spare."""
+        s, m = self.settings.get(), catalog.MODELS[name]
+        pid = self.engine.pid()
+        try:
+            size = os.path.getsize(self.converters[name].out)
+        except OSError:
+            size = m["ram"]
+        return (meminfo()[1] + (rss_anon(pid) if pid else 0) - s["reserve_mb"] * 10 ** 6 - size
+                - m["chat_ram"][0] - s["context"] * m["chat_ram"][1] - memory.SPARE)
+
+    def _expert_ceiling(self, name):
+        return memory.experts_room(self._free_for_experts(name), self.settings.get()["expert_mb"],
+                                   *expert_limits(name))
+
+    def expert_room(self, args):
+        """MB for the experts of the engine started with args, or None without experts."""
+        name = next((n for n in catalog.MODELS if args[2] == self.converters[n].out), None)
+        if not name or not catalog.MODELS[name]["experts"]:
+            return None
+        s = self.settings.get()
+        key = (name, s["context"], s["expert_mb"], s["reserve_mb"])
+        with self.room_lock:
+            if key != self.room.key:        # another model or other settings
+                self.room.start(key, self._expert_ceiling(name))
+            return self.room.mb
+
+    def _watch_experts(self):
+        args = self.engine.args
+        if not self.engine.pid() or not args or self.expert_room(args) is None:
+            return
+        name = self.running_model()
+        available = meminfo()[1]
+        if not available:
+            return
+        ceiling = self._expert_ceiling(name)
+        with self.room_lock:
+            before = self.room.mb
+            mb = self.room.tick(time.monotonic(), available - min(self.resident()[0], available),
+                                self.settings.get()["reserve_mb"] * 10 ** 6, ceiling,
+                                expert_limits(name)[0], grow=not self.engine.quiet)
+        if mb < before:
+            self.experts_ram = min(self.experts_ram, mb * 10 ** 6 // catalog.MODELS[name]["experts"]["bytes"])
+        self.engine.update_room()
 
     def tick(self):
         """One look at the model files and at memory."""
@@ -1053,6 +1193,7 @@ class App:
         if self._list_stamp and stamp and stamp[0] == self._list_stamp[0] and stamp != self._list_stamp:
             self.engine.restart()       # the list was changed on disk
         self._list_stamp = stamp
+        self._watch_experts()           # first: experts are given back before anything else
         m = self.memory_now()
         before = self.memory_state
         status = self.engine.status()["state"]
@@ -1074,7 +1215,11 @@ class App:
             self.engine.send("preload")
 
     def _fits(self, m):
-        """True if the whole model in RAM would still leave the reserve free."""
+        """True if the whole model in RAM would still leave the reserve free; for a
+        model with experts, if its least amount of them would."""
+        name = self.active()
+        if catalog.MODELS[name]["experts"]:
+            return self._free_for_experts(name) >= expert_limits(name)[0] * 10 ** 6
         try:
             size = os.path.getsize(self.converter.out)
         except OSError:
@@ -1084,7 +1229,7 @@ class App:
     def sample(self):
         m = self.memory_now()
         self.history.append({"t": int(time.time()), "room": m["room"],
-                             "model_resident": m["model_resident"], "temp_c": pi_info()["temp_c"]})
+                             "model_resident": m["model_resident"] + m["experts"], "temp_c": pi_info()["temp_c"]})
 
     def watch(self):
         def loop():
@@ -1120,6 +1265,7 @@ class App:
                                  "ready": models["all"][wanted]["ready"]}
         with self.log_lock:
             money = cost.summary(base["settings"], self.log, self.total, models["active"])
+        base["experts"] = self.experts_status(models["active"])
         base.update({"cost": money, "api_host": socket.gethostname(), "pi": pi_info(), "memory": self.memory_now(), "engine": status,
                      "model": model_info, "models": models, "layers": self.resident()[1], "tests": self.tests.status(),
                      "cores": self.coretest.status(), "debug": self.debug.status(),
@@ -1127,6 +1273,17 @@ class App:
                      "toollist": self.keeper.status(),
                      "wordlists": self.wordlists.status()})
         return base
+
+    def experts_status(self, name):
+        """The dashboard's line about experts, or None for a model without them."""
+        spec = catalog.MODELS[name]["experts"]
+        if not spec:
+            return None
+        ram = min(self.experts_ram, spec["count"]) if self.engine.pid() else 0
+        with self.log_lock:
+            last = cost.of_model(self.log, name)[-1:]
+        return {"ram_mb": ram * spec["bytes"] // 10 ** 6, "percent": round(100 * ram / spec["count"]),
+                "last_mb": last[0].get("card_mb") if last else None}
 
     def set_debug(self, value):
         if type(value) is not bool:
@@ -1154,17 +1311,30 @@ class Demo:
         history = [{"t": now - (119 - i) * HISTORY_STEP, "room": int(2.2e9 + 3e8 * ((i // 20) % 2)),
                     "model_resident": 14 * 10 ** 8, "temp_c": 52.0 + (i % 17) / 3} for i in range(120)]
         room = history[-1]["room"]
-        files = catalog.files(catalog.DEFAULT)
-        steps = catalog.MODELS[catalog.DEFAULT]["layers"]
-        requests = [{"t": now - 60 * i, "from": "chat" if i % 2 else "api", "model": catalog.DEFAULT, "read": 120 + 7 * i, "cached": 300,
-                     "written": 40 + 11 * i, "thought": 25 * i if settings["thinking"] else 0, "read_s": 1.5, "write_s": 4.0 + i, "draft_n": 30, "draft_ok": 18}
+        name = settings["model"]
+        files = catalog.files(name)
+        steps = catalog.MODELS[name]["layers"]
+        parts = catalog.MODELS[name]["experts"]
+        experts = 2200 * 10 ** 6 if parts else 0
+        ram = catalog.MODELS[name]["ram"] if parts else 14 * 10 ** 8
+        for point in history:
+            point["model_resident"] = ram + experts
+            point["room"] += experts
+        room = history[-1]["room"]
+        requests = [{"t": now - 60 * i, "from": "chat" if i % 2 else "api", "model": name, "read": 120 + 7 * i, "cached": 300,
+                     "written": 40 + 11 * i, "thought": 25 * i if settings["thinking"] else 0, "read_s": 1.5, "write_s": 4.0 + i, "draft_n": 30 if catalog.MODELS[name]["helper"] else 0, "draft_ok": 18}
                     for i in range(1, 5)]
+        if parts:
+            for r in requests:
+                r["card_mb"] = 40 + 9 * (r["t"] % 7)
         total = {"read_s": 2900, "write_s": 9800, "words": 512000, "answers": 640, "since": now - 30 * 86400}
         return {"settings": settings, "cost": cost.summary(settings, requests, total),
                 "pi": {"model": "Raspberry Pi 5 (demo)", "cores": 4, "temp_c": history[-1]["temp_c"],
                        "mhz": 2400, "load": 0.8, "throttled": 0},
-                "memory": {"total": self.TOTAL, "available": room + 14 * 10 ** 8,
-                           "model_resident": 14 * 10 ** 8, "engine_own": 2 * 10 ** 8, "room": room,
+                "experts": {"ram_mb": experts // 10 ** 6, "percent": round(100 * experts / parts["bytes"]
+                            / parts["count"]), "last_mb": requests[0]["card_mb"]} if parts else None,
+                "memory": {"total": self.TOTAL, "available": room + ram - experts,
+                           "model_resident": ram, "experts": experts, "engine_own": 2 * 10 ** 8, "room": room,
                            "reserve": 7 * 10 ** 8, "psi_some10": 0.4, "state": "working"},
                 "engine": {"state": "ready", "error": "", "waiting": 0},
                 "model": {"files": [{"name": f[1], "size": f[2], "have": f[2]} for f in files],
@@ -1173,7 +1343,7 @@ class Demo:
                                        "speed": 0, "eta_s": None, "error": ""},
                           "convert": {"running": False, "error": "", "ready": True}},
                 "models": demo_models(settings),
-                "layers": [1.0] * 25 + [0.5] * 4 + [0.0] * (steps - 29),
+                "layers": [1.0] * (steps * 5 // 7) + [0.5] * 4 + [0.0] * (steps - steps * 5 // 7 - 4),
                 "history": history, "requests": requests,
                 "debug": {"on": False, "left_s": 0},
                 "cores": {"running": False, "progress": "", "problem": "", "result": coretest.summary(
@@ -1190,14 +1360,17 @@ class Demo:
 
 
 def demo_models(settings):
-    out = {"wanted": catalog.DEFAULT, "active": catalog.DEFAULT, "default": catalog.DEFAULT,
+    out = {"wanted": settings["model"], "active": settings["model"], "default": catalog.DEFAULT,
            "free": 41 * 10 ** 9, "problem": "", "all": {}}
     for name, m in catalog.MODELS.items():
-        size, here = m["size"] + m["helper"][2], name == catalog.DEFAULT
+        size = m["size"] + (m["helper"][2] if m["helper"] else 0)
+        here = name == settings["model"]
         out["all"][name] = {"name": m["name"], "download": size, "card": size + m["prepared_size"],
                             "ram": m["ram"], "contexts": catalog.contexts(name), "note": m["note"],
                             "warnings": memory_warnings(name, settings["context"], Demo.TOTAL,
-                                                        settings["reserve_mb"] * 10 ** 6),
+                                                        settings["reserve_mb"] * 10 ** 6,
+                                                        settings["expert_mb"]),
+                            "experts": bool(m["experts"]),
                             "ready": here, "downloaded": here,
                             "missing": 0 if here else m["size"], "short": 0,
                             "on_card": m["size"] + m["prepared_size"] if here else 0,

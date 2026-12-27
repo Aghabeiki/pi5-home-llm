@@ -43,13 +43,14 @@
   <section id="ha" hidden>
     <h2>Home Assistant Assist</h2>
     <p>Address of the API inside Home Assistant: <code id="api-url"></code></p>
-    <p class="note">Model name gemma-4-e2b, whichever model is in use; no key. Not tested with a real Home Assistant yet.</p>
+    <p class="note">Model name: <code id="api-model"></code>, the model in use. No key. Not tested with a real Home Assistant yet.</p>
   </section>
 
   <section>
     <h2>Memory</h2>
     <div id="bar" class="bar" role="img" aria-label="Memory use"></div>
     <ul id="legend" class="legend"></ul>
+    <p id="experts" class="note" hidden></p>
   </section>
 
   <section>
@@ -112,6 +113,7 @@
     <p class="note">The words the model may write. Not needed for speed: the engine picks the
       likely words with a small sketch first. A list only keeps the model from writing letters of
       other writing systems. Its effect on the answers is not checked, so “All words” is the safe choice.</p>
+    <p id="x-words" class="note" hidden>Lists are for the Gemma models. The chosen model does not use them.</p>
     <form id="use-list">
       <label>List in use<select name="word_list"></select></label>
       <button type="submit">Use</button>
@@ -168,6 +170,10 @@
       <label>Memory left free (MB, 300–3000)<input name="reserve_mb" type="number" min="300" max="3000" required></label>
       <label>Cores for reading<select name="read_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
       <label>Cores for writing<select name="write_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
+      <div id="x-mem" hidden>
+        <label>Memory for the model (MB, 0–7000, 0 = automatic)<input name="expert_mb" type="number" min="0" max="7000" required></label>
+        <p class="note">For the parts it keeps in memory. More = faster, less = more room for other apps.</p>
+      </div>
       <label>Longest chat (context window, in words)<select name="context"></select></label>
       <p id="c-warn" class="error" hidden></p>
       <p class="note">Question, chat so far and answer together. The list ends at what the model can take. The memory is for a full chat. Reading a long text takes time: about a minute for 8,000 words.</p>

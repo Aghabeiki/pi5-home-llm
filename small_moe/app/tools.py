@@ -414,7 +414,7 @@ def _parse(s, i, escaped, depth=0):
     return word, m.end()
 
 
-def parse_calls(text, names, escaped=False):
+def parse_calls(text, names, escaped=False, tool_list=None):
     """(plain text, [(name, arguments)]). What cannot be read stays text. names None: any name."""
     plain, calls, i = [], [], 0
     while True:

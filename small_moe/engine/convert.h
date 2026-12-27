@@ -46,6 +46,8 @@ void w_helper(Out *o, const Gguf *a, const SmeHead *h, int test);
 // the sketch of the output list; row_of gives row w of the list as floats
 typedef void (*row_fn)(void *from, int w, float *x);
 void w_sketch(Out *o, int width, int n, row_fn row_of, void *from);
+// basis: 32 x width f16, the main directions of the model's final states
+void w_sketch_basis(Out *o, int width, int n, const uint8_t *basis, row_fn row_of, void *from);
 void w_end(Out *o, SmeHead *h, const char *tok_from, int test);
 
 int sme_convert_phone(const char *source, const char *helper, const char *out);

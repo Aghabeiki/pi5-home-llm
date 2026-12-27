@@ -287,10 +287,10 @@ class ServerTest(unittest.TestCase):
         for key in ("version", "demo", "engine", "pi", "memory", "model", "layers", "tests",
                     "settings", "history", "requests", "wordlists"):
             self.assertIn(key, s)
-        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.4.0", None, []))
+        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.5.0", None, []))
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
-                                         "context": 8192, "word_list": "all",
+                                         "expert_mb": 0, "context": 8192, "word_list": "all",
                                          "keep_tool_list": True, "debug_log": False, "short_answer": "Done.",
                                          "power_price": 0, "power_watts": 5, "device_price": 0,
                                          "device_years": 5, "currency": "€", "model": "gemma-4-e2b",
@@ -2140,9 +2140,15 @@ class ModelsTest(EngineBase):
         self.assertIsNone(self.app.coretest.result)
         self.assertEqual((stamp[-1], self.app._stamp()[-1]), (D, MOBILE))
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(self.ask("hi")[0], 200)
+            status, answer = self.ask("hi", model=D)        # a program with the old name still works
+            self.assertEqual((status, json.loads(answer)["model"]), (200, MOBILE))
             self.wait(lambda: len(self.app.log) == 2 and not self.app.engine.busy)
         self.assertEqual([e["model"] for e in self.app.log], [D, MOBILE])
+        port = self.server(server.Api)                      # the list names the model in use
+        listed = json.loads(self.request(port, "/v1/models", None)[1])["data"]
+        self.assertEqual([(x["id"], x["name"]) for x in listed], [(MOBILE, catalog.MODELS[MOBILE]["name"])])
+        self.assertEqual(json.loads(self.request(port, "/v1/models/" + MOBILE, None)[1]), listed[0])
+        self.assertEqual(self.request(port, "/v1/models/" + D, None)[0], 404)
         line = [c.args[0] for c in printed.call_args_list if str(c.args[0]).startswith("answer ")][0]
         self.assertEqual(json.loads(line[7:])["model"], MOBILE)
         self.assertEqual(debuglog.numbers_only(self.app.debug_start())[0]["model"], MOBILE)
@@ -2280,7 +2286,8 @@ class ModelsTest(EngineBase):
         with mock.patch.dict(catalog.MODELS, {"third": third}):
             app = state.App(self.dir, sme=FAKE, files={D: self.files, "third": (
                 ("e/f", "third.safetensors", len(PHONE), "model.safetensors"), self.files[1])})
-            self.assertEqual(list(app.models_status()["all"]), [D, MOBILE, E4B, "third"])
+            self.assertEqual(list(app.models_status()["all"]), list(catalog.MODELS))
+            self.assertEqual(list(catalog.MODELS)[-1], "third")
             with open(os.path.join(app.folder, "third.safetensors"), "wb") as f:
                 f.write(PHONE)
             self.assertEqual(app.models_status()["all"]["third"]["on_card"], len(PHONE))
@@ -2411,6 +2418,301 @@ class ModelsTest(EngineBase):
             again = wordlists.Wordlists(words.folder, words.gguf, vocabulary=words.vocabulary)
             self.assertEqual(again.status()["scripts"], found["scripts"])
             self.assertEqual(read.call_count, 1)
+
+
+LING = "ling-3-tiny"
+LING_GGUF = catalog.MODELS[LING]["stored"]
+EXPERT = catalog.MODELS[LING]["experts"]["bytes"]
+
+
+class LingUnitTest(unittest.TestCase):
+    def test_catalog(self):
+        m = catalog.MODELS[LING]
+        self.assertEqual(catalog.files(LING), (("bartowski/Ling-3.0-tiny-GGUF", LING_GGUF, 4623917248, LING_GGUF),))
+        self.assertEqual((m["prepared"], m["context"], m["chat_ram"], m["layers"], m["back"], m["licence"]),
+                         ("ling-3-tiny.sme", 131072, (90 * MB, 3600), 24, 0, "MIT"))
+        self.assertEqual(m["experts"], {"bytes": 1327104, "count": 2944, "least": 64})
+        self.assertEqual(m["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+        for other in (D, MOBILE, E4B):
+            entry = catalog.MODELS[other]
+            self.assertEqual((entry["talk"], entry["experts"], entry["back"]), ("chat", None, 2048))
+            self.assertEqual(entry["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
+        self.assertEqual(state.talking(D)["end_words"], engine.END_WORDS)
+        self.assertEqual(state.talking(LING), {"talk": "chat_ling", "end_words": ()})
+
+    def test_magic_and_head_match_moe_h(self):
+        with open(os.path.join(HERE, "..", "small_moe", "engine", "moe.h")) as f:
+            header = f.read()
+        self.assertIn('"%s"' % model.MOE_MAGIC.rstrip(b"\0").decode(), header)
+        head = header[header.index("typedef struct {"):header.index("} MoeHead;")]
+        head = head[:head.index("uint64_t exp_off")]
+        count = {"uint32_t": 0, "float": 0, "uint64_t": 0}
+        for line in head.splitlines():
+            line = line.split("//")[0].strip()
+            kind = line.split(" ")[0]
+            if kind in count:
+                count[kind] += len(line[len(kind):].strip(" ;").split(","))
+        self.assertEqual((count["uint32_t"], count["float"], count["uint64_t"]), (22, 4, 6))
+        self.assertEqual(model.MOE_HEAD.size, 8 + 22 * 4 + 4 * 4 + 6 * 8)
+
+    def test_amount_of_memory_for_experts(self):
+        least, most = state.expert_limits(LING)
+        room = lambda free, limit=0: memory.experts_room(free, limit, least, most)
+        self.assertEqual(room(-GB), 100)            # 64 experts, in whole steps
+        self.assertEqual(room(2 * GB + 49 * MB), 2000)
+        self.assertEqual(room(9 * GB), 3950)        # all of them
+        self.assertEqual(room(9 * GB, 1234), 1234)  # a fixed number, also when less would be free
+        self.assertEqual(room(0, 7000), 3950)
+
+    def test_less_at_once_more_only_after_a_calm_minute(self):
+        r, reserve = memory.ExpertRoom(), 700 * MB
+        r.start("k", 2000)
+        tick = lambda now, free, ceiling=3000: r.tick(now, free, reserve, ceiling, 85)
+        self.assertEqual(tick(0, 800 * MB), 2000)
+        self.assertEqual(tick(1, 500 * MB), 1700)       # 200 missing and 100 more
+        self.assertEqual(tick(3, 500 * MB), 1700)       # the engine gets time to act
+        self.assertEqual(tick(8, 600 * MB), 1500)
+        self.assertEqual(tick(10, 1200 * MB), 1500)     # plenty, but not for long
+        self.assertEqual(tick(50, 900 * MB), 1500)      # not plenty: the minute starts again
+        self.assertEqual(tick(60, 1200 * MB), 1500)
+        self.assertEqual(tick(119, 1200 * MB), 1500)
+        self.assertEqual(tick(120, 1200 * MB), 1850)    # up to 150 above the reserve
+        self.assertEqual(tick(121, 1200 * MB), 1850)
+        self.assertEqual(tick(200, 3 * GB, 1900), 1900)  # never above the ceiling
+        self.assertEqual(tick(300, 3 * GB, 1900), 1900)
+        self.assertEqual(tick(400, -5 * GB), 100)       # never under the least
+        self.assertEqual(r.tick(500, 3 * GB, reserve, 3000, 85, grow=False), 100)
+        self.assertEqual(r.tick(600, 3 * GB, reserve, 3000, 85, grow=False), 100)
+
+    def test_will_it_fit(self):
+        m = catalog.MODELS[LING]
+        base = m["ram"] + m["chat_ram"][0] + 8192 * m["chat_ram"][1] + 700 * MB
+        warn = lambda space, limit=0: state.memory_warnings(LING, 8192, space, 700 * MB, limit).get(8192, "")
+        self.assertEqual(warn(base + 2100 * MB), "")
+        self.assertIn("This will be slow on this Pi", warn(base + 1900 * MB))
+        self.assertIn("This will be slow on this Pi", warn(base + 100 * MB))
+        self.assertIn("does not fit", warn(base + 50 * MB))
+        self.assertIn("set to 500 MB", warn(base + 3 * GB, 500))
+        self.assertEqual(warn(base + 3 * GB, 2500), "")
+        self.assertEqual(warn(0), "")
+
+    def test_saved_beginning_only_as_a_whole(self):
+        self.assertEqual(keeper.reusable("abcd", 400, "abcdef", 0), (400, 400))
+        self.assertEqual(keeper.reusable("abcd", 400, "abcx", 0), (0, 300))
+        self.assertEqual(keeper.reusable("abcd", 400, "abcx"), (300, 300))     # Gemma goes back
+
+    def test_thoughts_and_calls_of_ling(self):
+        tool = {"type": "function", "function": {"name": "light", "parameters": {
+            "type": "object", "properties": {"name": {"type": "string"}, "level": {"type": "integer"}}}}}
+        text = ("<think>hm</think>Sure.<tool_call>light\n<arg_key>name</arg_key>\n<arg_value>5</arg_value>\n"
+                "<arg_key>level</arg_key>\n<arg_value>30</arg_value>\n</tool_call>")
+        for step in (1, 3, len(text)):
+            calls = server.Calls({"light"}, talk=state.chat_ling, tool_list=[tool])
+            shown = "".join(calls.feed(text[i:i + step]) for i in range(0, len(text), step))
+            rest, made = calls.end()
+            self.assertEqual((shown + rest, calls.thought()), ("Sure.", "hm"))
+            self.assertEqual(made[0]["function"]["name"], "light")
+            # "5" is a string for this tool, 30 a number
+            self.assertEqual(json.loads(made[0]["function"]["arguments"]), {"name": "5", "level": 30})
+
+
+class LingTest(EngineBase):
+    """The app with the model that has experts, on the fake engine."""
+
+    def setUp(self):
+        self.free = 4 * GB
+        self.own = 0
+        patches = (mock.patch.object(state, "meminfo", lambda: (8 * GB, self.free)),
+                   mock.patch.object(state, "rss_anon", lambda pid: self.own),
+                   mock.patch.object(state, "psi_some10", lambda: 0.0))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        super().setUp()
+        with open(os.path.join(self.app.folder, LING_GGUF), "wb") as f:
+            f.write(b"ling" * 100)
+        self.app.settings.set({"model": LING})
+        self.app.tick()
+        self.wait(lambda: not self.app.converters[LING].running)
+        self.wait(lambda: self.app.layers(LING) is not None)
+        self.app.tick()
+        self.wait(lambda: os.path.exists(self.app.converters[LING].out + ".log")
+                  and self.app.engine.status()["state"] == "ready" and self.app.engine.args[2].endswith("ling-3-tiny.sme"))
+
+    def more_files(self):
+        return {LING: (("x/y", LING_GGUF, 400),)}
+
+    def told(self):
+        with open(self.app.converters[LING].out + ".log", encoding="utf-8") as f:
+            return [json.loads(line) for line in f]
+
+    def requests(self):
+        return [x for x in self.told() if "text" in x and "cmd" not in x]
+
+    def rooms(self):
+        return [x["mb"] for x in self.told() if x.get("cmd") == "room"]
+
+    def started_with(self):
+        options = [x for x in self.told() if "args" in x][-1]["args"]
+        return int(options[options.index("-m") + 1])
+
+    def auto(self):
+        size = os.path.getsize(self.app.converters[LING].out)
+        context = self.app.settings.get()["context"]
+        free = self.free + self.own - 700 * MB - size - 90 * MB - context * 3600 - 150 * MB
+        return max(100, min(3950, free // MB // 50 * 50))
+
+    def test_prepared_without_helper_and_started_with_memory(self):
+        with open(self.app.converters[LING].out, "rb") as f:
+            self.assertEqual(f.read(8), b"SMELNG1\0")
+            f.seek(512)
+            self.assertEqual(json.loads(f.read(100).rstrip(b"\0")), [LING_GGUF, "-"])
+        self.assertEqual(len(self.app.layers()), 24)
+        self.assertEqual(self.started_with(), self.auto())
+        self.assertNotIn("-l", self.app.command())
+        self.assertNotIn("-m", self.app.command())      # a new amount does not start it again
+        entry = self.app.models_status()["all"][LING]
+        self.assertEqual((entry["download"], entry["experts"], entry["ready"]), (400, True, True))
+
+    def test_request_text_sampling_and_mark(self):
+        tools_ = [list_tool()]
+        messages = [{"role": "system", "content": "Be brief. ü"}, {"role": "user", "content": "hi"}]
+        status, data = self.ask("", messages=messages, tools=tools_, reasoning_effort="none")
+        self.assertEqual(status, 200, data)
+        sent = self.requests()[-1]
+        head = state.chat_ling.beginning(messages, tools_, False)
+        self.assertEqual(sent["text"], state.chat_ling.render(messages, tools_, False))
+        self.assertEqual(sent["mark"], len(head.encode()))
+        self.assertEqual(sent["text"].encode()[:sent["mark"]].decode(), head)
+        self.assertEqual((sent["temp"], sent["top_p"], sent["top_k"]), (1.0, 0.95, 20))
+        self.assertEqual(self.ask("hi", top_k=5, temperature=0)[0], 200)
+        sent = self.requests()[-1]
+        self.assertEqual((sent["top_k"], sent["temp"], "mark" in sent), (5, 0, False))
+        self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "Hello there سلام")
+
+    def test_tool_call_thought_and_words_with_low_numbers(self):
+        tool_ = {"type": "function", "function": {"name": "light", "parameters": {
+            "type": "object", "properties": {"name": {"type": "string"}, "level": {"type": "integer"}}}}}
+        status, data = self.ask("THINK CALL", tools=[tool_])
+        self.assertEqual(status, 200, data)
+        message = json.loads(data)["choices"][0]["message"]
+        self.assertEqual((message["content"], message["reasoning_content"]), ("Sure.", "Let me see."))
+        self.assertEqual(json.loads(message["tool_calls"][0]["function"]["arguments"]),
+                         {"name": "5", "level": 30})
+
+    def test_forced_call_in_the_models_form(self):
+        status, data = self.ask("hi", tools=[list_tool()], tool_choice="required")
+        self.assertEqual(status, 200, data)
+        sent = self.requests()[-1]
+        self.assertEqual(sent["choices"], state.chat_ling.choices_calls([list_tool()]))
+        self.assertTrue(sent["text"].endswith("<think></think>"))
+
+    def test_experts_in_log_page_and_memory(self):
+        lines = []
+        self.own = 3 * GB
+        with mock.patch.object(state, "report", lambda kind, n: lines.append((kind, n))):
+            self.assertEqual(self.ask("hi")[0], 200)
+            self.wait(lambda: self.app.log and not self.app.engine.busy)
+        said = dict(lines)["answer"]["experts"]
+        count = min(2944, self.started_with() * MB // EXPERT)
+        self.assertEqual(said, {"ram": count, "loads": 3, "mb": 4.0, "wait_s": 0.1})
+        m = self.app.memory_now()
+        self.assertEqual(m["experts"], count * EXPERT)
+        self.assertEqual((m["room"], m["engine_own"]),
+                         (self.free - m["model_resident"] + count * EXPERT, self.own - count * EXPERT))
+        shown = self.app.state()
+        self.assertEqual(shown["experts"], {"ram_mb": count * EXPERT // MB,
+                                            "percent": round(100 * count / 2944), "last_mb": 4.0})
+        self.own = GB                   # never more than the engine's own memory
+        self.assertEqual(self.app.memory_now()["experts"], GB)
+        self.app.engine.send("quiet")
+        self.wait(lambda: self.app.engine.status()["state"] == "quiet")
+        self.wait(lambda: self.app.experts_ram == 0)
+
+    def test_memory_short_then_free_again(self):
+        self.free, self.own = 2 * GB, 3 * GB
+        self.app.settings.set({"expert_mb": 1500})
+        self.app.tick()
+        self.wait(lambda: self.rooms() == [1500])      # while it runs, without a restart
+        self.assertEqual(self.ask("hi")[0], 200)        # now the engine has said what it holds
+        self.free = 510 * MB
+        self.app.tick()
+        self.wait(lambda: self.rooms() == [1500, 1200])
+        # its own experts are room that it can give back: nothing else is short
+        self.assertEqual(self.app.memory_state, "working")
+        self.app.tick()
+        time.sleep(0.5)
+        self.assertEqual(self.rooms(), [1500, 1200])    # not the same number again
+        self.free = 2 * GB
+        self.app.tick()
+        self.app.room.ample -= 61
+        self.app.tick()
+        self.wait(lambda: self.rooms() == [1500, 1200, 1500])   # the fixed number is the most
+        self.assertEqual(len([x for x in self.told() if "args" in x]), 1)
+
+    def test_new_amount_while_it_writes(self):
+        self.free = 2 * GB
+        self.app.settings.set({"expert_mb": 1500})
+        self.app.tick()
+        self.wait(lambda: self.rooms() == [1500])
+        job = self.app.ask({"messages": [{"role": "user", "content": "LONG"}]}, "api").job
+        events = self.app.engine.follow(job)
+        next(events)
+        self.free = 510 * MB
+        self.app.tick()
+        self.wait(lambda: self.rooms() == [1500, 1200])
+        self.assertTrue(self.app.engine.busy)
+        events.close()
+
+    def test_setting(self):
+        self.assertEqual(self.app.settings.get()["expert_mb"], 0)
+        for bad in (-1, 7001, 1.5, "100"):
+            with self.assertRaises(ValueError):
+                self.app.settings.set({"expert_mb": bad})
+        with open(os.path.join(HERE, "..", "small_moe", "config.yaml")) as f:
+            config = f.read()
+        self.assertIn("  expert_mb: 0\n", config)
+        self.assertIn("  expert_mb: int(0,7000)\n", config)
+        with open(os.path.join(HERE, "..", "small_moe", "translations", "en.yaml")) as f:
+            self.assertIn("name: Memory for the model (MB)", f.read())
+        with open(os.path.join(HERE, "..", "small_moe", "app", "static", "index.html")) as f:
+            self.assertIn('name="expert_mb"', f.read())
+
+    def test_saved_beginning_read_with_a_mark(self):
+        self.app.engine.settle = 0.1
+        messages = [{"role": "user", "content": "hi"}]
+        self.assertEqual(self.ask("", messages=messages, tools=[list_tool()])[0], 200)
+        self.wait(lambda: self.app.keeper.note is not None and self.app.keeper.valid())
+        read, save = self.told()[-2:]
+        head = state.chat_ling.beginning(messages, [list_tool()], True)
+        self.assertEqual((read["text"], read["max"], read["mark"], save["cmd"]),
+                         (head, 1, len(head.encode()), "save"))
+        self.assertEqual(self.app.keeper.note["talk"], "chat_ling")
+        # another kind of model is never given this text
+        self.app.settings.set({"model": D})
+        self.app.engine.args = None
+        self.assertIsNone(self.app.keeper.due())
+
+    def test_queued_request_of_another_kind_is_refused(self):
+        job = self.app.engine.submit({"text": "x", "max": 1, "stop": []}, "api")     # written for Gemma
+        self.assertEqual(list(self.app.engine.follow(job)), [("error", "The model was changed. Ask again.")])
+
+    def test_word_lists_and_core_test_and_removal(self):
+        self.assertEqual(self.app.gguf(), os.path.join(self.app.folder, GGUF))
+        talk, more = self.app._test_talk()
+        self.assertEqual((talk, more["talk"]), (state.chat_ling, "chat_ling"))
+        out = self.app.converters[LING].out
+        with open(out + ".use", "wb") as f:
+            f.write(b"used")
+        self.app.settings.set({"model": D})
+        self.app.tick()
+        self.wait(lambda: self.app.engine.args[2].endswith("gemma.sme"))
+        on_card = 400 + os.path.getsize(out) + 4
+        self.assertEqual(self.app.model_bytes_on_card(LING), on_card)
+        self.app.remove_model(LING)
+        for path in (out, out + ".use", os.path.join(self.app.folder, LING_GGUF)):
+            self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(os.path.join(self.app.folder, HELPER)))
 
 
 if __name__ == "__main__":

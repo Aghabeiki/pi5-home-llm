@@ -10,12 +10,20 @@ lists them too.
 HELPER_E2B = ("ggml-org/gemma-4-E2B-it-GGUF", "mtp-gemma-4-E2B-it-Q4_0.gguf", 59235872)
 HELPER_E4B = ("ggml-org/gemma-4-E4B-it-GGUF", "mtp-gemma-4-E4B-it-Q4_0.gguf", 59678240)
 
+GEMMA_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
+
 # Sizes are bytes. The real size and the checksum of a download come from the
 # server; "size" is what is shown before. "prepared_size" is the file made from
 # it on the Pi, "ram" how much of memory it takes when it is read.
 # "context" is the longest chat the model was made for, in words (tokens).
 # "chat_ram" is what the engine needs for it: bytes at once, and for each word.
 # "layers" is the number of steps of the model, "note" helps to choose.
+# "talk" is the module that writes the chat text. "sampling" is what the maker
+# sets when the request says nothing. "back" is how many words the engine can go
+# back from the end of what it holds.
+# "experts": None, or the model has many small parts ("experts") of "bytes" each,
+# of which only the most used stay in memory; at least "least" of them.
+# "helper": None if the model has no helper that guesses words.
 MODELS = {
     "gemma-4-e2b": {
         "name": "Gemma 4 E2B (4-bit)",
@@ -33,6 +41,10 @@ MODELS = {
         "note": "The best start: small, and good with tools when it thinks first.",
         "link": "https://huggingface.co/google/gemma-4-E2B-it-qat-q4_0-gguf",
         "licence": "Apache 2.0",
+        "talk": "chat",
+        "experts": None,
+        "sampling": GEMMA_SAMPLING,
+        "back": 2048,
     },
     "gemma-4-e2b-mobile": {
         "name": "Gemma 4 E2B Mobile (2/4-bit)",
@@ -50,6 +62,10 @@ MODELS = {
         "note": "The smallest.",
         "link": "https://huggingface.co/google/gemma-4-E2B-it-qat-mobile-transformers",
         "licence": "Apache 2.0",
+        "talk": "chat",
+        "experts": None,
+        "sampling": GEMMA_SAMPLING,
+        "back": 2048,
     },
     "gemma-4-e4b": {
         "name": "Gemma 4 E4B (4-bit)",
@@ -67,6 +83,32 @@ MODELS = {
         "note": "A little better than E2B, about half as fast; needs much more memory and room.",
         "link": "https://huggingface.co/google/gemma-4-E4B-it-qat-q4_0-gguf",
         "licence": "Apache 2.0",
+        "talk": "chat",
+        "experts": None,
+        "sampling": GEMMA_SAMPLING,
+        "back": 2048,
+    },
+    "ling-3-tiny": {
+        "name": "Ling 3.0 Tiny (4-bit)",
+        "repo": "bartowski/Ling-3.0-tiny-GGUF",
+        "file": "Ling-3.0-tiny-Q4_0.gguf",
+        "stored": "Ling-3.0-tiny-Q4_0.gguf",            # the experts are read from it
+        "prepared": "ling-3-tiny.sme",
+        "size": 4623917248,
+        "prepared_size": 7 * 10 ** 8,
+        "ram": 7 * 10 ** 8,                             # without the experts
+        "context": 131072,
+        "chat_ram": (90 * 10 ** 6, 3600),
+        "helper": None,
+        "layers": 24,
+        "note": "Good with tools without thinking (turn Thinking off for speed). Needs 3 GB of memory "
+                "or more, less is slower; it reads parts from the card while it works.",
+        "link": "https://huggingface.co/inclusionAI/Ling-3.0-tiny",
+        "licence": "MIT",
+        "talk": "chat_ling",
+        "experts": {"bytes": 1327104, "count": 2944, "least": 64},
+        "sampling": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        "back": 0,
     },
 }
 DEFAULT = "gemma-4-e2b"
@@ -78,7 +120,7 @@ CONTEXTS = (2048, 4096, 8192, 16384, 32768, 65536, 131072)
 def files(name):
     """What has to be downloaded for a model: (repository, stored name, size, name on the server)."""
     m = MODELS[name]
-    return ((m["repo"], m["stored"], m["size"], m["file"]), m["helper"])
+    return ((m["repo"], m["stored"], m["size"], m["file"]),) + ((m["helper"],) if m["helper"] else ())
 
 
 def spare(name):

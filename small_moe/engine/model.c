@@ -18,6 +18,7 @@
 
 #include "kernels.h"
 #include "model.h"
+#include "moe.h"
 #include "pool.h"
 
 #ifndef MADV_PAGEOUT
@@ -100,6 +101,7 @@ struct Ctx {
     int top;                    // most words since the last drop: what the memory holds
     int *words;
     Kv kv[MAX_LAYER];
+    MoeCtx *moe;                // with experts: made when first needed
 };
 
 struct Model {
@@ -155,6 +157,13 @@ struct Model {
     int debug, phase;
     ModelStats st;              // st.busy is filled from busy when asked
     struct { _Alignas(64) double s; } busy[MODEL_LAYERS];   // a cache line per thread
+    // the model with experts (NULL: Gemma)
+    Moe *moe;
+    ExpertStats got;                // counts not yet taken with model_experts
+    double got_bytes;           // the same for model_stats
+    long room_mb;               // -1: all
+    int quiet, warming, ram_before;
+    double saved_at;            // of the use file
 };
 
 static void *xmalloc(size_t n)
@@ -865,6 +874,12 @@ static void kv_room(Kv *kv, int need, int max)
 
 Ctx *ctx_new(Model *m, int max_words)
 {
+    if (m->moe) {
+        Ctx *e = calloc(1, sizeof *e);
+        e->m = m;
+        e->max = max_words;
+        return e;
+    }
     Ctx *c = calloc(1, sizeof *c);
     c->m = m;
     c->max = max_words;
@@ -885,8 +900,15 @@ Ctx *ctx_new(Model *m, int max_words)
     return c;
 }
 
-int ctx_len(const Ctx *c) { return c->len; }
-const int *ctx_words(const Ctx *c) { return c->words; }
+static int moe_len(const Ctx *c);
+static MoeCtx *moe_chat(Ctx *c);
+int ctx_len(const Ctx *c) { return c->m->moe ? moe_len(c) : c->len; }
+const int *ctx_words(const Ctx *c)
+{
+    if (c->m->moe)
+        return c->moe ? moe_ctx_words(c->moe) : NULL;
+    return c->words;
+}
 
 static int oldest(const Ctx *c) { return c->hi - RING > c->lo ? c->hi - RING : c->lo; }
 
@@ -894,6 +916,8 @@ int ctx_top(const Ctx *c) { return c->top; }
 
 int ctx_keeps(const Ctx *c, int n)
 {
+    if (c->m->moe)
+        return c->moe ? moe_ctx_keeps(c->moe, n) : 0;
     if (n > c->len)
         n = c->len;
     int need = n - (int)c->m->h->window + 1;
@@ -904,6 +928,8 @@ int ctx_keeps(const Ctx *c, int n)
 
 int ctx_rewind(Ctx *c, int n)
 {
+    if (c->m->moe)
+        return c->moe ? moe_ctx_rewind(c->moe, n) : 0;
     n = ctx_keeps(c, n);
     if (!n)
         c->len = c->hi = c->lo = 0;
@@ -914,6 +940,15 @@ int ctx_rewind(Ctx *c, int n)
 
 void ctx_drop(Ctx *c)
 {
+    if (c->m->moe) {
+        if (c->moe) {
+            moe_ctx_drop(c->moe);
+            free(c->moe);
+            c->moe = NULL;
+        }
+        c->top = 0;
+        return;
+    }
     for (int l = 0; l < c->m->n_own; l++) {
         Kv *kv = &c->kv[l];
         for (int h = 0; h < kv->heads; h++) {
@@ -929,15 +964,23 @@ void ctx_drop(Ctx *c)
 }
 
 // ---- one pass ----
-void model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *h)
+int model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *h)
 {
+    if (c->m->moe) {
+        c->m->quiet = 0;
+        if (moe_forward(moe_chat(c), words, nw, want, h))
+            return 1;
+        if (moe_len(c) > c->top)
+            c->top = moe_len(c);
+        return 0;
+    }
     Model *m = c->m;
     int width = m->width, pos0 = c->len, window = (int)m->h->window;
     int all = m->n_layer * m->n_ple;
     static Rope rope[BATCH];
     int lo_s[BATCH], lo_f[BATCH], hi[BATCH];
     if (nw <= 0 || nw > BATCH || pos0 + nw > c->max + BATCH)
-        return;
+        return 0;
     for (int l = 0; l < m->n_own; l++)
         kv_room(&c->kv[l], pos0 + nw, c->max);
     embed(m, words, nw, m->x);
@@ -1006,6 +1049,7 @@ void model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float 
         c->hi = c->len;
     if (c->len > c->top)
         c->top = c->len;
+    return 0;
 }
 
 // ---- output list ----
@@ -1121,6 +1165,13 @@ static void sketch_item(void *arg, int item, int worker)
 
 void model_pass(Model *m, const float *h, int nh, int full)
 {
+    if (m->moe) {
+        m->ph = h;
+        m->nh = nh;
+        m->full = full;
+        m->have = 0;                    // state + 1 whose scores are computed
+        return;
+    }
     m->ph = h;
     m->nh = nh < STATES ? nh : STATES;
     m->full = full;
@@ -1187,6 +1238,10 @@ static void exact(Model *m, int t, const int *id, int n, float *score)
 
 void model_exact(Model *m, int t, const int *id, int n, float *score)
 {
+    if (m->moe) {
+        moe_score_words(m->moe, m->ph + (size_t)t * m->width, id, n, score);
+        return;
+    }
     double since = clock_s();
     exact(m, t, id, n, score);
     spent(m, PART_EXACT, since);
@@ -1225,8 +1280,13 @@ static void pick_best(Model *m, int t, const uint8_t *allow, Words *w)
     exact(m, t, w->id, w->n, w->score);
 }
 
+static void moe_pick(Model *m, int t, const uint8_t *allow, Words *w);
 void model_pick(Model *m, int t, const uint8_t *allow, Words *w)
 {
+    if (m->moe) {
+        moe_pick(m, t, allow, w);
+        return;
+    }
     all_scores(m);
     double since = clock_s();
     pick_best(m, t, allow, w);
@@ -1249,20 +1309,51 @@ static void ahead_item(void *arg, int item, int worker)
     }
 }
 
-static int draft(Ctx *c, int last, const float *h_prev, int n, int *guess);
+static int draft(Ctx *c, int last, const float *h_prev, int n, int *guess,
+                 int (*more)(void *, int, float), void *arg);
 
-int model_draft(Ctx *c, int last, const float *h_prev, int n, int *guess)
+int model_draft(Ctx *c, int last, const float *h_prev, int n, int *guess,
+                int (*more)(void *arg, int i, float sure), void *arg)
 {
     Model *m = c->m;
+    if (m->moe)
+        return 0;
     double since = clock_s();
     m->in_helper = 1;
-    int made = draft(c, last, h_prev, n, guess);
+    int made = draft(c, last, h_prev, n, guess, more, arg);
     m->in_helper = 0;
     spent(m, PART_HELPER, since);
     return made;
 }
 
-static int draft(Ctx *c, int last, const float *h_prev, int n, int *guess)
+// The best word of the helper's list. sure: its chance among the best ones.
+static int best_guess(const Model *m, float *sure)
+{
+    enum { N = 8 };
+    float v[N];
+    int at = 0;
+    for (int i = 0; i < N; i++)
+        v[i] = -INFINITY;
+    for (int i = 0; i < m->vocab; i++) {
+        float x = m->scores[i];
+        if (!(x > v[N - 1]) || (m->listed && !m->listed[i]))
+            continue;
+        int j = N - 1;
+        for (; j > 0 && v[j - 1] < x; j--)
+            v[j] = v[j - 1];
+        v[j] = x;
+        if (!j)
+            at = i;
+    }
+    float sum = 0;
+    for (int i = 0; i < N; i++)
+        sum += expf(v[i] - v[0]);
+    *sure = 1 / sum;
+    return at;
+}
+
+static int draft(Ctx *c, int last, const float *h_prev, int n, int *guess,
+                 int (*more)(void *, int, float), void *arg)
 {
     Model *m = c->m;
     int width = m->width, aw = m->a_width, pos = c->len;
@@ -1299,12 +1390,11 @@ static int draft(Ctx *c, int last, const float *h_prev, int n, int *guess)
             m->st.helper_bytes += bytes;
             m->st.helper_matrix_s += clock_s() - since;
         }
-        int best = -1;
-        for (int i = 0; i < m->vocab; i++)
-            if ((!m->listed || m->listed[i]) && (best < 0 || m->scores[i] > m->scores[best]))
-                best = i;
-        word = best;
+        float sure;
+        word = best_guess(m, &sure);
         guess[made++] = word;
+        if (more && !more(arg, made - 1, sure))
+            break;
         if (made < n) {
             quant(m, &m->a_post, cur, 1, aw);
             mm(m, &m->a_post, 1, h);
@@ -1335,6 +1425,8 @@ static int kv_io(FILE *f, Kv *kv, int from, int n, int write)
 
 int ctx_save(const Ctx *c, const char *file)
 {
+    if (c->m->moe)
+        return c->moe ? moe_ctx_save(c->moe, moe_len(c), file) : -1;
     FILE *f = fopen(file, "wb");
     if (!f)
         return -1;
@@ -1349,6 +1441,13 @@ int ctx_save(const Ctx *c, const char *file)
 
 int ctx_load(Ctx *c, const char *file)
 {
+    if (c->m->moe) {
+        if (moe_ctx_load(moe_chat(c), file))
+            return -1;
+        if (moe_len(c) > c->top)
+            c->top = moe_len(c);
+        return 0;
+    }
     FILE *f = fopen(file, "rb");
     if (!f)
         return -1;
@@ -1372,6 +1471,210 @@ int ctx_load(Ctx *c, const char *file)
     }
     fclose(f);
     return bad ? -1 : 0;
+}
+
+// ---- the model with experts ----
+// moe.c does the work; here are the calls of model.h for it. Its output list
+// gives all words, and there is no helper.
+static int moe_len(const Ctx *c) { return c->moe ? moe_ctx_len(c->moe) : 0; }
+
+static MoeCtx *moe_chat(Ctx *c)
+{
+    if (!c->moe)
+        c->moe = moe_ctx_new(c->m->moe, c->max);
+    return c->moe;
+}
+
+static void moe_count(Model *m)
+{
+    MoeStats s;
+    moe_stats(m->moe, &s);
+    m->got.ram = s.in_ram;
+    m->got.loads += s.loads;
+    m->got.mb += s.bytes / 1e6;
+    m->got.wait_s += s.wait_s;
+    m->got_bytes += s.bytes;
+}
+
+static void moe_pick(Model *m, int t, const uint8_t *allow, Words *w)
+{
+    const uint8_t *only = allow ? allow : m->listed;
+    if (!m->full && moe_sketch_best(m->moe, 0)) {
+        if (!m->have) {                 // all states of the pass at once
+            moe_sketch(m->moe, m->ph, m->nh);
+            m->have = 1;
+        }
+        w->n = moe_sketch_pick(m->moe, t, only, w->id, w->score);
+        return;
+    }
+    if (m->have != t + 1) {
+        moe_scores(m->moe, m->ph + (size_t)t * m->width, m->all);
+        m->have = t + 1;
+    }
+    w->n = 0;
+    for (int i = 0; i < m->vocab; i++)
+        if (!only || only[i]) {
+            w->id[w->n] = i;
+            w->score[w->n++] = m->all[i];
+        }
+}
+
+static void moe_model_stats(Model *m, ModelStats *s)
+{
+    memset(s, 0, sizeof *s);
+    double layers[2][MOE_LAYERS];
+    moe_times(m->moe, NULL, &layers[0][0]);
+    for (int w = 0; w < 2; w++)
+        memcpy(s->layer_s[w], layers[w], sizeof s->layer_s[w]);
+    moe_count(m);
+    s->pread_bytes = (long)m->got_bytes;
+    m->got_bytes = 0;
+}
+
+static void moe_model_info(const Model *m)
+{
+    const MoeHead *h = moe_head(m->moe);
+    printf("layers %u (attention over all words in %d), width %u, words %u\n", h->n_layer,
+           __builtin_popcountll(h->mla_mask), h->width, h->n_vocab);
+    printf("experts: %u of %u per word in %u layers, %.2f MB each, %.2f GB in all\n", h->n_used,
+           h->n_expert, h->n_layer - h->n_dense, 1327104 / 1e6,
+           1327104.0 * h->n_expert * (h->n_layer - h->n_dense) / 1e9);
+    printf("source %s\n", h->gguf);
+}
+
+static Model *moe_model_open(Model *m, const char *path)
+{
+    m->moe = moe_open(path);
+    if (!m->moe)
+        return NULL;
+    m->width = moe_width(m->moe);
+    m->vocab = moe_vocab(m->moe);
+    m->n_layer = moe_head(m->moe)->n_layer;
+    const void *block = moe_tok_block(m->moe);
+    if (block)
+        m->tok = tok_open(block);
+    m->n_listed = m->vocab;
+    m->all = xmalloc((size_t)m->vocab * 4);
+    m->room_mb = -1;
+    return m;
+}
+
+int model_batch(const Model *m) { return m->moe ? LONG_WORDS : BATCH; }
+int model_helper(const Model *m) { return !m->moe; }
+int model_marks(const Model *m) { return m->moe != NULL; }
+
+void model_stop_when(Model *m, int (*fn)(void *arg), void *arg)
+{
+    if (m->moe)
+        moe_stop_when(m->moe, fn, arg);
+}
+
+void model_room(Model *m, long mb)
+{
+    if (!m->moe || mb < 0)
+        return;
+    int more = m->room_mb >= 0 && mb > m->room_mb;
+    m->room_mb = mb;
+    moe_room(m->moe, mb * 1000000);
+    if (more && !m->quiet) {            // fill the new room in the background
+        moe_warm(m->moe);
+        m->warming = 1;
+        m->ram_before = -1;
+    }
+}
+
+void model_loaders(Model *m, int n)
+{
+    if (m->moe)
+        moe_loaders(m->moe, n);
+}
+
+int model_experts(Model *m, ExpertStats *e)
+{
+    if (!m->moe)
+        return 0;
+    moe_count(m);
+    *e = m->got;
+    m->got = (ExpertStats){ .ram = e->ram };
+    return 1;
+}
+
+int model_experts_ram(Model *m)
+{
+    if (!m->moe)
+        return -1;
+    moe_count(m);
+    return m->got.ram;
+}
+
+// Warming has no end to ask for: it is over when the number in RAM stays.
+int model_warming(Model *m)
+{
+    if (!m->warming)
+        return -1;
+    int ram = model_experts_ram(m);
+    if (ram == m->ram_before)
+        m->warming = 0;
+    m->ram_before = ram;
+    return m->warming;
+}
+
+static void use_save(Model *m)
+{
+    moe_use_save(m->moe);
+    m->saved_at = clock_s();
+}
+
+void model_answered(Model *m)
+{
+    if (!m->moe)
+        return;
+    moe_trim(m->moe);
+    if (!m->saved_at || clock_s() - m->saved_at >= 3600)
+        use_save(m);
+}
+
+void model_end(Model *m)
+{
+    if (m->moe)
+        use_save(m);
+}
+
+void ctx_mark(Ctx *c)
+{
+    if (c->moe)
+        moe_ctx_mark(c->moe);
+}
+
+void ctx_mark_begin(Ctx *c, int n)
+{
+    if (c->moe)
+        moe_ctx_mark_begin(c->moe, n);
+}
+
+int ctx_begin(const Ctx *c) { return c->moe ? moe_ctx_begin(c->moe) : 0; }
+
+void ctx_keep_marks(Ctx *c, int n)
+{
+    if (c->moe)
+        moe_ctx_keep_others(c->moe, n);
+}
+
+int ctx_last(const Ctx *c, int n, float *h) { return c->moe && moe_ctx_last(c->moe, n, h); }
+
+int ctx_copy(const Ctx *from, Ctx *to, int n)
+{
+    if (!from->moe || !moe_ctx_copy(from->moe, moe_chat(to), n))
+        return 0;
+    to->top = n;
+    return 1;
+}
+
+int ctx_save_at(const Ctx *c, int n, const char *file)
+{
+    if (c->m->moe)
+        return c->moe ? moe_ctx_save(c->moe, n, file) : -1;
+    return n == c->len ? ctx_save(c, file) : -1;
 }
 
 // ---- opening ----
@@ -1501,6 +1804,8 @@ static Even even_of(const Mat *w, int d, int pairs)
     return e;
 }
 
+static Model *moe_model_open(Model *m, const char *path);
+
 Model *model_open(const char *path)
 {
     Model *m = calloc(1, sizeof *m);
@@ -1509,6 +1814,11 @@ Model *model_open(const char *path)
     if (fd < 0 || fstat(fd, &st) || st.st_size < (off_t)sizeof(SmeHead)) {
         fprintf(stderr, "sme: cannot open %s\n", path);
         return NULL;
+    }
+    char magic[8];
+    if (pread(fd, magic, 8, 0) == 8 && !memcmp(magic, MOE_MAGIC, 8)) {
+        close(fd);
+        return moe_model_open(m, path);
     }
     m->size = st.st_size;
     m->map = mmap(NULL, m->size, PROT_READ, MAP_SHARED, fd, 0);
@@ -1661,9 +1971,18 @@ Model *model_open(const char *path)
 
 const Tok *model_tok(const Model *m) { return m->tok; }
 int model_vocab(const Model *m) { return m->vocab; }
-void model_best(Model *m, int k) { m->best = k < 1 ? 1 : k > m->vocab ? m->vocab : k; }
+void model_best(Model *m, int k)
+{
+    m->best = k < 1 ? 1 : k > m->vocab ? m->vocab : k;
+    if (m->moe)
+        moe_sketch_best(m->moe, m->best);
+}
 void model_caps(Model *m, int all, int ram)
 {
+    if (m->moe) {
+        moe_caps(m->moe, all, ram);
+        return;
+    }
     m->cap_all = all > 0 ? all : NO_LIMIT;
     m->cap_ram = ram > 0 ? ram : NO_LIMIT;
 }
@@ -1678,10 +1997,20 @@ void model_debug(Model *m, int on)
     pool_count(on);
 }
 
-void model_phase(Model *m, int writing) { m->phase = writing; }
+void model_phase(Model *m, int writing)
+{
+    m->phase = writing;
+    if (m->moe)
+        moe_phase(m->moe, writing);
+}
 
+static void moe_model_stats(Model *m, ModelStats *s);
 void model_stats(Model *m, ModelStats *s)
 {
+    if (m->moe) {
+        moe_model_stats(m, s);
+        return;
+    }
     for (int i = 0; i < MODEL_LAYERS; i++) {
         m->st.busy[i] = m->busy[i].s;
         m->busy[i].s = 0;
@@ -1691,11 +2020,13 @@ void model_stats(Model *m, ModelStats *s)
 }
 
 int model_layers(const Model *m) { return m->n_layer; }
-long model_tile_kb(const Model *m) { return m->tile / 1024; }
+long model_tile_kb(const Model *m) { return m->tile / 1024; }    // 0 with experts
 long model_look_ahead(const Model *m) { return m->prefetch; }
 
 long ctx_bytes(const Ctx *c)
 {
+    if (c->m->moe)
+        return c->moe ? moe_ctx_bytes(c->moe) : 0;
     // the word numbers of a chat that was never used take no memory
     long sum = c->top ? (long)c->max * (long)sizeof *c->words : 0;
     for (int l = 0; l < c->m->n_own; l++)
@@ -1705,21 +2036,34 @@ long ctx_bytes(const Ctx *c)
 
 void model_parts(Model *m, double *sec)
 {
+    if (m->moe) {
+        moe_times(m->moe, sec, NULL);
+        return;
+    }
     memcpy(sec, m->sec, sizeof m->sec);
     memset(m->sec, 0, sizeof m->sec);
 }
 
 void model_ram_work(Model *m, double *sec, double *bytes)
 {
+    if (m->moe) {
+        moe_ram_work(m->moe, sec, bytes);
+        return;
+    }
     *sec = m->ram_sec;
     *bytes = m->ram_bytes;
     m->ram_sec = m->ram_bytes = 0;
 }
 int model_width(const Model *m) { return m->width; }
-float model_softcap(const Model *m) { return m->h->softcap; }
+float model_softcap(const Model *m) { return m->moe ? 0 : m->h->softcap; }
 
 int model_list(Model *m, const char *file)
 {
+    if (m->moe) {
+        if (file)
+            fprintf(stderr, "sme: word lists are not for this model; all words are used\n");
+        return 0;
+    }
     uint8_t *use = NULL;
     int n = m->vocab;
     if (file) {
@@ -1757,12 +2101,26 @@ int model_list(Model *m, const char *file)
 
 void model_quiet(Model *m)
 {
+    if (m->moe) {
+        moe_quiet(m->moe);
+        m->saved_at = clock_s();
+        m->quiet = 1;
+        m->warming = 0;
+        return;
+    }
     madvise((void *)m->map, m->size, MADV_PAGEOUT);
     posix_fadvise(m->gguf, 0, 0, POSIX_FADV_DONTNEED);
 }
 
 void model_wake(Model *m)
 {
+    if (m->moe) {
+        moe_wake(m->moe);
+        m->quiet = 0;
+        m->warming = 1;
+        m->ram_before = -1;
+        return;
+    }
     madvise((void *)m->map, m->size, MADV_WILLNEED);
     volatile uint8_t sink = 0;
     for (size_t i = 0; i < m->size; i += 4096)
@@ -1771,8 +2129,13 @@ void model_wake(Model *m)
 
 static double mat_mb(const Mat *w) { return mat_bytes(w) / 1e6; }
 
+static void moe_model_info(const Model *m);
 void model_info(const Model *m)
 {
+    if (m->moe) {
+        moe_model_info(m);
+        return;
+    }
     double own = 0, shared = 0, helper = 0;
     for (int l = 0; l < m->n_layer; l++) {
         const Layer *y = &m->layer[l];

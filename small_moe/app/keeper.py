@@ -19,7 +19,8 @@ import time
 STATE, NOTE = "toollist.state", "toollist.json"
 SHORT = 900             # letters; a shorter beginning is not worth a file
 GAIN = 300              # words; a load must save at least this many
-REACH = 2000            # words the engine can go back from the end of what it holds (2048 exactly)
+BACK = 2048             # words the engine can go back from the end of what it holds (Gemma)
+SPARE = 48              # of them not counted on: the number of common words is an estimate
 BETWEEN = 1800          # seconds between two writes for different beginnings
 CHANGING = 5            # this many new beginnings in a row: stop writing
 RETRY = 60              # seconds after a failed try
@@ -33,27 +34,31 @@ def _key(text):
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
 
 
-def reusable(saved, words, text):
+def reusable(saved, words, text, back=BACK):
     """(words of `text` the engine need not read after loading `saved`, words in common).
 
     words: how many words `saved` is. The first number is 0 if the engine cannot
-    go back from the end of `saved` to where the two part.
+    go back from the end of `saved` to where the two part. With back 0 the text
+    must start with all of `saved`.
     """
     if not saved or not words:
         return 0, 0
     common = words * len(os.path.commonprefix([saved, text])) // len(saved)
-    return (common if words - common <= REACH else 0), common
+    return (common if words - common <= max(0, back - SPARE) else 0), common
 
 
 class Keeper:
-    def __init__(self, folder, stamp, enabled=lambda: True, memory=lambda: "working", clock=time.time):
-        """stamp(): what the saved memory depends on (model file, engine), or None."""
+    def __init__(self, folder, stamp, enabled=lambda: True, memory=lambda: "working", clock=time.time,
+                 back=lambda: BACK, talk=lambda: "chat"):
+        """stamp(): what the saved memory depends on (model file, engine), or None.
+        back(), talk(): of the model in use, see catalog.py."""
         self.state = os.path.join(folder, STATE)
         self.part = self.state + ".part"
         self.note_file = os.path.join(folder, NOTE)
         self.stamp, self.enabled, self.memory, self.clock = stamp, enabled, memory, clock
         self.lock = threading.Lock()
-        self.candidate = None                   # the beginning of the last request with tools
+        self.back, self.talk = back, talk
+        self.candidate = None                   # (talk, beginning) of the last request with tools
         self.recent = collections.deque(maxlen=8)
         self.new_in_a_row = 0
         self.wait_until = 0.0
@@ -99,7 +104,7 @@ class Keeper:
         if not self.enabled() or self.memory() == "danger" or not self.valid():
             return None
         saved, words = self.note["text"], self.note["words"]
-        return reusable(saved, words, saved if text is None else text)
+        return reusable(saved, words, saved if text is None else text, self.back())
 
     def wanted_load(self, found, same=0):
         """The file to load, or None. found: in_file(); same: words the engine can reuse already."""
@@ -111,7 +116,7 @@ class Keeper:
 
     # ---- saving ----
 
-    def seen(self, beginning):
+    def seen(self, beginning, talk="chat"):
         """A request with this beginning (system text and tools) was answered."""
         if not beginning or len(beginning) < SHORT:
             return
@@ -124,7 +129,7 @@ class Keeper:
             self.new_in_a_row = min(before + 1, CHANGING)
             if before < CHANGING <= self.new_in_a_row:
                 print(CHANGES, flush=True)
-        self.candidate = beginning
+        self.candidate = talk, beginning
 
     def due(self):
         """The beginning that should be read and saved now, or None."""
@@ -138,7 +143,10 @@ class Keeper:
             return None
         note = self.note
         # without a request yet: make an out-of-date file again (new model or engine)
-        text = self.candidate or (note and note["text"])
+        # never a text that another kind of model was given
+        talk, text = self.candidate or (note and (note.get("talk", "chat"), note["text"])) or (None, None)
+        if talk != self.talk():
+            return None
         if not text or self.stamp() is None or _key(text) == self.small:
             return None
         if note:
@@ -171,7 +179,7 @@ class Keeper:
                 _remove(self.note_file)     # never a note beside a file it does not describe
                 os.replace(self.part, self.state)
                 note = {"key": _key(text), "words": words, "bytes": size, "stamp": self.stamp(),
-                        "written": self.clock(), "text": text}
+                        "written": self.clock(), "talk": self.talk(), "text": text}
                 with open(os.open(self.note_file + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600),
                           "w") as f:
                     json.dump(note, f)

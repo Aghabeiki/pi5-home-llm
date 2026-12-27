@@ -383,3 +383,177 @@ void k_n2_rows(int nrows, long stride, const uint8_t *w, const int8_t *a,
         out[r] = total;
     }
 }
+
+// ---- the model with experts --------------------------------------------------
+void k_q8_gemm(int nblk, const uint8_t *w, const float16 *sw, const int8_t *a,
+               const float *sa, int nin, float *out, long prefetch)
+{
+    (void)prefetch;
+    for (int i = 0; i < 4 * nin; i++)
+        out[i] = 0;
+    for (long b = 0; b < nblk; b++) {
+        const int8_t *block = (const int8_t *)w + 128 * b;
+        int8_t row[4][32];
+        for (int g = 0; g < 8; g++)
+            for (int r = 0; r < 4; r++)
+                memcpy(row[r] + 4 * g, block + 16 * g + 4 * r, 4);
+        for (int r = 0; r < 4; r++) {
+            float s = k_f16_to_f32(sw[4 * b + r]);
+            for (int j = 0; j < nin; j++) {
+                int32_t dot = dot_i8(row[r], a + 32 * (b * nin + j), 32);
+                out[4 * j + r] = fmaf((float)dot, s * sa[b * nin + j], out[4 * j + r]);
+            }
+        }
+    }
+}
+
+void k_block_sums(const int8_t *a, const float *sa, int nblk, int nin, float *sum)
+{
+    for (long i = 0; i < (long)nblk * nin; i++) {
+        int32_t s = 0;
+        for (int c = 0; c < 32; c++)
+            s += a[32 * i + c];
+        sum[i] = (float)s * sa[i];
+    }
+}
+
+void k_offsets_add(int nblk, const float16 *off, const float *sum, int nin, float *out)
+{
+    for (long b = 0; b < nblk; b++)
+        for (int r = 0; r < 4; r++) {
+            float o = k_f16_to_f32(off[4 * b + r]);
+            for (int j = 0; j < nin; j++)
+                out[4 * j + r] = fmaf(o, sum[b * nin + j], out[4 * j + r]);
+        }
+}
+
+// the 8 lanes of a dot product, added up
+static inline float lanes(const float *l)
+{
+    return ((l[0] + l[4]) + (l[2] + l[6])) + ((l[1] + l[5]) + (l[3] + l[7]));
+}
+
+static inline float dot_f32(const float *a, const float *b, int n)
+{
+    float l[8] = { 0 };
+    for (int i = 0; i < n; i += 8)
+        for (int j = 0; j < 8; j++)
+            l[j] = fmaf(a[i + j], b[i + j], l[j]);
+    return lanes(l);
+}
+
+void k_f32_rows(int nrows, int cols, const float *w, const float *x, float *y)
+{
+    for (long r = 0; r < nrows; r++)
+        y[r] = dot_f32(w + r * cols, x, cols);
+}
+
+void k_kda_step(float *restrict m, const float *restrict keep, const float *restrict k,
+                const float *restrict v, const float *restrict q, float beta,
+                float scale, float *restrict out)
+{
+    for (int j = 0; j < 128; j++, m += 128) {
+        for (int i = 0; i < 128; i++)
+            m[i] *= keep[i];
+        float d = (v[j] - dot_f32(m, k, 128)) * beta;
+        for (int i = 0; i < 128; i++)
+            m[i] = fmaf(k[i], d, m[i]);
+        out[j] = dot_f32(m, q, 128) * scale;
+    }
+}
+
+// e^x, the same steps in every version: x held to [-87, 88], x = n ln 2 + r with
+// n = rint(x log2 e), a polynomial of degree 5 for e^r (fused steps), times 2^n.
+// Relative error below 4e-7.
+static inline float exp1(float x)
+{
+    x = x > 88.0f ? 88.0f : x < -87.0f ? -87.0f : x;
+    float n = rintf(x * 0x1.715476p+0f);
+    float r = fmaf(-n, 0x1.62e4p-1f, x);
+    r = fmaf(-n, 0x1.7f7d1cp-20f, r);
+    float p = 0x1.10621ep-7f;
+    p = fmaf(p, r, 0x1.572adap-5f);
+    p = fmaf(p, r, 0x1.5557bp-3f);
+    p = fmaf(p, r, 0x1.fffdfap-2f);
+    p = fmaf(p, r, 1.0f);
+    p = fmaf(p, r, 1.0f);
+    uint32_t u;
+    memcpy(&u, &p, 4);
+    u += (uint32_t)(n == n ? (int32_t)n : 0) << 23;
+    memcpy(&p, &u, 4);
+    return p;
+}
+
+void k_exp_mul(float *y, const float *x, float mul, int n)
+{
+    for (int i = 0; i < n; i++)
+        y[i] = exp1(x[i] * mul);
+}
+
+void k_silu_mul(float *y, const float *gate, const float *up, int n)
+{
+    for (int i = 0; i < n; i++)
+        y[i] = gate[i] / (1.0f + exp1(-gate[i])) * up[i];
+}
+
+void k_sigmoid(float *y, const float *x, int n)
+{
+    for (int i = 0; i < n; i++)
+        y[i] = 1.0f / (1.0f + exp1(-x[i]));
+}
+
+void k_conv_silu(float *y, const float *a, const float *b, const float *c,
+                 const float *d, const float *w, int n)
+{
+    for (int i = 0; i < n; i++) {
+        float sum = a[i] * w[4 * i];
+        sum = fmaf(b[i], w[4 * i + 1], sum);
+        sum = fmaf(c[i], w[4 * i + 2], sum);
+        sum = fmaf(d[i], w[4 * i + 3], sum);
+        y[i] = sum / (1.0f + exp1(-sum));
+    }
+}
+
+void k_l2_norm(float *y, const float *x, float eps, int d)
+{
+    float s = 1.0f / sqrtf(dot_f32(x, x, d) + eps);
+    for (int i = 0; i < d; i++)
+        y[i] = x[i] * s;
+}
+
+void k_rope_pairs(float *x, const float *cos, const float *sin, int d)
+{
+    for (int i = 0; i < d / 2; i++) {
+        float x0 = x[2 * i], x1 = x[2 * i + 1];
+        x[2 * i] = x0 * cos[i] - x1 * sin[i];
+        x[2 * i + 1] = x0 * sin[i] + x1 * cos[i];
+    }
+}
+
+void k_fix_add(int64_t *acc, const float *x, float weight, int n)
+{
+    for (int i = 0; i < n; i++)
+        acc[i] += llrint((double)x[i] * weight * 4294967296.0);
+}
+
+void k_fix_out(float *y, const int64_t *acc, const float *add, int n)
+{
+    for (int i = 0; i < n; i++) {
+        float v = (float)((double)acc[i] * (1.0 / 4294967296.0));
+        y[i] = (v + add[i]) + y[i];
+    }
+}
+
+void k_repack_q4(uint8_t *out, const uint8_t *src, int rows, int nblk, int step)
+{
+    for (int g = 0; g < rows / 4; g++, out += (size_t)nblk * 72) {
+        uint8_t *sw = out + (size_t)nblk * 64;
+        for (int b = 0; b < nblk; b++)
+            for (int r = 0; r < 4; r++) {
+                const uint8_t *q = src + (size_t)step * ((size_t)(4 * g + r) * nblk + b);
+                memcpy(sw + 8 * b + 2 * r, q, 2);
+                for (int c = 0; c < 16; c++)    // nibble n - 8 -> two's complement
+                    out[64 * b + 16 * (c / 4) + 4 * r + c % 4] = q[step - 16 + c] ^ 0x88;
+            }
+    }
+}

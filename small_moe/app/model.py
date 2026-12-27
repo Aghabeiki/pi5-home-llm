@@ -1,6 +1,7 @@
-"""The converted model file (gemma.sme): is it there, and where each layer lies.
+"""A converted model file (*.sme): is it there, and where each layer lies.
 
-The format is in engine/model.h (SmeHead and SmeTensor).
+The formats are in engine/model.h (SmeHead and SmeTensor) and, for the model
+with experts, in engine/moe.h (MoeHead).
 """
 import os
 import struct
@@ -8,16 +9,26 @@ import struct
 MAGIC = b"SMEG4v2\0"
 HEAD = struct.Struct("<8s16I4f6Q")
 TENSOR = struct.Struct("<48s4I2Q")
+MOE_MAGIC = b"SMELNG1\0"
+MOE_HEAD = struct.Struct("<8s22I4f6Q")       # MoeHead up to the places of the experts
 
 
 def inspect(path, gguf_size=None):
     """List of (offset, length) per layer, or None if the file cannot be used."""
     try:
         with open(path, "rb") as f:
-            head = HEAD.unpack(f.read(HEAD.size))
-            magic, n_tensor, n_layer = head[0], head[1], head[2]
-            table_off, stored_gguf = head[21], head[26]
-            if magic != MAGIC or not 0 < n_layer <= 64 or not 0 < n_tensor <= 4096:
+            magic = f.read(8)
+            f.seek(0)
+            if magic == MOE_MAGIC:
+                head = MOE_HEAD.unpack(f.read(MOE_HEAD.size))
+                table_off, stored_gguf = head[28], head[32]
+            elif magic == MAGIC:
+                head = HEAD.unpack(f.read(HEAD.size))
+                table_off, stored_gguf = head[21], head[26]
+            else:
+                return None
+            n_tensor, n_layer = head[1], head[2]
+            if not 0 < n_layer <= 64 or not 0 < n_tensor <= 4096:
                 return None
             if gguf_size is not None and stored_gguf != gguf_size:
                 return None

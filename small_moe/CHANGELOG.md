@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.5.0
+
+- A new kind of model to choose: Ling 3.0 Tiny (4-bit). It is made of many small parts and
+  uses only a few of them for each word. The app keeps the most used parts in memory and
+  reads the others from the card. In our test of 48 home jobs (on a PC) it did 42 right
+  without thinking, and wrote about 110 words for a job. Not measured on a Pi yet. It
+  downloads 4.6 GB when you choose it, and works best with 3 GB of memory or more.
+- New setting **Memory for the model (MB)**, only for Ling. 0 = automatic: the app takes what
+  is free above your reserve, and gives it back when other apps need it.
+- The API lists the model in use under its own name, no longer always `gemma-4-e2b`. A
+  program that still sends the old name keeps working. Refresh the model list of your chat
+  program after you change the model.
+- Gemma: the engine decides better when a guess of the helper is worth its time. By our
+  calculation it writes 3 to 9% faster, with the same model and settings. Not measured on
+  a Pi yet.
+
 ## 0.4.0
 
 - The model can think before it answers, and does so from now on. In our test of 48 home

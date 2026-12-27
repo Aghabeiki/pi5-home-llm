@@ -54,9 +54,10 @@ int ctx_keeps(const Ctx *c, int n);         // what ctx_rewind(c, n) would keep
 int ctx_rewind(Ctx *c, int n);              // keep n words; returns n, or 0 if lost
 int ctx_top(const Ctx *c);                  // most words since it was last empty of memory
 void ctx_drop(Ctx *c);                      // give its memory back; no words afterwards
-// Appends nw <= BATCH words. h gets the last hidden state (width floats) of
+// Appends nw <= model_batch words. h gets the last hidden state (width floats) of
 // every word with want set, in order. want NULL = none.
-void model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *h);
+// Returns 1 if it was told to stop (model_stop_when): then the chat is as before.
+int model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *h);
 // The output list. model_pass takes the hidden states of one pass (1..5, they
 // must stay until the last pick); model_pick then gives the candidates of state
 // t with their exact scores before the final soft cap, in number order. allow:
@@ -97,9 +98,36 @@ long model_look_ahead(const Model *m);      // prefetch bytes
 long ctx_bytes(const Ctx *c);               // memory of the chat memory
 float model_softcap(const Model *m);
 // Helper: up to n guesses after `last` (not yet in the chat memory). h_prev is
-// the hidden state that chose `last`. Returns the number of guesses.
-int model_draft(Ctx *c, int last, const float *h_prev, int n, int *guess);
+// the hidden state that chose `last`. more (or NULL) is asked after guess i, with
+// the helper's sureness 0..1; it returns 0 if that was the last one to make.
+// Returns the number of guesses.
+int model_draft(Ctx *c, int last, const float *h_prev, int n, int *guess,
+                int (*more)(void *arg, int i, float sure), void *arg);
 int ctx_save(const Ctx *c, const char *file);
 int ctx_load(Ctx *c, const char *file);
+
+// ---- the model with experts (moe.h) ----
+// The same calls serve it; these say how it differs. For Gemma they do nothing.
+#define LONG_WORDS 2048                     // most words in one pass of it
+int model_batch(const Model *m);            // most words of one model_forward
+int model_helper(const Model *m);           // 1: model_draft can guess
+int model_marks(const Model *m);            // 1: a chat can only go back to marks
+void model_stop_when(Model *m, int (*fn)(void *arg), void *arg);    // asked in long passes
+void model_room(Model *m, long mb);         // memory for experts, 10^6 bytes
+void model_loaders(Model *m, int n);        // threads that read experts
+typedef struct { int ram; long loads; double mb, wait_s; } ExpertStats;
+int model_experts(Model *m, ExpertStats *e);    // counts since the last call; 0: no experts
+int model_experts_ram(Model *m);            // experts in RAM now, -1: no experts
+// Experts read in the background: 1 still going on, 0 just over, -1 not at all.
+int model_warming(Model *m);
+void model_answered(Model *m);              // after an answer
+void model_end(Model *m);                   // before the program ends
+void ctx_mark(Ctx *c);                      // the chat can go back to here
+void ctx_mark_begin(Ctx *c, int n);         // system text and tools end at n
+int ctx_begin(const Ctx *c);                // where they end, 0: unknown
+void ctx_keep_marks(Ctx *c, int n);         // most marks besides the beginning
+int ctx_last(const Ctx *c, int n, float *h);    // hidden state after n words; 0: not kept
+int ctx_copy(const Ctx *from, Ctx *to, int n);  // the first n words; 0: cannot
+int ctx_save_at(const Ctx *c, int n, const char *file);     // as after n words
 
 #endif

@@ -66,9 +66,10 @@ def summary(runs):
 
 
 class CoreTest:
-    def __init__(self, engine, report):
-        """report(kind, numbers): one line for the log page."""
-        self.engine, self.report = engine, report
+    def __init__(self, engine, report, model=lambda: (chat, {})):
+        """report(kind, numbers): one line for the log page.
+        model(): the chat module of the model in use, and arguments for submit."""
+        self.engine, self.report, self.model = engine, report, model
         self.lock = threading.Lock()
         self.thread = None
         self.job = None
@@ -108,9 +109,10 @@ class CoreTest:
         with self.lock:             # after stop() nothing more is queued
             if self.halt:
                 return None
-            fields = {"text": chat.render([{"role": "user", "content": text}]), "max": most,
+            talk, more = self.model()
+            fields = {"text": talk.render([{"role": "user", "content": text}]), "max": most,
                       "temp": 0, "top_k": 1, "top_p": 1.0, "stop": [], "try": knobs}
-            job = self.job = self.engine.submit(fields, "test")
+            job = self.job = self.engine.submit(fields, "test", **more)
         late = lambda: time.monotonic() > deadline
         for kind, value in self.engine.follow(job, late):
             if kind == "error" and not self.halt:

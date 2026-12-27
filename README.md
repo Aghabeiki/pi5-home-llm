@@ -1,11 +1,11 @@
 # Pi 5 Home LLM
 
 A language model on a Raspberry Pi 5, as a Home Assistant app: Google's Gemma 4 E2B
-(or E4B) with its own small engine in C and AArch64 assembly.
+or E4B, or Ling 3.0 Tiny, with its own small engine in C and AArch64 assembly.
 
-**Status: early.** Version 0.3 has a chat box, an optional OpenAI-style API and a
-dashboard. **On one Raspberry Pi 5 (8 GB), version 0.2.2 wrote 10 to 13 words
-(tokens) a second with Gemma 4 E2B (4-bit).**
+**Status: early.** It has a chat box, an optional OpenAI-style API and a dashboard.
+**On one Raspberry Pi 5 (8 GB), version 0.4.0 wrote 18 to 20 words (tokens) a second
+with Gemma 4 E2B (4-bit) in short chats, and 8 to 11 in a chat of 11,000 words.**
 
 ## Models
 
@@ -21,13 +21,24 @@ You choose one on the dashboard. A model is downloaded only after you click.
 | Home commands right, in our test of 15 | 15 | 15 | not measured |
 | Licence of the model | Apache 2.0 | Apache 2.0 | Apache 2.0 |
 
+**Ling 3.0 Tiny (4-bit)**, setting `model`: `ling-3-tiny`, is a second kind of model
+([model page](https://huggingface.co/inclusionAI/Ling-3.0-tiny), MIT licence;
+[files](https://huggingface.co/bartowski/Ling-3.0-tiny-GGUF)). It downloads 4.6 GB, and the
+prepared file adds about 0.7 GB. It works well with tools without thinking (turn **Think
+before answering** off for speed). It needs 3 GB of memory or more: of its many small parts
+only the most used stay in memory, the others are read from the card while it works, so with
+less memory it is slower. The setting **Memory for the model (MB)** sets how much it may use for them
+(0 = automatic). It has no helper that guesses words, and word lists do not apply to it.
+In our test of 48 home jobs (on a PC, with this engine) it did 42 right without thinking, and
+wrote about 110 words for a job. Its speed on a Pi is not measured yet.
+
 **Which one?**
 
 - **E2B**: the best start: small, and good with tools when it thinks first.
 - **E2B Mobile**: the smallest.
 - **E4B**: a little better still, about half as fast as E2B. It needs
   about 3.1 GB of memory and about 8.3 GB on the card, and about 9.2 GB free to
-  download and prepare it. Its speed on a Pi is not measured yet.
+  download and prepare it. On one Pi it wrote about 10 words a second in short chats.
 
 The Mobile version stores part of its numbers with 2 bits. On a PC it wrote
 faster (20 against 13 words a second, without guesses), but its answers are weaker:
@@ -50,11 +61,12 @@ home through Assist is **not tested with a real Home Assistant yet**.
 ## What was tested
 
 The two E2B models were tested a little with English, Dutch and Persian text, on a PC with
-this engine. The ARM build ran in a processor emulator. Version 0.2.2 also ran on a
-Raspberry Pi 5, with the 4-bit version.
+this engine. The ARM build ran in a processor emulator. Version 0.4.0 also ran on a
+Raspberry Pi 5, with E2B (4-bit) and E4B. Ling 3.0 Tiny has not run on a Pi yet.
 
 - 48 home jobs with a long system text and 19 tools, in a pretend home, with the same 4-bit
   models in llama.cpp: E2B 43 right with thinking and 12 without, E4B 46 and 31.
+  Ling 3.0 Tiny, without thinking: 42 with this engine, 40 to 41 with llama.cpp.
 - Home commands with a forced answer form: 15 of 15 right with both E2B models, 5 in
   each language.
 - 4-bit version: answers follow those of llama.cpp with the same model in 7 of 8
@@ -104,5 +116,5 @@ AI helped a lot in making this project, with the code and with the texts.
 
 ## Licence
 
-MIT, see `LICENSE`. The models are downloaded separately, from the links above. They
-are Google's and have the Apache 2.0 licence.
+MIT, see `LICENSE`. The models are downloaded separately, from the links above. The Gemma
+models are Google's and have the Apache 2.0 licence; Ling 3.0 Tiny has the MIT licence.

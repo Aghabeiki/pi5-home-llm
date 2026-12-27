@@ -274,7 +274,7 @@ typedef struct {
     uint64_t rng;
 } Choice;
 
-static float soft(float x, float cap) { return cap * tanhf(x / cap); }
+static float soft(float x, float cap) { return cap > 0 ? cap * tanhf(x / cap) : x; }   // 0: no cap
 
 static double uniform(uint64_t *s)
 {
@@ -338,37 +338,101 @@ static int choose(const float *scores, int n, Choice *c, float cap)
 }
 
 // ---- how many guesses ----
+// The helper says how sure it is of a guess. How often such a guess is right is
+// learned here, in steps of a tenth. A guess is made, and checked, while it
+// brings more words than the engine writes in the time it costs.
+#define SURE 10
+#define GROUP 4                     // words a matrix takes at once: within a group more cost little
 typedef struct {
-    double hit;                     // chance that one guess is right, recent
+    double right[SURE], seen[SURE]; // guesses of that sureness, old ones count less
     double pass[MAX_GUESS + 2];     // seconds for a pass with n words, 0 unknown
     double guess;                   // seconds for one guess
+    double words, time;             // recent words and their seconds: the speed
+    double gain;                    // what asking the helper brought lately, in words a pass
+    double hit;                     // chance that one guess is right, recent (for the log)
+    double chance[MAX_GUESS];       // this pass: that this guess and all before it are right
+    int step[MAX_GUESS];            // this pass: sureness of the guess
     unsigned turn;
 } Guessing;
 
 static void keep(double *mean, double v) { *mean = *mean ? 0.8 * *mean + 0.2 * v : v; }
 
+static void guessing_init(Guessing *g)
+{
+    static const double usual[SURE] = { .05, .1, .15, .2, .25, .35, .4, .5, .6, .87 };
+    memset(g, 0, sizeof *g);
+    for (int i = 0; i < SURE; i++) {
+        g->right[i] = 4 * usual[i];
+        g->seen[i] = 4;
+    }
+    g->hit = 0.5;
+}
+
+// Seconds for a pass with n words. Not measured yet: from the nearest number
+// that is. Never more than for a pass with more words.
+static double pass_time(const Guessing *g, int n)
+{
+    static const double growth[MAX_GUESS + 2] = { 0, 1, 1.05, 1.1, 1.15, 2 };
+    double t = g->pass[n];
+    for (int d = 1; !t && d <= MAX_GUESS; d++)
+        for (int m = n - d; m <= n + d; m += 2 * d)
+            if (!t && m >= 1 && m <= MAX_GUESS + 1 && g->pass[m])
+                t = g->pass[m] * growth[n] / growth[m];
+    for (int m = n + 1; m <= MAX_GUESS + 1; m++)
+        if (g->pass[m] && g->pass[m] < t)
+            t = g->pass[m];
+    return t ? t : growth[n];
+}
+
+static double guess_time(const Guessing *g) { return g->guess ? g->guess : 0.05 * pass_time(g, 1); }
+static double speed(const Guessing *g) { return g->time ? g->words / g->time : 1 / pass_time(g, 1); }
+
+// The most guesses to ask for in this pass, 0: do not ask the helper.
 static int how_many(Guessing *g, int most)
 {
-    static const double growth[MAX_GUESS + 1] = { 1, 1.1, 1.25, 1.5, 1.75 };
-    double one = g->pass[1] ? g->pass[1] : g->pass[2] ? g->pass[2] / growth[1] : 1;
-    double each = g->guess ? g->guess : 0.08 * one;
-    double words = 1, chance = 1, best = 0;
-    int k = 0;
-    for (int i = 0; i <= most; i++) {
-        double t = (g->pass[i + 1] ? g->pass[i + 1] : one * growth[i]) + i * each;
-        if (words / t > best) {
-            best = words / t;
-            k = i;
-        }
-        chance *= g->hit;
-        words += chance;
-    }
     g->turn++;
-    if (!k && most && g->turn % 16 == 0)
-        k = 1;                      // keep watching the hit rate
     if (g->turn % 61 == 0)
-        k = 0;                      // and the time of a single word
+        return 0;                   // keep watching the time of a single word
+    return g->gain < 0 && g->turn % 8 ? 0 : most;
+}
+
+// After guess i: is one more worth its time?
+static int one_more(void *arg, int i, float sure)
+{
+    Guessing *g = arg;
+    int step = (int)(sure * SURE);
+    g->step[i] = step < 0 ? 0 : step >= SURE ? SURE - 1 : step;
+    g->chance[i] = (i ? g->chance[i - 1] : 1) * g->right[g->step[i]] / g->seen[g->step[i]];
+    if (i + 1 == MAX_GUESS)
+        return 0;
+    double more = pass_time(g, i + 3) - pass_time(g, i + 2);
+    return 0.9 * g->chance[i] > speed(g) * (guess_time(g) + (more > 0 ? more : 0));
+}
+
+// How many of the guesses made are checked.
+static int worth(Guessing *g, int made)
+{
+    double words = 1, now = speed(g), none = 1 - now * pass_time(g, 1), best = none;
+    int k = 0;
+    for (int i = 0; i < made; i++) {
+        words += g->chance[i];
+        double left = words - now * pass_time(g, i + 2);
+        if (left > best) {
+            best = left;
+            k = i + 1;
+        }
+    }
+    g->gain = 0.9 * g->gain + 0.1 * (best - none - now * made * guess_time(g));
+    if (g->turn % 61 == 30 && made < GROUP)
+        k = made;                   // and the time of more words
     return k;
+}
+
+static void learn(Guessing *g, int i, int hit)
+{
+    int s = g->step[i];
+    g->right[s] = 0.98 * g->right[s] + hit;
+    g->seen[s] = 0.98 * g->seen[s] + 1;
 }
 
 // ---- input lines ----
@@ -397,6 +461,32 @@ static void id_of(const J *q, char *out, size_t max)    // the id goes back as i
         snprintf(out, max, "\"%s\"", id->str);
 }
 
+static Model *served;               // for commands that act while an answer is written
+static int warming;                 // experts are read in the background: tell when done
+
+// "experts":{"ram":n}, nothing for a model without
+static void print_ram(void)
+{
+    int ram = model_experts_ram(served);
+    if (ram >= 0)
+        printf(",\"experts\":{\"ram\":%d}", ram);
+}
+
+// {"cmd":"room","mb":N}: memory for experts, 10^6 bytes
+static void room(const J *q, const char *id)
+{
+    double mb = num(q, "mb", -1);
+    int ok = model_marks(served) && mb >= 0 && mb < 1e9;
+    if (ok) {
+        model_room(served, (long)mb);
+        warming = 1;
+    }
+    printf("{\"id\":%s,\"cmd\":\"room\",\"ok\":%s", id, ok ? "true" : "false");
+    print_ram();
+    puts("}");
+    fflush(stdout);
+}
+
 static void take_line(const char *text, const char *running, int *stop)
 {
     const char *p = text;
@@ -407,6 +497,12 @@ static void take_line(const char *text, const char *running, int *stop)
     l->q = json_value(&p, 0);
     id_of(l->q, l->id, sizeof l->id);
     const char *cmd = l->q && l->q->type == '{' ? str(l->q, "cmd") : NULL;
+    if (cmd && running && !strcmp(cmd, "room")) {   // acts at the next step
+        room(l->q, l->id);
+        json_free(l->q);
+        free(l);
+        return;
+    }
     if (cmd && !strcmp(cmd, "stop")) {      // no answer of its own
         if (running && !strcmp(l->id, running))
             *stop = 1;
@@ -483,6 +579,8 @@ typedef struct {
     int try_guess;                  // fixed number of guesses, -1: chosen here
     int debug;
     const char *id;                 // as JSON
+    int save_at;                    // words of e->c that "save" writes, -1: all of them
+    int end[8], n_end;              // the words that end an answer
 } Engine;
 
 // How many threads for the jobs of writing that wait for the RAM (Engine.cap).
@@ -539,7 +637,8 @@ static const char *try_read(Engine *e, const J *t)
 {
     static const struct { const char *name; int lo, hi; } known[] = {
         { "cap", 0, 4 }, { "read_cap", 0, 4 }, { "tile_kb", 16, 512 }, { "prefetch", 0, 4096 },
-        { "guess", -1, MAX_GUESS }, { "debug", 0, 1 }, { "exact", 0, 1 } };
+        { "guess", -1, MAX_GUESS }, { "debug", 0, 1 }, { "exact", 0, 1 },
+        { "loaders", 1, 4 } };
     enum { N = sizeof known / sizeof *known };
     static char bad[120];
     int value[N] = { 0 }, set[N] = { 0 };
@@ -550,7 +649,7 @@ static const char *try_read(Engine *e, const J *t)
         while (i < N && strcmp(v->key, known[i].name))
             i++;
         if (i == N)
-            return "try knows cap, read_cap, tile_kb, prefetch, guess, debug and exact";
+            return "try knows cap, read_cap, tile_kb, prefetch, guess, debug, exact and loaders";
         if (v->type != 'n' || !(v->num >= known[i].lo && v->num <= known[i].hi) ||
             v->num != (int)v->num) {
             snprintf(bad, sizeof bad, "try: %s must be a whole number from %d to %d", known[i].name,
@@ -576,6 +675,8 @@ static const char *try_read(Engine *e, const J *t)
     }
     if (set[6])
         model_att_floats(e->m, value[6]);
+    if (set[7])
+        model_loaders(e->m, value[7]);
     return NULL;
 }
 
@@ -657,8 +758,15 @@ static void debug_parts(const Engine *e, const char *phase, const double *sec, d
     printf(",\"rest\":%.1f}}\n", rest > 0 ? 1e3 * rest : 0.0);
 }
 
+static void print_experts(const ExpertStats *x)
+{
+    printf(",\"experts\":{\"ram\":%d,\"loads\":%ld,\"mb\":%.1f,\"wait_s\":%.3f}", x->ram, x->loads,
+           x->mb, x->wait_s);
+}
+
+// xp: what the experts did while reading and writing, NULL: none
 static void debug_print(Engine *e, Debug *d, const double *parts_read, const double *parts_write,
-                        double read_s, double write_s)
+                        double read_s, double write_s, const ExpertStats *xp)
 {
     static const char *const phase[2] = { "read", "write" };
     ModelStats s;
@@ -672,8 +780,11 @@ static void debug_print(Engine *e, Debug *d, const double *parts_read, const dou
             mean[w] += d->ms[w][i] / n;
         qsort(d->ms[w], n, sizeof(double), by_value);
         begin(e, "pass");
-        printf("\"phase\":\"%s\",\"n\":%d,\"min\":%.1f,\"median\":%.1f,\"p90\":%.1f,\"max\":%.1f}}\n",
+        printf("\"phase\":\"%s\",\"n\":%d,\"min\":%.1f,\"median\":%.1f,\"p90\":%.1f,\"max\":%.1f",
                phase[w], n, d->ms[w][0], d->ms[w][n / 2], d->ms[w][(n - 1) * 9 / 10], d->ms[w][n - 1]);
+        if (xp)
+            print_experts(&xp[w]);
+        printf("}}\n");
     }
     for (int g = 0; g <= MAX_GUESS; g++)
         if (d->guess_passes[g]) {
@@ -745,7 +856,7 @@ static void debug_print(Engine *e, Debug *d, const double *parts_read, const dou
     }
     printf("],\"cap\":%d,\"fixed_cap\":%d,\"read_cap\":%d,\"tile_kb\":%ld,\"prefetch\":%ld,"
            "\"batch\":%d}}\n", e->cap, e->try_cap, e->try_read, model_tile_kb(e->m),
-           model_look_ahead(e->m), BATCH);
+           model_look_ahead(e->m), model_batch(e->m));
     begin(e, "tune");
     printf("\"guess_fixed\":%d,\"hit\":%.2f,\"guess_ms\":%.1f,\"pass_ms_by_words\":[", e->try_guess,
            e->g.hit, 1e3 * e->g.guess);
@@ -875,11 +986,10 @@ static int pick(Answer *a, int t)
     if (a->forced_on) {
         int n = form_allowed(&a->form, e->lex, e->allow, model_vocab(e->m), e->list);
         if (form_complete(&a->form))
-            for (int i = 0; i < 256; i++)
-                if (i < model_vocab(e->m) && is_end(model_tok(e->m), i)) {
-                    e->allow[i] = 1;
-                    e->list[n++] = i;
-                }
+            for (int i = 0; i < e->n_end; i++) {
+                e->allow[e->end[i]] = 1;
+                e->list[n++] = e->end[i];
+            }
         if (!n || form_over)
             return -1;
         if (n <= F_FEW) {           // few words: score just these
@@ -1004,6 +1114,64 @@ static void make_room(const Engine *e, const Ctx *c, int words)
         ctx_drop(other);
 }
 
+// ---- a model with experts ----
+// Its chats go back only to marks, and hold the hidden state at each of them.
+
+// words of the beginning if the first `bytes` of the text end in a control word
+// there, else 0
+static int mark_word(const Engine *e, const char *text, double bytes, const int *words, int n)
+{
+    if (!(bytes >= 1 && bytes <= (double)strlen(text)))
+        return 0;
+    size_t len = (size_t)bytes;
+    char *head = strndup(text, len), piece[TOK_PIECE_MAX];
+    int *part = NULL, k = encode(e, head, &part), good = 0;
+    if (k > 0 && k <= n && !memcmp(part, words, (size_t)k * sizeof *part)) {
+        size_t l = tok_decode(model_tok(e->m), part[k - 1], piece);
+        good = l > 2 && l <= len && piece[0] == '<' && piece[l - 1] == '>' &&
+               !memcmp(head + len - l, piece, l);
+    }
+    free(head);
+    free(part);
+    return good ? k : 0;
+}
+
+// The chat that has all n words and the state after them (the last used one
+// first), NULL: none. h (or NULL) gets that state.
+static Ctx *holds_all(const Engine *e, const int *words, int n, float *h)
+{
+    if (!model_marks(e->m))
+        return NULL;
+    for (int i = 0; i < 2; i++) {
+        Ctx *c = i ? e->chat[e->c == e->chat[0]] : e->c;
+        if (ctx_len(c) >= n && !memcmp(ctx_words(c), words, (size_t)n * sizeof *words) &&
+            ctx_keeps(c, n) == n && ctx_last(c, n, h))
+            return c;
+    }
+    return NULL;
+}
+
+// Another conversation with the same beginning: the last used chat is not cut
+// back to it, the beginning goes into the other one.
+static Ctx *keep_conversation(const Engine *e, Ctx *c, int reuse)
+{
+    if (!model_marks(e->m) || c != e->c || !reuse || reuse > ctx_begin(c) ||
+        ctx_len(c) <= reuse + USEFUL)
+        return c;
+    Ctx *other = e->chat[c == e->chat[0]];
+    return ctx_copy(c, other, reuse) ? other : c;
+}
+
+typedef struct { Engine *e; int *stop; } Watch;
+
+// asked between the steps of a long pass
+static int told_to_stop(void *arg)
+{
+    Watch *w = arg;
+    pump(0, w->e->id, w->stop);
+    return *w->stop;
+}
+
 static void generate(Engine *e, const J *q)
 {
     Model *m = e->m;
@@ -1064,15 +1232,23 @@ static void generate(Engine *e, const J *q)
     double max_d = num(q, "max", 200);
     a.think_open = control(e, THINK_OPEN);
     a.think_close = control(e, THINK_CLOSE);
+    if (a.think_open < 0) {             // the other way of writing them
+        a.think_open = control(e, "<think>");
+        a.think_close = control(e, "</think>");
+    }
     for (int i = n - 1; i >= 0 && a.think_open >= 0 && words[i] != a.think_close; i--)
         if (words[i] == a.think_open) {     // the text ends inside a thought
             a.thinking = 1;
             break;
         }
     a.max = max_d < 1 ? 1 : max_d > e->context - n ? e->context - n : (int)max_d;
+    if (max_d == 0 && model_marks(m))
+        a.max = 0;                      // only read
     int most = (int)num(q, "draft", e->most);
+    int helper = model_helper(m);
     most = most < 0 ? 0 : most > MAX_GUESS ? MAX_GUESS : most;
     int full = num(q, "full", e->full) != 0;
+    int fixed = num(q, "draft_fixed", 0) != 0;  // for tests: always that many guesses
     a.ch = (Choice){ num(q, "temp", 0), num(q, "top_p", 0.95), (int)num(q, "top_k", 64),
                      (uint64_t)num(q, "seed", now() * 1e6) };
     const J *stop = get(q, "stop");
@@ -1087,15 +1263,33 @@ static void generate(Engine *e, const J *q)
 
     // read: keep the common beginning with one of the two chats
     double start = now();
-    int reuse, common;
-    Ctx *c = longer_beginning(e, words, n, &reuse, &common);
-    if (reuse < USEFUL)
-        c = shorter_chat(e);
-    e->c = c;
-    int cached = ctx_rewind(c, common_with(c, words, n));
-    if (!cached)
-        ctx_drop(c);                // nothing to keep: no memory of an older, longer chat
-    make_room(e, c, n);         // for the answer: when it is written, most are short
+    static float h[BATCH * 4096], prev[4096];
+    int begin = model_marks(m) && text && !tokens ? mark_word(e, text, num(q, "mark", 0), words, n) : 0;
+    int cached;
+    Ctx *c = holds_all(e, words, n, h);
+    if (c) {                        // nothing to read
+        if (a.max > 1 && ctx_len(c) > n) {          // it is written on from there
+            c = keep_conversation(e, c, n);
+            ctx_rewind(c, n);
+        }                           // else the chat stays as it is
+        cached = n;
+        e->c = c;
+    } else {
+        int reuse, common;
+        c = longer_beginning(e, words, n, &reuse, &common);
+        if (reuse < USEFUL)
+            c = shorter_chat(e);
+        c = keep_conversation(e, c, reuse);
+        e->c = c;
+        cached = ctx_rewind(c, common_with(c, words, n));
+        if (!cached)
+            ctx_drop(c);            // nothing to keep: no memory of an older, longer chat
+        make_room(e, c, n);         // for the answer: when it is written, most are short
+    }
+    ctx_keep_marks(c, 2);
+    ctx_keep_marks(e->chat[c == e->chat[0]], 1);
+    if (begin && cached >= begin)
+        ctx_mark_begin(c, begin);
     double parts_read[PARTS], parts_write[PARTS];
     model_parts(m, parts_write);                // from zero
     model_caps(m, e->try_read, e->try_read);
@@ -1103,25 +1297,43 @@ static void generate(Engine *e, const J *q)
     Debug dbg = { 0 };
     if (e->debug)
         debug_start(e, &dbg);
-    static float h[BATCH * 4096], prev[4096];
-    for (int i = cached; i < n && !a.stop; i += BATCH) {
-        int nw = n - i < BATCH ? n - i : BATCH;
-        uint8_t want[BATCH] = { 0 };
-        if (i + nw == n)
-            want[nw - 1] = 1;
+    Watch watch = { e, &a.stop };
+    model_stop_when(m, told_to_stop, &watch);
+    static uint8_t wanted[LONG_WORDS];
+    for (int i = cached, end; i < n && !a.stop; i = end) {
+        end = n - i < model_batch(m) ? n : i + model_batch(m);
+        if (begin > i && begin < end)
+            end = begin;            // a pass ends where the mark goes
+        int nw = end - i;
+        memset(wanted, 0, nw);
+        wanted[nw - 1] = end == n || end == begin;
         double t0 = e->debug ? now() : 0;
-        model_forward(c, words + i, nw, want, h);
+        if (model_forward(c, words + i, nw, wanted, h)) {
+            a.stop = 1;
+            break;
+        }
         if (e->debug)
             pass_add(&dbg, 0, now() - t0, 0, 0);
+        if (end == begin)
+            ctx_mark_begin(c, begin);
         pump(0, e->id, &a.stop);
     }
+    model_stop_when(m, NULL, NULL);
+    if (!a.stop && cached < n && begin != n)
+        ctx_mark(c);                // the end of the prompt
+    // the beginning alone, or an answer of one word: "save" writes the words read
+    e->save_at = model_marks(m) && !a.stop && (begin == n || a.max <= 1) ? n : -1;
     free(words);
     double read_s = now() - start;
     model_parts(m, parts_read);
+    ExpertStats xp[2];
+    int has_experts = model_experts(m, &xp[0]);
     double sec, bytes;
     model_ram_work(m, &sec, &bytes);            // only writing is measured
     writing_caps(e);
     model_phase(m, 1);
+    if (!a.max)
+        a.done = 1;
 
     // write
     start = now();
@@ -1129,7 +1341,7 @@ static void generate(Engine *e, const J *q)
     size_t extra_len = 0;
     int passes = 0, draft_n = 0, draft_ok = 0, chosen = 1, np = 0;
     static int pending[4096], batch[4096 + MAX_GUESS];
-    if (!a.stop) {
+    if (!a.stop && a.max) {
         model_pass(m, h, 1, full);
         const J *want_list = get(q, "want");
         if (want_list && want_list->type == '[') {
@@ -1167,17 +1379,22 @@ static void generate(Engine *e, const J *q)
         }
         int nf = np - from;
         memcpy(batch, pending + from, nf * sizeof *batch);
-        int k = 0;
-        if (chosen && nf == 1) {
+        int k = 0, made = 0, count_before = a.count;
+        double asked = now();
+        if (chosen && nf == 1 && helper) {
             k = e->try_guess >= 0 ? e->try_guess : most;
             if (k > a.max - a.count)
                 k = a.max - a.count;
-            if (e->try_guess < 0 && !num(q, "draft_fixed", 0))  // for tests: always that many
+            int free_choice = e->try_guess < 0 && !fixed;
+            if (free_choice)
                 k = how_many(&e->g, k);
             if (k) {
-                double t0 = now();
-                k = model_draft(c, batch[0], prev, k, batch + 1);
-                keep(&e->g.guess, (now() - t0) / (k ? k : 1));
+                k = model_draft(c, batch[0], prev, k, batch + 1, free_choice ? one_more : NULL, &e->g);
+                keep(&e->g.guess, (now() - asked) / (k ? k : 1));
+                if (free_choice) {
+                    made = k;
+                    k = worth(&e->g, made);
+                }
             }
         }
         uint8_t want[BATCH] = { 0 };
@@ -1202,6 +1419,8 @@ static void generate(Engine *e, const J *q)
             int hit = i < k && word == batch[nf + i];
             if (i < k)
                 e->g.hit = 0.92 * e->g.hit + 0.08 * hit;
+            if (i < made)               // the first one not checked, too: its word is known now
+                learn(&e->g, i, word == batch[nf + i]);
             draft_ok += hit;
             emit(&a, word);
             int extra_n = forced(&a, pending + 1, 2048);
@@ -1220,6 +1439,10 @@ static void generate(Engine *e, const J *q)
             break;
         }
         ctx_rewind(c, pos + held);
+        if (nf == 1) {
+            e->g.words = 0.97 * e->g.words + a.count - count_before;
+            e->g.time = 0.97 * e->g.time + now() - asked;
+        }
         tune(e);
         if (e->debug)
             pass_add(&dbg, 1, now() - pass_from, k, draft_ok - right_before);
@@ -1236,8 +1459,10 @@ static void generate(Engine *e, const J *q)
     }
     double write_s = now() - start;
     model_parts(m, parts_write);
+    if (has_experts)
+        model_experts(m, &xp[1]);
     if (e->debug)
-        debug_print(e, &dbg, parts_read, parts_write, read_s, write_s);
+        debug_print(e, &dbg, parts_read, parts_write, read_s, write_s, has_experts ? xp : NULL);
     free(dbg.ms[0]);
     free(dbg.ms[1]);
     printf("{\"id\":%s,\"done\":true,\"prompt_n\":%d,\"cached_n\":%d,\"n\":%d,\"read_s\":%.3f,"
@@ -1255,24 +1480,39 @@ static void generate(Engine *e, const J *q)
     if (a.forced_on)
         printf(",\"forced_n\":%d,\"complete\":%s", a.forced_n,
                form_complete(&a.form) ? "true" : "false");
+    if (has_experts) {          // of reading and writing together
+        xp[0].ram = xp[1].ram;
+        xp[0].loads += xp[1].loads;
+        xp[0].mb += xp[1].mb;
+        xp[0].wait_s += xp[1].wait_s;
+        print_experts(&xp[0]);
+    }
     printf("%s%s}\n", a.stop ? ",\"stopped\":true" : "", extra ? extra : "");
     fflush(stdout);
     free(extra);
     free(a.out.text);
     free(a.out.stop);
     form_free(&a.form);
+    model_answered(m);
 }
 
 static void command(Engine *e, const J *q, const char *cmd)
 {
     const char *file = str(q, "file");
-    int ok = 0;
+    int ok = 0, ram = 0;                        // ram: the reply says how many experts
+    if (!strcmp(cmd, "room")) {
+        room(q, e->id);
+        return;
+    }
     if (!strcmp(cmd, "held")) {     // what a request with this text would find; changes nothing
         const char *text = str(q, "text");
         int *words = NULL, reuse, common;
         int n = text && model_tok(e->m) ? encode(e, text, &words) : 0;
         if (n > 0) {
-            longer_beginning(e, words, n, &reuse, &common);
+            if (holds_all(e, words, n, NULL))
+                reuse = common = n;
+            else
+                longer_beginning(e, words, n, &reuse, &common);
             printf("{\"id\":%s,\"cmd\":\"held\",\"ok\":true,\"n\":%d,\"same\":%d,\"common\":%d}\n",
                    e->id, n, reuse, common);
             fflush(stdout);
@@ -1281,27 +1521,55 @@ static void command(Engine *e, const J *q, const char *cmd)
         }
         free(words);
     } else if (!strcmp(cmd, "save")) {
-        ok = file && !ctx_save(e->c, file);
+        ok = file && !(e->save_at >= 0 ? ctx_save_at(e->c, e->save_at, file) : ctx_save(e->c, file));
     } else if (!strcmp(cmd, "load")) {
         Ctx *c = shorter_chat(e);
         ok = file && !ctx_load(c, file);
         if (ok) {
             e->c = c;
+            e->save_at = -1;
             make_room(e, c, 0);
         }
     } else if (!strcmp(cmd, "list")) {
         ok = model_list(e->m, file) > 0;
     } else if (!strcmp(cmd, "quiet")) {
         model_quiet(e->m);
-        ok = 1;
-    } else if (!strcmp(cmd, "wake")) {
+        ok = ram = 1;
+        warming = 0;
+    } else if (!strcmp(cmd, "wake") || (!strcmp(cmd, "preload") && model_marks(e->m))) {
         model_wake(e->m);
-        ok = 1;
+        ok = ram = 1;
+        warming = model_marks(e->m);
     }
     printf("{\"id\":%s,\"cmd\":", e->id);
     print_string(cmd, strlen(cmd));
-    printf(",\"ok\":%s}\n", ok ? "true" : "false");
+    printf(",\"ok\":%s", ok ? "true" : "false");
+    if (ram)
+        print_ram();
+    puts("}");
     fflush(stdout);
+}
+
+// Waits for the next line. While experts are read in the background it looks
+// now and then whether that is over, and says so once.
+static void wait_line(void)
+{
+    int unused = 0;
+    while (!in.first && !in.eof) {
+        struct pollfd fd = { 0, POLLIN, 0 };
+        if (warming && !poll(&fd, 1, 700)) {
+            int state = model_warming(served);
+            if (!state) {
+                printf("{\"cmd\":\"warm\",\"ok\":true");
+                print_ram();
+                puts("}");
+                fflush(stdout);
+            }
+            warming = state > 0;
+            continue;
+        }
+        pump(1, NULL, &unused);
+    }
 }
 
 static int usage(void)
@@ -1309,6 +1577,7 @@ static int usage(void)
     fputs("sme convert <model.gguf> <helper.gguf> <out.sme>\n"
           "sme run <model.sme> [-t threads for reading and writing, 0 = chosen] [-c context] [-l word list]\n"
           "        [-g most guesses] [-k words scored exactly] [-f 1: full output list]\n"
+          "        [-m memory for experts, MB of 10^6 bytes]\n"
           "sme info <model.sme> [-l word list]\n", stderr);
     return 2;
 }
@@ -1322,6 +1591,7 @@ int main(int argc, char **argv)
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
     int threads = 0, context = 8192, most = MAX_GUESS, best = 256, full = 0;
     const char *list = NULL;
+    long room_mb = -1;
     for (int i = 3; i + 1 < argc; i += 2) {
         if (!strcmp(argv[i], "-t"))
             threads = atoi(argv[i + 1]);
@@ -1335,6 +1605,8 @@ int main(int argc, char **argv)
             best = atoi(argv[i + 1]);
         else if (!strcmp(argv[i], "-f"))
             full = atoi(argv[i + 1]);
+        else if (!strcmp(argv[i], "-m"))
+            room_mb = atol(argv[i + 1]);
         else
             return usage();
     }
@@ -1348,7 +1620,9 @@ int main(int argc, char **argv)
     e.m = model_open(argv[2]);
     if (!e.m)
         return 1;
-    if (list && model_list(e.m, list) <= 0) {
+    served = e.m;
+    model_room(e.m, room_mb);
+    if (list && model_list(e.m, list) < (model_marks(e.m) ? 0 : 1)) {
         fprintf(stderr, "sme: cannot use the word list %s\n", list);
         return 1;
     }
@@ -1364,7 +1638,13 @@ int main(int argc, char **argv)
     e.context = context;
     e.most = most;
     e.full = full;
-    e.g.hit = 0.5;
+    e.save_at = -1;
+    // Gemma's end words are among the first 256; other models have theirs far up
+    int top = model_marks(e.m) ? vocab : 256;
+    for (int i = 0; i < top && i < vocab && e.n_end < 8; i++)
+        if (is_end(model_tok(e.m), i))
+            e.end[e.n_end++] = i;
+    guessing_init(&e.g);
     e.cap = 4;                      // until measured
     e.try_guess = -1;
     e.w.id = malloc((size_t)vocab * sizeof *e.w.id);
@@ -1374,9 +1654,7 @@ int main(int argc, char **argv)
     e.exact = malloc((F_FEW + 256) * sizeof *e.exact);
 
     for (;;) {
-        int unused = 0;
-        while (!in.first && !in.eof)
-            pump(1, NULL, &unused);
+        wait_line();
         Line *l = in.first;
         if (!l)
             break;
@@ -1390,7 +1668,9 @@ int main(int argc, char **argv)
         } else if (str(jq, "cmd")) {
             command(&e, jq, str(jq, "cmd"));
         } else if (l->cancelled) {
-            printf("{\"id\":%s,\"done\":true,\"n\":0,\"stopped\":true}\n", e.id);
+            printf("{\"id\":%s,\"done\":true,\"n\":0,\"stopped\":true", e.id);
+            print_ram();
+            puts("}");
             fflush(stdout);
         } else {
             generate(&e, jq);
@@ -1398,5 +1678,6 @@ int main(int argc, char **argv)
         json_free(l->q);
         free(l);
     }
+    model_end(e.m);
     return 0;
 }

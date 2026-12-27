@@ -71,6 +71,8 @@ def response(name, body):
 
 
 THOUGHT, THOUGHT_END = "<|channel>thought\n", "<channel|>"
+CHANNEL, CHANNEL_NAME = "<|channel>", "thought\n"      # opens a thought, and the name after it
+CALL = tools.CALL
 
 
 def thoughts(message):

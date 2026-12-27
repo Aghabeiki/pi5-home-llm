@@ -64,11 +64,12 @@ function drawTiles(d) {
   $("t-engine").textContent = ENGINE[d.engine.state] || d.engine.state;
   $("t-state").textContent = NAMES[m.state] || m.state;
   $("t-room").textContent = gb(m.room);
-  $("t-model").textContent = gb(m.model_resident);
+  $("t-model").textContent = gb(m.model_resident + (m.experts || 0));
   const clock = p.mhz === null ? "" : " · " + p.mhz + " MHz";
   $("t-temp").textContent = (p.temp_c === null ? "–" : p.temp_c.toFixed(1) + " °C") + clock;
   drawSpeed(d.requests.filter((r) => !d.models || (r.model || d.models.default) === d.models.active));
   $("ha").hidden = !d.api_host;
+  $("api-model").textContent = d.models ? d.models.active : "";
   $("api-url").textContent = d.api_host ? "http://" + d.api_host + ":8080/v1" : "";
   const parts = [p.model, p.cores + " cores"];
   parts.push("load " + p.load);
@@ -88,14 +89,16 @@ function drawSpeed(requests) {
 }
 
 function drawMemory(m) {
-  const reserve = Math.max(0, Math.min(m.reserve, m.room));
-  const own = Math.min(m.engine_own, m.total - m.available);
+  // experts are the engine's memory that it can give back: shown with the model
+  const experts = m.experts || 0, free = m.room - experts;
+  const reserve = Math.max(0, Math.min(m.reserve, free));
+  const own = Math.min(m.engine_own, m.total - m.available - experts);
   const items = [
-    ["k-other", "Other apps", m.total - m.available - own],
+    ["k-other", "Other apps", m.total - m.available - own - experts],
     ["k-kept", "Engine", own],
-    ["k-move", "Model (can be given back)", m.model_resident],
+    ["k-move", "Model (can be given back)", m.model_resident + experts],
     ["k-reserve", "Reserve", reserve],
-    ["k-free", "Free", Math.max(0, m.room - reserve)],
+    ["k-free", "Free", Math.max(0, free - reserve)],
   ];
   $("bar").replaceChildren(...items.filter((i) => i[2] > 0).map(([cls, name, v]) => {
     const e = el("div", undefined, cls);
@@ -136,7 +139,7 @@ function drawChoice(d) {
   list.value = picked;
   list.disabled = d.demo;
   $("m-facts").textContent = "Download " + gb1(info.download) + " · on the card " + gb1(info.card)
-    + " · RAM " + gb1(info.ram);
+    + " · RAM " + gb1(info.ram) + (info.experts ? " and about 2 GB or more for its parts" : "");
   $("m-note").textContent = info.note;
   showWarning($("m-room"), info, d.settings.context);
   $("m-problem").hidden = !m.problem;
@@ -262,6 +265,17 @@ function drawModel(model, engine, demo) {
   $("b-stop").disabled = demo || !busy;
   $("b-convert").hidden = !c.error;
   $("b-delete").disabled = demo || c.running || d.state === "idle";
+}
+
+// Only for a model that keeps the most used of its parts in memory.
+function drawExperts(x) {
+  $("experts").hidden = !x;
+  if (!x) return;
+  let text = "Parts of the model in memory: " + x.percent + " % (" + x.ram_mb.toLocaleString("en") + " MB).";
+  if (x.last_mb !== null && x.last_mb !== undefined) {
+    text += " The last answer read " + Math.round(x.last_mb).toLocaleString("en") + " MB from the card.";
+  }
+  $("experts").textContent = text;
 }
 
 function drawKept(k) {
@@ -521,6 +535,7 @@ function draw() {
   const d = data;
   drawTiles(d);
   drawMemory(d.memory);
+  drawExperts(d.experts);
   drawModel(d.model, d.engine, d.demo);
   drawChoice(d);
   drawKept(d.toollist);
@@ -534,6 +549,10 @@ function draw() {
   onChange("cores", [d.cores, d.demo, d.engine.state], () => drawCores(d.cores));
   onChange("tests", [d.tests, d.demo], () => drawTests(d.tests));
   onChange("history", d.demo ? d.history.map((p) => p.room) : d.history, () => drawHistory(d.history));
+  // the setting and the word list note follow the chosen model
+  const parts = d.models.all[d.models.wanted].experts;
+  $("x-mem").hidden = !parts;
+  $("x-words").hidden = !parts;
   const contexts = d.models.all[d.models.wanted].contexts;
   onChange("contexts", [contexts, d.settings.context], () => drawContexts(contexts, d.settings.context));
   if (!formLoaded) {

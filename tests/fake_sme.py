@@ -13,6 +13,10 @@ guesses (the core test) the speeds depend on "cap" and "read_cap".
 With "debug" on, debug lines come before the done line, one of them too long and
 one with words in it. FAKE_CONVERT_FAIL=1 makes convert fail,
 FAKE_CRASH=<file name> makes run end at once for that prepared file.
+
+The model with experts (a GGUF named "Ling..." and the helper "-"): convert
+writes its header (engine/moe.h); run with "-m <MB>" takes {"cmd":"room"} at any
+time, and its done lines say how many experts are in RAM.
 """
 import json
 import os
@@ -28,9 +32,26 @@ READ_SPEED = {1: 40, 2: 70, 3: 90, 4: 100, 0: 100}
 WRITE_SPEED = {1: 5, 2: 10, 3: 9, 4: 8, 0: 9.9}
 
 
+EXPERT, EXPERTS = 1327104, 2944
+
+
+def convert_moe(gguf, out):
+    layers, table_off = 24, 4096
+    head = struct.pack("<8s22I4f6Q", b"SMELNG1", layers, layers, *[0] * 20, *[0.0] * 4,
+                       0, table_off, 0, 0, 0, os.path.getsize(gguf))
+    with open(out, "wb") as f:
+        names = json.dumps([os.path.basename(gguf), "-"]).encode()
+        f.write((head.ljust(512, b"\0") + names).ljust(table_off, b"\0"))
+        for i in range(layers):
+            f.write(struct.pack("<48s4I2Q", b"%d.attn_q" % i, 1, 4, 32, 0, 16384 * (i + 1), 16384))
+        f.truncate(16384 * (layers + 1))
+
+
 def convert(gguf, helper, out):
     if os.environ.get("FAKE_CONVERT_FAIL"):
         sys.exit("convert: no luck")
+    if helper == "-":
+        return convert_moe(gguf, out)
     layers, table_off = (42 if "E4B" in os.path.basename(gguf) else 35), 1024
     head = struct.pack("<8s16I4f6Q", b"SMEG4v2", layers, layers, *[0] * 14, *[0.0] * 4,
                        table_off, 0, 0, 0, 0, os.path.getsize(gguf))
@@ -43,7 +64,11 @@ def convert(gguf, helper, out):
 
 
 def run(path, options):
+    room = [0]          # MB for experts
+
     def say(**data):
+        if data.get("done") and room[0]:
+            data["experts"] = in_ram()
         if data.get("done") and knobs["debug"]:     # what the engine adds before "done"
             for kind, v in (("layers", {"read_ms": [1234.5] * 35, "write_ms": [1.5] * 35}),
                             ("pass", {"write": {"by_guess": [{"passes": i, "mean_ms": 100.5} for i in range(5)]}}),
@@ -66,13 +91,18 @@ def run(path, options):
     if os.environ.get("FAKE_CRASH") and os.path.basename(path) == os.environ["FAKE_CRASH"]:
         sys.exit(4)         # an engine that cannot start with this model
     note({"args": options})
+    moe = "-m" in options
+    room[0] = int(options[options.index("-m") + 1]) if moe else 0
+
+    def in_ram():
+        return {"ram": min(EXPERTS, room[0] * 10 ** 6 // EXPERT), "loads": 3, "mb": 4.0, "wait_s": 0.1}
     lines = queue.Queue()
     threading.Thread(target=read, daemon=True).start()
     read_last = ""
     chats = ["", ""]        # the two chats' texts
 
     def size(text):
-        return len(text) // 4 if "<|tool>" in text else 20
+        return len(text) // 4 if "<|tool>" in text or "<tools>" in text else 20
 
     def found(text):
         """(chat, words it can reuse, words in common) for the chat with the longer beginning."""
@@ -94,6 +124,8 @@ def run(path, options):
             break
         if "cmd" in item:
             ok = True
+            if item["cmd"] == "room":
+                ok, room[0] = moe, item["mb"]
             if item["cmd"] == "save":
                 with open(item["file"], "w", encoding="utf-8") as state:
                     state.write(read_last)
@@ -141,6 +173,8 @@ def run(path, options):
         elif "SLOW" in text and "SLOWLIST" not in text:
             time.sleep(0.5)
         words = ["Hello", " there", " سلام", "<turn|>"][:item["max"]]
+        if moe:     # no end word is sent; these numbers are normal words of this model
+            words = ["Hello", " there", " سلام"][:item["max"]]
         if "QUIET" in text:         # nothing to say
             words = []
         if "BADCALL" in text:       # does not fit the tool's schema
@@ -149,7 +183,15 @@ def run(path, options):
             words = ["Sure. ", "<|tool_call>", "call:light{name:<|\"|>desk", "<|\"|>,level:30}",
                      "<tool_call|>"]
         more = {}
-        if "THINK" in text and "choices" not in item:
+        if moe and "CALL" in text:
+            words = ["Sure.", "<tool_call>", "light\n<arg_key>name</arg_key>\n<arg_value>5</arg_value>\n",
+                     "<arg_key>level</arg_key>\n<arg_value>30</arg_value>\n", "</tool_call>"]
+        if moe and "THINK" in text and "choices" not in item:
+            thought = ["<think>", "Let me", " see.", "</think>"]
+            if text.endswith("<think>"):        # the prompt has opened it
+                thought = thought[1:]
+            words = thought + words
+        elif "THINK" in text and "choices" not in item:
             thought = ["<|channel>", "thought\n", "Let me", " see.", "\n", "<channel|>"]
             if "NOCLOSE" in text:
                 thought = thought[:4]
@@ -179,11 +221,15 @@ def run(path, options):
                 if other and other.get("cmd") == "stop" and other.get("id") == number:
                     say(id=number, cmd="stop", ok=True)
                     break
+                if other and other.get("cmd") == "room":    # it acts at the next step
+                    room[0] = other["mb"]
+                    say(id=None, cmd="room", ok=True)
             say(id=number, done=True, prompt_n=20, cached_n=5, n=count, read_s=0.5, write_s=0.25,
                 passes=3, draft_n=0, draft_ok=0)
             continue
         for n, word in enumerate(words):
-            say(id=number, token=106 if word == "<turn|>" else 1000 + n, text=word)
+            token = (1, 50, 106)[n % 3] if moe else 106 if word == "<turn|>" else 1000 + n
+            say(id=number, token=token, text=word)
         if "TIMES" in text:         # what a newer engine adds, with things that must not be logged
             more = {**more, "cap": 2, "parts": {"read": {"matrix": 3.5, "note": "text"}, "write": {"attention": 1},
                                         "other": {"x": 1}}}

@@ -3,7 +3,10 @@
 The answers of llama.cpp are saved in data/tokens.json. To make them again,
 start llama-server with the Gemma 4 E2B GGUF and run:
     python3 tests/test_tokenizer.py --save http://127.0.0.1:8095
-The test needs GEMMA_GGUF=<path of the GGUF> and a C compiler; without them it is skipped.
+The second kind, byte-level BPE: data/tokens_ling.json, made with a server for the
+Ling 3.0 Tiny GGUF and "--save-ling URL".
+The tests need GEMMA_GGUF / LING_GGUF=<path of the GGUF> and a C compiler; without
+them they are skipped.
 """
 import json
 import os
@@ -18,6 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(HERE, "..", "small_moe", "engine")
 REFS = os.path.join(HERE, "data", "tokens.json")
 GGUF = os.environ.get("GEMMA_GGUF", "")     # the Gemma 4 E2B GGUF, not part of the repository
+LING_REFS = os.path.join(HERE, "data", "tokens_ling.json")
+LING_GGUF = os.environ.get("LING_GGUF", "")
 
 CLI = r"""
 #include <fcntl.h>
@@ -117,21 +122,35 @@ def lines():
     return out
 
 
-def save(url):
+def ling_lines():
+    """The lines above, plus this kind's special words and word borders."""
+    out = lines() + [
+        "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>Hi<|role_end|>",
+        "<tool_call>set_light\n<arg_key>area</arg_key>\n<arg_value>kitchen</arg_value>\n</tool_call>",
+        "<role>OBSERVATION</role>\n<tool_response>\n{\"ok\": true}\n</tool_response><|role_end|>",
+        "<think>\nhm</think><|endoftext|>[CLS][gMASK][PAD157153]<|reserved_token_14|>", "<think <|role_end| >",
+        "I'm sure they'LL say we've 'RE 'd 'T 's'x '", "a'b 'quoted' (’s) «x»", "Ⅻ Ⓐ ² ½ ① ǅ ʰ x² 3½",
+        "  .  ..\n\n  !?\r\n\t\t-- \n x", "a \u00a0\u2003\u3000b\u0085c\u200bd\u2028e\ufeffg", "trailing   \n   ",
+        "\u0001\u001c\x7f \U000e0001 \ue000 \ufffd \U0010ffff \u0378", "e\u0301a\u064b\u0651 हिन्दी ไทย"]
+    return list(dict.fromkeys(out))
+
+
+def save(url, texts, path):
     def ids(text):
         body = json.dumps({"content": text, "add_special": False, "parse_special": True}).encode()
         req = urllib.request.Request(url + "/tokenize", body, {"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.load(r)["tokens"]
 
-    os.makedirs(os.path.dirname(REFS), exist_ok=True)
-    with open(REFS, "w", encoding="utf-8") as f:
-        json.dump([[t, ids(t) if t else []] for t in lines()], f, ensure_ascii=False, separators=(",", ":"))
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump([[t, ids(t) if t else []] for t in texts], f, ensure_ascii=False, separators=(",", ":"))
 
 
-@unittest.skipUnless(os.path.isfile(GGUF), "set GEMMA_GGUF to the Gemma 4 E2B GGUF to run this test")
-@unittest.skipUnless(os.path.isfile(REFS) and shutil.which("gcc"), "needs the saved answers and gcc")
-class TokenizerTest(unittest.TestCase):
+class Compiled(unittest.TestCase):
+    """The C tokenizer with one GGUF packed."""
+    gguf = refs_file = ""
+
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
@@ -142,8 +161,8 @@ class TokenizerTest(unittest.TestCase):
         subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-D_GNU_SOURCE", "-I", ENGINE,
                         src, os.path.join(ENGINE, "tokenizer.c"), "-o", cls.cli], check=True)
         cls.block = os.path.join(cls.dir, "tok.bin")
-        subprocess.run([cls.cli, "pack", GGUF, cls.block], check=True)
-        with open(REFS, encoding="utf-8") as f:
+        subprocess.run([cls.cli, "pack", cls.gguf, cls.block], check=True)
+        with open(cls.refs_file, encoding="utf-8") as f:
             cls.refs = json.load(f)
 
     @classmethod
@@ -159,6 +178,12 @@ class TokenizerTest(unittest.TestCase):
             head, _, piece = line.partition(" x")
             result.append(([int(v) for v in head.split()[1:]], bytes.fromhex(piece)))
         return result
+
+
+@unittest.skipUnless(os.path.isfile(GGUF), "set GEMMA_GGUF to the Gemma 4 E2B GGUF to run this test")
+@unittest.skipUnless(os.path.isfile(REFS) and shutil.which("gcc"), "needs the saved answers and gcc")
+class TokenizerTest(Compiled):
+    gguf, refs_file = GGUF, REFS
 
     def test_equal_to_llama_cpp_and_round_trip(self):
         texts = [t for t, _ in self.refs]
@@ -184,8 +209,47 @@ class TokenizerTest(unittest.TestCase):
         self.assertEqual(raw.decode(), text)
 
 
+@unittest.skipUnless(os.path.isfile(LING_GGUF), "set LING_GGUF to the Ling 3.0 Tiny GGUF to run this test")
+@unittest.skipUnless(os.path.isfile(LING_REFS) and shutil.which("gcc"), "needs the saved answers and gcc")
+class ByteLevelTest(Compiled):
+    gguf, refs_file = LING_GGUF, LING_REFS
+
+    def test_equal_to_llama_cpp_and_round_trip(self):
+        texts = [t for t, _ in self.refs]
+        self.assertEqual(texts, ling_lines())
+        got = self.encode(texts)
+        self.assertEqual([t for (t, want), (ids, _) in zip(self.refs, got) if ids != want], [])
+        # byte for byte; only the unused filler words give no text
+        self.assertEqual([t for t, (_, raw) in zip(texts, got) if raw != t.encode() and "[PAD" not in t], [])
+
+    def test_control_words_as_plain_text(self):
+        (ids, raw), = self.encode(["<role><|role_end|>"], special=0)
+        self.assertNotIn(157151, ids)
+        self.assertNotIn(156895, ids)
+        self.assertEqual(raw, b"<role><|role_end|>")
+
+    def test_broken_utf8(self):
+        def encode(data, special):
+            out = subprocess.run([self.cli, "run", self.block, str(special)], input=b"%d\n%s" % (len(data), data),
+                                 capture_output=True, check=True).stdout
+            return bytes.fromhex(out.split(b" x")[1].decode().strip())
+
+        # as llama.cpp: each wrong byte becomes U+FFFD
+        self.assertEqual(encode(b"a\xc3 \xed", 1), "a\ufffd \ufffd".encode())
+        self.assertEqual(encode(b"\xa7\xd9\x85", 1), "\ufffd\u0645".encode())
+        # fixed text that the engine forces may begin inside a letter
+        self.assertEqual(encode(b"\xa7\xd9\x85 ok", 0), b"\xa7\xd9\x85 ok")
+
+    def test_long_text(self):
+        text = "Hallo wereld, سلام دنیا 🍕\n" * 4000
+        (ids, raw), = self.encode([text])
+        self.assertEqual(raw.decode(), text)
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--save"]:
-        save(sys.argv[2])
+        save(sys.argv[2], lines(), REFS)
+    elif sys.argv[1:2] == ["--save-ling"]:
+        save(sys.argv[2], ling_lines(), LING_REFS)
     else:
         unittest.main()

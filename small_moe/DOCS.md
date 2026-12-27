@@ -1,8 +1,8 @@
-# Pi 5 Home LLM, version 0.3
+# Pi 5 Home LLM
 
-An early version. It runs a language model (Gemma 4 E2B, or E4B) with
-its own small engine. **On one Raspberry Pi 5 (8 GB), version 0.2.2 wrote 10 to 13 words (tokens) a second.** How good its answers
-are is not measured yet.
+An early version. It runs a language model (Gemma 4 E2B or E4B, or Ling 3.0 Tiny) with
+its own small engine. **On one Raspberry Pi 5 (8 GB), version 0.4.0 wrote 18 to 20 words
+(tokens) a second with E2B in short chats.** How good its answers are is only tested a little.
 
 ## First start
 
@@ -29,13 +29,24 @@ are not part of Home Assistant backups.
 | Home commands right, in our test of 15 | 15 | 15 | not measured |
 | Licence of the model | Apache 2.0 | Apache 2.0 | Apache 2.0 |
 
+**Ling 3.0 Tiny (4-bit)**, setting `model`: `ling-3-tiny`, is a second kind of model
+([model page](https://huggingface.co/inclusionAI/Ling-3.0-tiny), MIT licence;
+[files](https://huggingface.co/bartowski/Ling-3.0-tiny-GGUF)). It downloads 4.6 GB, and the
+prepared file adds about 0.7 GB. It works well with tools without thinking (turn **Think
+before answering** off for speed). It needs 3 GB of memory or more: of its many small parts
+only the most used stay in memory, the others are read from the card while it works, so with
+less memory it is slower. **Memory for the model (MB)** sets how much it may use for them
+(0 = automatic). It has no helper that guesses words, and word lists do not apply to it.
+In our test of 48 home jobs (on a PC, with this engine) it did 42 right without thinking, and
+wrote about 110 words for a job. Its speed on a Pi is not measured yet.
+
 **Which one?**
 
 - **E2B**: the best start: small, and good with tools when it thinks first.
 - **E2B Mobile**: the smallest.
 - **E4B**: a little better than E2B, about half as fast. It needs
   about 3.1 GB of memory and about 8.3 GB on the card, and about 9.2 GB free to
-  download and prepare it. Its speed on a Pi is not measured yet.
+  download and prepare it. On one Pi it wrote about 10 words a second in short chats.
 
 The Mobile version stores part of its numbers with 2 bits. On a PC it wrote
 faster (20 against 13 words a second, without guesses), but its answers are weaker:
@@ -66,9 +77,11 @@ The option `model` on the configuration page sets the same choice. It never star
 a download; the dashboard asks for your click.
 
 Word lists and core settings work with every model. The kept tool list belongs to
-one model and is read again after a change. The API name stays `gemma-4-e2b`,
-whichever model is in use. The request list, the log and the cost note which model
-answered; speeds and the price per word use only the answers of the model in use.
+one model and is read again after a change. The API lists the model in use under its
+own name (the setting `model` above). A request may send any name: the model in use
+answers, and the answer says which one it was. The request list, the log and the cost
+note which model answered; speeds and the price per word use only the answers of the
+model in use.
 
 ## Chat box
 
@@ -118,7 +131,7 @@ Off by default. To use it, open the app's **Configuration** page, and under
 **Network** give port 8080 a number.
 
 - `POST /v1/chat/completions`, with or without `stream`
-- `GET /v1/models` and `GET /v1/models/gemma-4-e2b`, with the context, the longest
+- `GET /v1/models` and `GET /v1/models/NAME`: the model in use, with the context, the longest
   advised answer (a quarter of the context) and the price of a word (if you filled
   one in, see Cost). The OpenAI API has no fields for these; the names are those of
   OpenRouter and vLLM, and not every program reads them.
@@ -180,7 +193,7 @@ OpenAI-style server. Give it:
 - Address: `http://HOSTNAME:8080/v1`. HOSTNAME is the internal name of this app;
   the dashboard shows the whole address, and the app's info page shows the name.
   No port needs to be published for this.
-- Model: `gemma-4-e2b`
+- Model: the name of the model in use, for example `gemma-4-e2b`
 - Key: none. If the integration insists on one, type anything.
 
 Then choose that agent in your voice assistant's settings and allow it to control
@@ -196,6 +209,7 @@ pick the wrong one. Integrations that send the old `functions` field do not work
 | Short answer after a home command | Done. | Used when the model writes nothing after an action that worked. Empty = none. |
 | Quiet after | 10 minutes | Without requests for this long, the model's memory is given back, but only if memory is short (see below). |
 | Memory left free | 700 MB | Below this, the model's memory is given back between requests. |
+| Memory for the model (MB) | 0 (automatic) | Only for Ling 3.0 Tiny: memory for its parts, up to 7000. More = faster, less = more room for other apps. It is lowered when memory gets short. |
 | Cores for reading | Auto | 1 to 4, or Auto (all). Fewer leaves cores to Home Assistant. |
 | Cores for writing | Auto | 1 to 4, or Auto: the engine chooses by measuring. More is not always faster. |
 | Longest chat | 8192 words | The context window: question, chat so far and answer together. A list from 2048 up to what the model can take (131072). See below. |

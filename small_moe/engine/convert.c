@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include "convert.h"
+#include "moe.h"
 #include "kernels.h"
 
 // The 32 main directions of the final states, 32 x width f16: basis.bin for
@@ -129,6 +130,18 @@ static const uint8_t *key_value(const Gguf *g, const char *suffix, int *type)
         }
     }
     die("key %s missing", suffix);
+}
+
+// what kind of model the GGUF holds
+static const char *architecture(const Gguf *g)
+{
+    static char name[32];
+    int type;
+    const uint8_t *v = key_value(g, "architecture", &type);
+    uint64_t n;
+    memcpy(&n, v, 8);
+    snprintf(name, sizeof name, "%.*s", type == 8 && n < sizeof name ? (int)n : 0, v + 8);
+    return name;
 }
 
 double key_num(const Gguf *g, const char *suffix)
@@ -295,11 +308,18 @@ static void w_i8(Out *o, const Gguf *g, const char *name, int type, const char *
 
 void w_sketch(Out *o, int width, int n, row_fn row_of, void *from)
 {
-    const uint8_t *basis = width == 1536 ? sme_basis : sme_basis_e4b;
-    if ((width != 1536 && width != 2560) || n % K_GROUP ||
+    if ((width != 1536 && width != 2560) ||
         sme_basis_e4b - sme_basis != SK_DIM * 1536 * 2 ||
         sme_basis_end - sme_basis_e4b != SK_DIM * 2560 * 2)
         die("the output list or a basis file has another shape");
+    w_sketch_basis(o, width, n, width == 1536 ? sme_basis : sme_basis_e4b, row_of, from);
+}
+
+// the same with the directions of another model
+void w_sketch_basis(Out *o, int width, int n, const uint8_t *basis, row_fn row_of, void *from)
+{
+    if ((width != 1536 && width != 2560) || n % K_GROUP)
+        die("the output list has another shape");
     int places = width / 4;
 
     float *u = malloc((size_t)SK_DIM * width * 4), *sign = malloc((size_t)2 * width * 4);
@@ -495,6 +515,12 @@ int sme_convert(const char *source, const char *helper, const char *out)
     const char *gguf = source;
     Gguf g, a;
     gguf_open(&g, gguf);
+    if (!strcmp(architecture(&g), "bailingmoe3")) {     // the model with experts: no helper
+        munmap((void *)g.map, g.size);
+        free(g.t);
+        free(g.k);
+        return moe_convert(gguf, out);
+    }
     gguf_open(&a, helper);
 
     static Out o;

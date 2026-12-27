@@ -218,4 +218,74 @@ void k_fixed_round(float *y, int n, float so);
 void k_n2_rows(int nrows, long stride, const uint8_t *w, const int8_t *a,
                int cols, int32_t *out);
 
+// ---- the model with experts (moe.c) -----------------------------------------
+// Matrix q8x4: blocks of 4 rows x 32 columns, 128 bytes of int8 weights, and 4
+// f16 scales per block in sw[nblk][4]. Byte 16g + 4r + c (g 0..7) is row r,
+// column 4g + c. Arguments and result as k_q4_gemm.
+void k_q8_gemm(int nblk, const uint8_t *w, const float16 *sw, const int8_t *a,
+               const float *sa, int nin, float *out, long prefetch);
+
+// The kernels of this part give the same bits in both versions, floats included.
+
+// Q4_1 weights are d * (n - 8) + offset with one offset per row and 32 columns.
+// The offset part needs, of every piece of 32 input values, sa * (their sum):
+// sum[b * nin + j], b < nblk, j < nin, for a and sa as k_quant_rows writes them.
+void k_block_sums(const int8_t *a, const float *sa, int nblk, int nin, float *sum);
+
+// out[j][row] += off[b][row] * sum[b * nin + j], added in the order of b.
+void k_offsets_add(int nblk, const float16 *off, const float *sum, int nin, float *out);
+
+// Float matrix times vector: y[r] = sum of w[r * cols + c] * x[c]. cols is a
+// multiple of 8. The sum is made in 8 lanes (c mod 8), added as
+// ((l0+l4) + (l2+l6)) + ((l1+l5) + (l3+l7)); other versions must keep that order.
+void k_f32_rows(int nrows, int cols, const float *w, const float *x, float *y);
+
+// The linear attention of one head for one word. m[128][128] is the state, row j
+// belongs to value j. In one pass over m, row by row:
+//   m[j][i] *= keep[i];  d = (v[j] - dot(m[j], k)) * beta;
+//   m[j][i] += k[i] * d;  out[j] = dot(m[j], q) * scale
+// Dot products in 8 lanes as k_f32_rows.
+void k_kda_step(float *m, const float *keep, const float *k, const float *v,
+                const float *q, float beta, float scale, float *out);
+
+// The exp of the next four is our own, the same in both versions (argument held
+// to [-87, 88], relative error below 4e-7).
+
+// y[i] = exp(x[i] * mul). y may be x. Any n.
+void k_exp_mul(float *y, const float *x, float mul, int n);
+
+// y[i] = gate[i] / (1 + exp(-gate[i])) * up[i]. y may be gate or up. Any n.
+void k_silu_mul(float *y, const float *gate, const float *up, int n);
+
+// y[i] = 1 / (1 + exp(-x[i])). y may be x. Any n.
+void k_sigmoid(float *y, const float *x, int n);
+
+// The convolution of the linear attention: s = a[i] * w[4i] + b[i] * w[4i + 1] +
+// c[i] * w[4i + 2] + d[i] * w[4i + 3] (added in this order, fused), y[i] =
+// s / (1 + exp(-s)). n is a multiple of 4.
+void k_conv_silu(float *y, const float *a, const float *b, const float *c,
+                 const float *d, const float *w, int n);
+
+// y[i] = x[i] / sqrt(sum of x^2 + eps). d is a multiple of 8, the sum in 8 lanes
+// as k_f32_rows. y may be x.
+void k_l2_norm(float *y, const float *x, float eps, int d);
+
+// Rotary positions on neighbours (ggml's NORM order): for i < d/2
+// x[2i] = x0 * cos[i] - x1 * sin[i], x[2i + 1] = x0 * sin[i] + x1 * cos[i].
+void k_rope_pairs(float *x, const float *cos, const float *sin, int d);
+
+// acc[i] += rint((double)x[i] * weight * 2^32). Whole numbers, so that the sum
+// of the experts of a word does not depend on which one came first. Any n.
+void k_fix_add(int64_t *acc, const float *x, float weight, int n);
+
+// y[i] = ((float)(acc[i] * 2^-32) + add[i]) + y[i]: the sum of the experts, the
+// shared part and the value before. Any n.
+void k_fix_out(float *y, const int64_t *acc, const float *add, int n);
+
+// rows x (32 nblk) Q4_0 or Q4_1 blocks of a GGUF (step 18 or 20 bytes: f16
+// scale, for Q4_1 also f16 minimum, 16 bytes of nibbles; row after row) -> q4x4:
+// per 4 rows [nblk * 64 weights][nblk * 4 f16 scales]. The minima are not used.
+// rows is a multiple of 4.
+void k_repack_q4(uint8_t *out, const uint8_t *src, int rows, int nblk, int step);
+
 #endif

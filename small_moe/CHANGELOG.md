@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.3
+
+- Long chats use their tools again. Behind a long system text the model often wrote
+  about a tool instead of calling it. The app now adds one short line to your messages
+  when the system text and tools are long (12,000 letters or more). In a test with
+  about 11,000 words of system text and tools, 42 of 44 home commands called a tool;
+  without the line it was 23.
+- A tool call with normal quotes ("light.kitchen") is read correctly. Before, the
+  quotes became part of the name, and the device was not found.
+
 ## 0.3.2
 
 - Two chats stay in memory. A short request from another program no longer makes the

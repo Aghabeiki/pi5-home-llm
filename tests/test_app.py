@@ -282,7 +282,7 @@ class ServerTest(unittest.TestCase):
         for key in ("version", "demo", "engine", "pi", "memory", "model", "layers", "tests",
                     "settings", "history", "requests", "wordlists"):
             self.assertIn(key, s)
-        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.2", None, []))
+        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.3.3", None, []))
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
                                          "context": 8192, "word_list": "all",
@@ -979,6 +979,34 @@ class ToolsTest(unittest.TestCase):
                          ("A  B", [("f", {"a": [1, "x,}"], "b": {"c": None, "d": -2.5}})]))
         for bad in ("<|tool_call>call:g{}<tool_call|>", "<|tool_call>call:f{a:", "<|tool_call>x"):
             self.assertEqual(tools.parse_calls(bad, {"f"}), (bad, []))
+
+    def test_reminder_behind_a_long_beginning(self):
+        user, long = {"role": "user", "content": "Hi"}, {"role": "system", "content": "x " * chat.LONG}
+        done = {"role": "assistant", "content": "Yes"}
+        text = chat.render([long, user, done, user], [LIGHT])
+        self.assertEqual(text.count("Hi" + chat.REMINDER + "<turn|>\n"), 2)
+        self.assertEqual(text.count(chat.REMINDER), 2)
+        self.assertTrue(text.startswith(chat.render([long, user], [LIGHT])))    # nothing is read again
+        self.assertTrue(text.startswith(chat.beginning([long, user], [LIGHT])))
+        for messages, tool_list in (([long, user], ()), ([user], [LIGHT]),
+                                    ([{"role": "system", "content": "short"}, user], [LIGHT])):
+            self.assertNotIn(chat.REMINDER, chat.render(messages, tool_list))
+
+    def test_parse_normal_quotes(self):
+        # in long chats the model sometimes writes JSON's quotes, not its own sign
+        for body, want in (
+                ('{id:"cover.garage"}', {"id": "cover.garage"}),
+                ('{"id": "cover.garage", "n": 5, "l": ["a", "b"], "o": {"x": true}}',
+                 {"id": "cover.garage", "n": 5, "l": ["a", "b"], "o": {"x": True}}),
+                ('{a:"say \\"hi\\", you",b:kitchen light}', {"a": 'say "hi", you', "b": "kitchen light"}),
+                ('{a:"Hello" she said}', {"a": '"Hello" she said'}),
+                ('{a:"open}', {"a": '"open'}),
+                ('{a:%s"x"%s}' % (tools.Q, tools.Q), {"a": '"x"'})):
+            for escaped in (False, True):
+                text = "<|tool_call>call:f%s<tool_call|>" % body
+                if escaped and tools.Q in body:
+                    continue
+                self.assertEqual(tools.parse_calls(text, {"f"}, escaped), ("", [("f", want)]))
 
     def test_stream_holds_back_a_started_call(self):
         calls = server.Calls({"f"})

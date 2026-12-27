@@ -26,7 +26,7 @@ import sdtest
 import tools
 import wordlists
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 LAYERS = 35
 RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
           "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}

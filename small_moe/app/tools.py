@@ -409,6 +409,19 @@ def mend(name, arguments, tools):
 
 _WORD = re.compile(r"[^,:{}\[\]<]+")
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
+_SPACE = re.compile(r"\s*")
+_JSON = json.JSONDecoder(strict=False)
+
+
+def _json_text(s, i):
+    """A string in normal quotes at s[i], as (text, end), or None. In long chats
+    the model sometimes writes JSON's quotes instead of its own quote sign."""
+    try:
+        text, end = _JSON.raw_decode(s, i)
+    except ValueError:
+        return None
+    end = _SPACE.match(s, end).end()
+    return (text, end) if s[end:end + 1] in tuple(":,}]") else None
 
 
 def _parse(s, i, escaped, depth=0):
@@ -418,6 +431,13 @@ def _parse(s, i, escaped, depth=0):
     """
     if depth > 8:
         raise ValueError("too deep")
+    at = _SPACE.match(s, i).end()
+    if s.startswith((Q, "{", "[", '"'), at):
+        i = at
+    if s.startswith('"', i):
+        quoted = _json_text(s, i)
+        if quoted:
+            return quoted
     if s.startswith(Q, i):
         end = s.index(Q, i + len(Q))
         text = s[i + len(Q):end]
@@ -430,8 +450,12 @@ def _parse(s, i, escaped, depth=0):
     if s.startswith("{", i):
         out, i = {}, i + 1
         while not s.startswith("}", i):
+            at = _SPACE.match(s, i).end()
+            quoted = _json_text(s, at) if s.startswith('"', at) else None
             if s.startswith(Q, i):
                 key, i = _parse(s, i, escaped)
+            elif quoted:
+                key, i = quoted
             else:
                 m = _WORD.match(s, i)
                 if not m:

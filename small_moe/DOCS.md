@@ -100,6 +100,10 @@ lists such as `domain` or `device_class` (only if the call does not then reach m
 devices). If that is not enough, the model is asked once more for the same tool,
 held to the form. Tools outside the simple kind are not held to a form.
 
+Behind a long system text the model tends to write about a tool instead of calling
+it. When the system text and the tools have 12,000 letters or more, the app adds one
+line to the end of each user message: "Use a tool if one fits."
+
 **The tool list is kept.** After a request with tools, the app saves what the model
 read of the system text and the tools to one file (about 42 MB for Home
 Assistant's list), and loads it instead of reading it all again. It is written at

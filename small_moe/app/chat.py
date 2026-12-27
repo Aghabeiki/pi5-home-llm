@@ -70,6 +70,15 @@ def response(name, body):
     return "<|tool_response>response:%s{value:%s}<tool_response|>" % (name, tools.value(body))
 
 
+# Behind a long system text the model often writes about a tool instead of calling
+# it. One line at the end of each user message brings it back (tested with 11,000
+# words of system text and tools). Plain words work best: "do not write the call as
+# text" made it do just that. Every user message has the line, so the start of a
+# chat stays the same.
+LONG = 12000            # letters of system text and tools, about 3,000 words
+REMINDER = "\n\nUse a tool if one fits."
+
+
 def beginning(messages, tool_list):
     """The part of the prompt before the first message of the chat: system text and tools."""
     out = ["<bos>"]
@@ -91,6 +100,7 @@ def render(messages, tool_list=()):
     """The whole prompt, ready for the model's next answer."""
     check(messages)
     out = [beginning(messages, tool_list)]
+    remind = bool(tool_list) and len(out[0]) >= LONG
     rest = messages[1:] if messages[0]["role"] in ("system", "developer") else messages
     previous = None         # role of the last message that was not a tool answer
     open_call = None        # "call" or "response" after the last message
@@ -121,6 +131,8 @@ def render(messages, tool_list=()):
         clean = strip_thinking if model else str.strip
         content = "".join(clean(t) for t in parts(m.get("content")))
         out.append(content)
+        if remind and m["role"] == "user" and content:
+            out.append(REMINDER)
         following = next((x["role"] for x in rest[i + 1:] if x["role"] != "tool"), None)
         if calls and not answered:
             out.append("<|tool_response>")

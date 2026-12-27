@@ -26,6 +26,8 @@ double key_num(const Gguf *g, const char *suffix);
 uint64_t key_mask(const Gguf *g, const char *suffix);
 const GTensor *find(const Gguf *g, const char *name, int type);
 const uint8_t *tdata(const Gguf *g, const GTensor *t);
+// n values of a Q6_K row (ggml block_q6_K: 210 bytes for 256 values) as floats
+void q6k_row(const uint8_t *block, float *y, int n);
 
 typedef struct {
     FILE *f;

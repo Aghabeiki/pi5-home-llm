@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.7.0
+
+A version for quality: every part was reviewed and tested again.
+
+- **New page** with four parts: Chat, Models, Activity and Settings. It fits a phone, follows
+  light and dark, and shows tables, lists and right-to-left text in answers. The chat stays in
+  the browser tab, and **Think first** is a switch of each chat. Settings are saved at once.
+  While a long text is read, the page shows how far it is.
+- **Gemma 4 E2B Mobile works.** In all earlier versions, preparing it failed after the download.
+- Settings: a change on the configuration page no longer takes back the other settings that you
+  made on the dashboard. For each setting the latest change counts.
+- Ling: after a start its parts were counted as "not loaded", so they were given back after 10
+  minutes and the next question was slow. Corrected. When other apps take memory while it rests, it
+  now loads only what still fits. Long texts are read with fewer reads from the card.
+- Gemma: two chats with the same system text or tools no longer push each other out of memory.
+- Tool calls that a program asks for (`required`, one function) and `json_schema`: a text is no longer
+  cut after 32 words, quotes and backslashes arrive as they are, lists arrive as lists, and Ling's
+  calls no longer come out garbled. Whole numbers go up to 10^12; fields that may be `null` work.
+- Tools whose description has a free object or `"required": null` are accepted.
+- API: a chat that is too long gives error 400 with `context_length_exceeded` (was 500). `seed`
+  works, `top_p: 0` takes the surest word, `stop` texts do not count inside thoughts. A slow stream
+  sends a comment line every 15 seconds, so that programs do not give up. Requests of programs
+  that have left no longer block the queue.
+- Reading a very long text for more than 30 minutes is no longer stopped.
+- After a crash, the waiting requests are answered by the new start instead of failing, too.
+- The memory needed for long chats was shown too low; the engine keeps two chats.
+- On a processor without the needed instructions (a Pi 4, for example) the app says so.
+
 ## 0.6.0
 
 - New model list. The page shows the model in use, since when, and who asked for it: you, a

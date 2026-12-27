@@ -37,6 +37,11 @@ typedef struct { long late[POOL_MAX], sleeps[POOL_MAX], waits, wait_ns, wakes; }
 void pool_count(int on);
 void pool_counts(PoolCounts *c);
 
+// For a thread that is no worker, such as one that reads from the card: a new
+// thread inherits the one core of the thread that made it. This gives it all of
+// them again.
+void pool_unpin(void);
+
 int pool_size(void);
 void pool_stop(void);
 

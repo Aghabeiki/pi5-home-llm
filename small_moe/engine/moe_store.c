@@ -1,5 +1,6 @@
 // Expert store: RAM slots, loader threads, and the rule for what stays:
-// every use adds 1 to a score that fades by 0.99 per word; the lowest goes.
+// every use adds 1 to a score that fades by 0.99 per word; the lowest goes,
+// but in a long pass not one of a layer that is still to come (store_ahead).
 #define _FILE_OFFSET_BITS 64
 #include <errno.h>
 #include <fcntl.h>
@@ -14,6 +15,7 @@
 
 #include "kernels.h"
 #include "moe_store.h"
+#include "pool.h"
 
 #define ALIGN 4096                      // of direct reads
 #define FADE 0.99
@@ -33,6 +35,7 @@ struct Store {
     const uint8_t *q41;
     Expert *e;
     int limit, count, warm, quit;       // slots allowed and in use
+    int ahead, per;                     // store_ahead
     int *queue, head, tail;             // experts asked for (ring of n + 1)
     int *round, n_round, left;          // experts of the round, not yet handed out
     pthread_t thread[MAX_LOADERS];
@@ -91,13 +94,26 @@ static void load(Store *s, int id, uint8_t *mem, uint8_t *buf)
 }
 
 // ---- slots ----
+// May expert a go before b? An expert not used in this long pass has faded by all
+// its words, though its layer asks for it in a moment: the score alone would
+// throw out just those.
+static int goes_before(const Store *s, int a, int b)
+{
+    int later = a >= s->ahead;
+    if (later != (b >= s->ahead))
+        return !later;
+    if (later && a / s->per != b / s->per)
+        return a / s->per > b / s->per;         // needed last
+    return s->e[a].rank < s->e[b].rank;
+}
+
 // the held, loading and absent ones stay; -1: nothing can go now
 static int lowest(const Store *s)
 {
     int best = -1;
     for (int i = 0; i < s->n; i++) {
         const Expert *e = &s->e[i];
-        if (e->mem && e->state == READY && !e->held && (best < 0 || e->rank < s->e[best].rank))
+        if (e->mem && e->state == READY && !e->held && (best < 0 || goes_before(s, i, best)))
             best = i;
     }
     return best;
@@ -174,6 +190,7 @@ static int warm_next(const Store *s)
 static void *loader(void *arg)
 {
     Store *s = arg;
+    pool_unpin();                                   // not on the main thread's core
     uint8_t *buf = aligned_alloc(ALIGN, STORE_PART * 2);
     if (!buf)
         die("no memory to load experts");
@@ -260,7 +277,8 @@ Store *store_open(const char *gguf, int n, const uint64_t *off, const uint8_t *q
         s->e[i].rank = -INFINITY;
     s->queue = malloc((n + 1) * sizeof *s->queue);
     s->round = malloc(n * sizeof *s->round);
-    s->limit = n;
+    s->limit = s->ahead = n;
+    s->per = 1;
     pthread_mutex_init(&s->lock, NULL);
     pthread_cond_init(&s->work, NULL);
     pthread_cond_init(&s->done, NULL);
@@ -301,6 +319,23 @@ void store_warm(Store *s)
     pthread_mutex_unlock(&s->lock);
 }
 
+// warm stays set when the room is full: nothing more is read then
+int store_warming(Store *s)
+{
+    pthread_mutex_lock(&s->lock);
+    int on = s->warm_loading > 0 || (s->warm && s->count < s->limit);
+    pthread_mutex_unlock(&s->lock);
+    return on;
+}
+
+void store_ahead(Store *s, int from, int per)
+{
+    pthread_mutex_lock(&s->lock);
+    s->ahead = from;
+    s->per = per;
+    pthread_mutex_unlock(&s->lock);
+}
+
 // ---- scores ----
 // kept as a logarithm with the time added: no rank changes while time passes
 static double faded(double rank, double now) { return exp(rank + now * log(FADE)); }
@@ -330,10 +365,11 @@ void store_set_scores(Store *s, const double *score, double now)
 }
 
 // ---- one round ----
-int store_want(Store *s, int *e, int n)
+int store_want(Store *s, int *e, int n, int most)
 {
     pthread_mutex_lock(&s->lock);
-    int k = n < s->limit ? n : s->limit;
+    int k = n < most ? n : most;
+    k = k < s->limit ? k : s->limit;
     // those in RAM to the front, so that they are used before they have to go
     int at = 0;
     for (int i = 0; i < n; i++)

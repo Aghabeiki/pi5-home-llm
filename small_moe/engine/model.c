@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "kernels.h"
+#include "convert.h"
 #include "model.h"
 #include "moe.h"
 #include "pool.h"
@@ -99,6 +100,7 @@ struct Ctx {
     Model *m;
     int len, hi, lo, max;       // lo: oldest word still in the rings after a load
     int top;                    // most words since the last drop: what the memory holds
+    int begin;                  // system text and tools end here, 0: unknown
     int *words;
     Kv kv[MAX_LAYER];
     MoeCtx *moe;                // with experts: made when first needed
@@ -118,7 +120,6 @@ struct Model {
     float theta_s, theta_f;
     Tok *tok;
     uint8_t *listed;            // word list: 1 for the words the model may write
-    int n_listed;
     float *scores;              // helper: one score per word
     // sketch of the output list
     const float *sk_basis, *sk_sign, *sk_f;
@@ -162,7 +163,7 @@ struct Model {
     ExpertStats got;                // counts not yet taken with model_experts
     double got_bytes;           // the same for model_stats
     long room_mb;               // -1: all
-    int quiet, warming, ram_before;
+    int quiet, warming;
     double saved_at;            // of the use file
 };
 
@@ -742,26 +743,7 @@ static void table_row(Model *m, int ple, int id, float *y, int n)
     if (bytes > sizeof buf)
         exit(1);
     table_read(m, buf, bytes, off + (uint64_t)id * bytes);
-    const uint8_t *block = buf;
-    for (int b = 0; b < n / 256; b++, block += 210) {   // ggml block_q6_K
-        const uint8_t *ql = block, *qh = block + 128;
-        const int8_t *sc = (const int8_t *)block + 192;
-        float16 h;
-        memcpy(&h, block + 208, 2);
-        float d = k_f16_to_f32(h);
-        for (int half = 0; half < 2; half++, y += 128, ql += 64, qh += 32, sc += 8)
-            for (int i = 0; i < 32; i++) {
-                int is = i / 16;
-                int q1 = ((ql[i] & 15) | ((qh[i] & 3) << 4)) - 32;
-                int q2 = ((ql[i + 32] & 15) | (((qh[i] >> 2) & 3) << 4)) - 32;
-                int q3 = ((ql[i] >> 4) | (((qh[i] >> 4) & 3) << 4)) - 32;
-                int q4 = ((ql[i + 32] >> 4) | (((qh[i] >> 6) & 3) << 4)) - 32;
-                y[i] = d * sc[is] * q1;
-                y[i + 32] = d * sc[is + 2] * q2;
-                y[i + 64] = d * sc[is + 4] * q3;
-                y[i + 96] = d * sc[is + 6] * q4;
-            }
-    }
+    q6k_row(buf, y, n);
 }
 
 // the scaled word vector
@@ -932,7 +914,7 @@ int ctx_rewind(Ctx *c, int n)
         return c->moe ? moe_ctx_rewind(c->moe, n) : 0;
     n = ctx_keeps(c, n);
     if (!n)
-        c->len = c->hi = c->lo = 0;
+        c->len = c->hi = c->lo = c->begin = 0;
     else
         c->len = n;
     return n;
@@ -960,8 +942,10 @@ void ctx_drop(Ctx *c)
         }
         kv->cap = 0;
     }
-    c->len = c->hi = c->lo = c->top = 0;
+    c->len = c->hi = c->lo = c->top = c->begin = 0;
 }
+
+void ctx_again(Ctx *c, int n) { c->len = n; }
 
 // ---- one pass ----
 int model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *h)
@@ -986,6 +970,8 @@ int model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *
     embed(m, words, nw, m->x);
     for (int t = 0; t < nw; t++) {
         int p = pos0 + t;
+        if (p < c->begin && c->words[p] != words[t])
+            c->begin = 0;               // another beginning is read over it
         c->words[p] = words[t];
         lo_s[t] = p - window + 1 > 0 ? p - window + 1 : 0;
         lo_f[t] = 0;
@@ -1056,13 +1042,13 @@ int model_forward(Ctx *c, const int *words, int nw, const uint8_t *want, float *
 // Two ways. Full: every row of the int8 list, then the best words again, finer.
 // Sketch: signs (55 MB, E4B 90) and 32 main directions rank all words, the best ones
 // are then scored exactly from the int8 list.
-typedef struct { Model *m; float *y; } Out;
+typedef struct { Model *m; float *y; } Scores;
 
 // a few rows for every state, then the next rows: the list is read once
 static void out_item(void *arg, int item, int worker)
 {
     (void)worker;
-    Out *o = arg;
+    Scores *o = arg;
     Model *m = o->m;
     int first = item * OUT_ITEM, end = m->vocab - first < OUT_ITEM ? m->vocab : first + OUT_ITEM;
     for (int r = first; r < end; r += 128) {
@@ -1196,7 +1182,7 @@ static void all_scores(Model *m)
         return;
     double since = clock_s();
     if (m->full) {
-        Out o = { m, m->all };
+        Scores o = { m, m->all };
         par(m, (m->vocab + OUT_ITEM - 1) / OUT_ITEM, out_item, &o);
     } else {
         par(m, m->nh, sketch_state, m);
@@ -1423,20 +1409,25 @@ static int kv_io(FILE *f, Kv *kv, int from, int n, int write)
     return 0;
 }
 
+// Gemma: the chat as after its first n words; the rings must still allow that.
+static int save_words(const Ctx *c, int n, const char *file)
+{
+    FILE *f = fopen(file, "wb");
+    if (!f)
+        return -1;
+    int from = n - RING > oldest(c) ? n - RING : oldest(c);
+    SaveHead h = { "SMECHT3", n, from, c->m->size };
+    int bad = fwrite(&h, sizeof h, 1, f) != 1 || fwrite(c->words, 4, n, f) != (size_t)n;
+    for (int l = 0; l < c->m->n_own && !bad; l++)
+        bad = kv_io(f, (Kv *)&c->kv[l], c->kv[l].sliding ? from : 0, n, 1);
+    return fclose(f) || bad ? -1 : 0;
+}
+
 int ctx_save(const Ctx *c, const char *file)
 {
     if (c->m->moe)
         return c->moe ? moe_ctx_save(c->moe, moe_len(c), file) : -1;
-    FILE *f = fopen(file, "wb");
-    if (!f)
-        return -1;
-    int from = c->len - RING > oldest(c) ? c->len - RING : oldest(c);
-    SaveHead h = { "SMECHT3", c->len, from, c->m->size };
-    int bad = fwrite(&h, sizeof h, 1, f) != 1 ||
-              fwrite(c->words, 4, c->len, f) != (size_t)c->len;
-    for (int l = 0; l < c->m->n_own && !bad; l++)
-        bad = kv_io(f, (Kv *)&c->kv[l], c->kv[l].sliding ? from : 0, c->len, 1);
-    return fclose(f) || bad ? -1 : 0;
+    return save_words(c, c->len, file);
 }
 
 int ctx_load(Ctx *c, const char *file)
@@ -1456,7 +1447,7 @@ int ctx_load(Ctx *c, const char *file)
               h.model != c->m->size || h.n > (uint32_t)c->max || h.from > h.n ||
               h.n - h.from > RING;
     if (!bad) {
-        c->len = c->hi = c->lo = 0;
+        c->len = c->hi = c->lo = c->begin = 0;
         bad = fread(c->words, 4, h.n, f) != h.n;
         for (int l = 0; l < c->m->n_own && !bad; l++) {
             kv_room(&c->kv[l], h.n, c->max);
@@ -1553,7 +1544,6 @@ static Model *moe_model_open(Model *m, const char *path)
     const void *block = moe_tok_block(m->moe);
     if (block)
         m->tok = tok_open(block);
-    m->n_listed = m->vocab;
     m->all = xmalloc((size_t)m->vocab * 4);
     m->room_mb = -1;
     return m;
@@ -1579,7 +1569,6 @@ void model_room(Model *m, long mb)
     if (more && !m->quiet) {            // fill the new room in the background
         moe_warm(m->moe);
         m->warming = 1;
-        m->ram_before = -1;
     }
 }
 
@@ -1607,15 +1596,11 @@ int model_experts_ram(Model *m)
     return m->got.ram;
 }
 
-// Warming has no end to ask for: it is over when the number in RAM stays.
 int model_warming(Model *m)
 {
     if (!m->warming)
         return -1;
-    int ram = model_experts_ram(m);
-    if (ram == m->ram_before)
-        m->warming = 0;
-    m->ram_before = ram;
+    m->warming = moe_warming(m->moe);
     return m->warming;
 }
 
@@ -1648,11 +1633,18 @@ void ctx_mark(Ctx *c)
 
 void ctx_mark_begin(Ctx *c, int n)
 {
-    if (c->moe)
+    if (!c->m->moe)
+        c->begin = n;
+    else if (c->moe)
         moe_ctx_mark_begin(c->moe, n);
 }
 
-int ctx_begin(const Ctx *c) { return c->moe ? moe_ctx_begin(c->moe) : 0; }
+int ctx_begin(const Ctx *c)
+{
+    if (!c->m->moe)
+        return c->begin <= c->len ? c->begin : 0;
+    return c->moe ? moe_ctx_begin(c->moe) : 0;
+}
 
 void ctx_keep_marks(Ctx *c, int n)
 {
@@ -1662,11 +1654,41 @@ void ctx_keep_marks(Ctx *c, int n)
 
 int ctx_last(const Ctx *c, int n, float *h) { return c->moe && moe_ctx_last(c->moe, n, h); }
 
+// Gemma: the words, keys and values of the first n words; in the sliding layers
+// those their rings still hold.
+static int copy_words(const Ctx *from, Ctx *to, int n)
+{
+    if (from == to || n <= 0 || n > to->max || ctx_keeps(from, n) != n)
+        return 0;
+    int lo = n - RING > oldest(from) ? n - RING : oldest(from);
+    for (int l = 0; l < from->m->n_own; l++) {
+        const Kv *a = &from->kv[l];
+        Kv *b = &to->kv[l];
+        kv_room(b, n, to->max);
+        for (int p = a->sliding ? lo : 0; p < n; p++) {
+            size_t at = a->sliding ? p % RING : p, d = a->d;
+            for (int h = 0; h < a->heads; h++) {
+                memcpy(b->head[h].k + at * d, a->head[h].k + at * d, d);
+                memcpy(b->head[h].v + 2 * at * d, a->head[h].v + 2 * at * d, 2 * d);
+                b->head[h].sk[at] = a->head[h].sk[at];
+                b->head[h].sv[at] = a->head[h].sv[at];
+            }
+        }
+    }
+    memcpy(to->words, from->words, (size_t)n * sizeof *to->words);
+    to->len = to->hi = n;
+    to->lo = lo;
+    to->begin = ctx_begin(from) <= n ? ctx_begin(from) : 0;
+    return 1;
+}
+
 int ctx_copy(const Ctx *from, Ctx *to, int n)
 {
-    if (!from->moe || !moe_ctx_copy(from->moe, moe_chat(to), n))
+    if (!from->m->moe ? !copy_words(from, to, n) :
+        !from->moe || !moe_ctx_copy(from->moe, moe_chat(to), n))
         return 0;
-    to->top = n;
+    if (n > to->top)            // the memory of a longer chat before is still there
+        to->top = n;
     return 1;
 }
 
@@ -1674,7 +1696,7 @@ int ctx_save_at(const Ctx *c, int n, const char *file)
 {
     if (c->m->moe)
         return c->moe ? moe_ctx_save(c->moe, n, file) : -1;
-    return n == c->len ? ctx_save(c, file) : -1;
+    return ctx_keeps(c, n) == n ? save_words(c, n, file) : -1;
 }
 
 // ---- opening ----
@@ -1918,7 +1940,6 @@ Model *model_open(const char *path)
     m->theta_f = powf(h->base_full, -2.0f / (float)h->d_full);
     if (h->tok_size)
         m->tok = tok_open(m->map + h->tok_off);
-    m->n_listed = m->vocab;
 
     int nff = 0, nq = m->n_head * (int)h->d_full;
     for (int l = 0; l < m->n_layer; l++)
@@ -1987,9 +2008,19 @@ void model_caps(Model *m, int all, int ram)
     m->cap_ram = ram > 0 ? ram : NO_LIMIT;
 }
 
-void model_tile(Model *m, int kb) { m->tile = (long)kb * 1024; }
+void model_tile(Model *m, int kb)
+{
+    m->tile = (long)kb * 1024;
+    if (m->moe)
+        moe_tile(kb);
+}
 void model_prefetch(Model *m, int bytes) { m->prefetch = bytes; }
-void model_att_floats(Model *m, int on) { m->att_floats = on; }
+void model_att_floats(Model *m, int on)
+{
+    m->att_floats = on;
+    if (m->moe)
+        moe_floats(on);
+}
 
 void model_debug(Model *m, int on)
 {
@@ -2020,8 +2051,8 @@ void model_stats(Model *m, ModelStats *s)
 }
 
 int model_layers(const Model *m) { return m->n_layer; }
-long model_tile_kb(const Model *m) { return m->tile / 1024; }    // 0 with experts
-long model_look_ahead(const Model *m) { return m->prefetch; }
+long model_tile_kb(const Model *m) { return m->moe ? moe_tile_kb() : m->tile / 1024; }
+long model_look_ahead(const Model *m) { return m->moe ? MOE_LOOK_AHEAD : m->prefetch; }
 
 long ctx_bytes(const Ctx *c)
 {
@@ -2095,7 +2126,6 @@ int model_list(Model *m, const char *file)
     }
     free(m->listed);
     m->listed = use;
-    m->n_listed = n;
     return n;
 }
 
@@ -2118,7 +2148,6 @@ void model_wake(Model *m)
         moe_wake(m->moe);
         m->quiet = 0;
         m->warming = 1;
-        m->ram_before = -1;
         return;
     }
     madvise((void *)m->map, m->size, MADV_WILLNEED);
@@ -2172,6 +2201,9 @@ void model_info(const Model *m)
         printf("%s: one word per pass %.1f; a pass with 2 guesses %.1f (%.1f per word at 2.0 words per pass)\n",
                f ? "full list" : "sketch   ", one, three, three / 2);
     }
-    printf("plus per word %.1f KB from the two tables in the source file\n", m->phone ? 5.0 : 8.6);
+    // a row of the word table and one of the per-layer table, as table_row reads them
+    int w = m->width, p = m->n_layer * m->n_ple;
+    double tables = m->phone ? w / 4 + 4 + p / 2 + p / 256 * 4 : (w + p) / 256 * 210;
+    printf("plus per word %.1f KB from the two tables in the source file\n", tables / 1e3);
     printf("file %.0f MB\n", (double)m->size / 1e6);
 }

@@ -121,10 +121,15 @@ class Wordlists:
         if len(name) > 30:          # a name has at most 40 letters
             name = "%d-scripts-%s" % (len(scripts), hashlib.sha256(name.encode()).hexdigest()[:8])
         name += "-extra" if words else ""
-        with open(self.extra_file, "w", encoding="utf-8") as f:
-            f.write("".join(w + "\n" for w in words))
-        self.thread = threading.Thread(target=self._build, args=(gguf, name, scripts, words, use), daemon=True)
-        self.thread.start()
+        try:
+            with open(self.extra_file + ".tmp", "w", encoding="utf-8") as f:
+                f.write("".join(w + "\n" for w in words))
+            os.replace(self.extra_file + ".tmp", self.extra_file)
+            self.thread = threading.Thread(target=self._build, args=(gguf, name, scripts, words, use), daemon=True)
+            self.thread.start()
+        except BaseException:       # a full card, a broken letter: not "building" for ever
+            self.building = False
+            raise
         return True
 
     def _build(self, gguf, name, scripts, words, use):

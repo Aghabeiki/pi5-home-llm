@@ -24,10 +24,17 @@ void store_warm(Store *s);
 void store_used(Store *s, int e, double add, double now);
 void store_scores(Store *s, double now, double *score);         // all n, faded to now
 void store_set_scores(Store *s, const double *score, double now);
-// One round: takes as many of the experts e[0..n) as there is room for, moves
-// those to the front of e, holds them and asks the loaders for the missing ones.
-// Returns how many.
-int store_want(Store *s, int *e, int n);
+// Still reading in the background (store_warm)?
+int store_warming(Store *s);
+// A long pass goes layer after layer: the experts from number `from` on (per of
+// them to a layer) are of layers it has still to come to. They stay; if one of
+// them has to go after all, one of the last layer. from = the number of all
+// experts: no such pass, only the scores count.
+void store_ahead(Store *s, int from, int per);
+// One round: moves those of e[0..n) that are in RAM to the front, takes from
+// there as many as there is room for (at most `most`), holds them and asks the
+// loaders for the missing ones. Returns how many.
+int store_want(Store *s, int *e, int n, int most);
 // Waits until at least one expert of the round is ready and not yet handed out;
 // writes them into out, returns how many, 0 after the last one.
 int store_ready(Store *s, int *out);

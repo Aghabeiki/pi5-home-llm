@@ -16,7 +16,7 @@ configuration:
     description: Only for Ling 3.0 Tiny, which keeps the parts it uses most in memory. More = faster, less = more room for other apps. 0 = automatic. When memory gets short it is lowered anyway.
   context:
     name: Longest chat (context window, in words)
-    description: Question, chat so far and answer together. A full chat of 8192 words needs about 70 MB with Gemma 4 E2B and 190 MB with E4B; one of 131072 words about 770 MB and 1.8 GB.
+    description: Question, chat so far and answer together. At 8192 words, full chats need about 110 MB with Gemma 4 E2B and 300 MB with E4B; at 131072 words about 800 MB and 1.9 GB.
   keep_tool_list:
     name: Keep the tool list
     description: Saves what the model read of a long tool list, so that it need not read it again.
@@ -37,15 +37,15 @@ configuration:
     description: The price of the Pi is spread over this time.
   currency:
     name: Currency
-    description: Up to 3 letters or a sign. Only shown, nothing is converted.
+    description: 1 to 3 letters or currency signs, without a dot or space; anything else is not used. Only shown, nothing is converted.
   model:
     name: Start model
     description: Used after a start of the app. The page and a program's request can change the model in use. E2B is the best start; E2B Mobile is the smallest; E4B is a little better, but slower and larger; Ling 3.0 Tiny is good with tools without thinking and needs 3 GB of memory or more. A model that is not on the card is downloaded only after a click on the dashboard.
   thinking:
     name: Think when the program does not say
-    description: "Used by the chat box here and by programs that say nothing about thinking. Many programs send nothing when thinking is switched off in them: then switch this off, too, and the program decides. A change here counts after the app starts again; the switch on the dashboard counts at once."
+    description: "Used by the chat box here and by programs that say nothing about thinking. Many programs send nothing when thinking is switched off in them: then switch this off, too, and the program decides. A change here counts after the app starts again; the switch under Settings on the dashboard counts at once."
   short_answer:
     name: Short answer after a home command
-    description: What the app answers if the model writes nothing after an action that worked. Empty means only what the model writes.
+    description: What the app answers if the model writes nothing after an action that worked, in one line of at most 100 letters. Empty means only what the model writes.
 network:
   8080/tcp: OpenAI-style chat API, no key (empty = not published)

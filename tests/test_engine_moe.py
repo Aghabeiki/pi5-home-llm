@@ -93,7 +93,7 @@ class Sme:
         tokens, text = [], ''
         while True:
             d = self.line()
-            if d.get('id') != number or 'cmd' in d or 'debug' in d:
+            if d.get('id') != number or 'cmd' in d or 'debug' in d or 'read' in d:
                 self.other.append(d)
             elif 'token' in d:
                 if d['token'] >= 0:
@@ -302,7 +302,6 @@ class Engine(unittest.TestCase):
             if d.get('cmd') == 'warm':
                 break
         self.assertGreater(d['experts']['ram'], 100)
-        self.assertEqual(s.cmd('preload')['ok'], True)
         self.same(s.ask(self.text))
 
     def test_forced(self):
@@ -314,11 +313,11 @@ class Engine(unittest.TestCase):
             r = s.ask(render(question), max=80, choices=chat_ling.choices_calls([one]))
             print('\n      %r' % r['text'])
             self.assertTrue(r.get('complete'))
-            _, calls = chat_ling.parse_calls(r['text'], [name], False, [one])
+            _, calls = chat_ling.parse_calls(r['text'], [one])
             self.assertEqual([c[0] for c in calls], [name])
             self.assertFalse(set(r['tokens']) & set(END_WORDS))
         r = s.ask(render('Lock up, please.'), max=80, choices=chat_ling.choices_calls(TOOLS))
-        _, calls = chat_ling.parse_calls(r['text'], None, False, TOOLS)
+        _, calls = chat_ling.parse_calls(r['text'], TOOLS)
         print('      %r' % r['text'])
         self.assertEqual(len(calls), 1)
 

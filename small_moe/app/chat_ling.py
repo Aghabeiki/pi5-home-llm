@@ -13,11 +13,12 @@ import types
 
 import chat
 import tools as _tools
-from chat import BadChat, arguments, check, parts, thoughts
+from chat import BadChat, arguments, check, finished, parts, thoughts
 
 ROLE_END = "<|role_end|>"
 CHANNEL, CHANNEL_NAME = "<think>", ""       # opens a thought; no name follows it
 THOUGHT, THOUGHT_END = "<think>", "</think>"
+PROMPT_OPENS_THOUGHT = True         # behind the answer's start a mark is only text
 CALL, CALL_END = "<tool_call>", "</tool_call>"
 
 _SYSTEM = "<role>SYSTEM</role>"
@@ -100,9 +101,8 @@ def _earlier_answer(message):
     return "".join(out)
 
 
-def render(messages, tool_list=(), thinking=False):
-    """The whole prompt, ready for the model's next answer."""
-    check(messages)
+@finished
+def render(messages, tool_list, thinking):
     out = [beginning(messages, tool_list)]
     if not _said(messages):
         out.append("detailed thinking " + ("on" if thinking else "off"))
@@ -131,8 +131,13 @@ def _literal(v):
     return v if isinstance(v, str) else _json(v)
 
 
+# A string is written as it is; in a list, as JSON so that the list can be read back.
+_WRITTEN = _tools.Written("", _literal, "raw", _tools.Written('"', _json, "string"))
+
+
+@_tools.not_too_deep
 def _template(function):
-    """One call as a template for the engine. A string is written as it is."""
+    """One call as a template for the engine."""
     start = "%s%s\n" % (CALL, function["name"])
     schema = function.get("parameters")
     if not (isinstance(schema, dict) and schema.get("properties")):
@@ -140,7 +145,7 @@ def _template(function):
     close, end = "</arg_value>\n", "\n" + CALL_END
     out = _tools._object(schema, start, "</arg_value>" + end,
                          lambda k: "<arg_key>%s</arg_key>\n<arg_value>" % k,
-                         "", _literal, function["name"], close)
+                         _WRITTEN, function["name"], close)
     if not schema.get("required"):      # no field at all: no value to close
         last, jump = len(out) - 1, out[1]["jump"]
         out[last]["next"] = [last + 2]
@@ -164,15 +169,18 @@ _JSON_TYPES = {bool: ("boolean",), int: ("integer", "number"), float: ("number",
                list: ("array",), dict: ("object",), type(None): ("null",)}
 
 
-def _types(schema, depth=0):
-    """The type names a schema allows; empty if it does not say."""
+def _types(schema, defs, depth=0):
+    """The type names a schema allows; empty if it does not say. defs: what "$ref" names."""
     if not isinstance(schema, dict) or depth > 4:
         return set()
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        return _types(defs.get(ref.rsplit("/", 1)[-1]), defs, depth + 1)
     t = schema.get("type")
     out = {t} if isinstance(t, str) else {x for x in t if isinstance(x, str)} if isinstance(t, list) else set()
     for word in ("anyOf", "oneOf"):
         for form in schema.get(word) if isinstance(schema.get(word), list) else []:
-            out |= _types(form, depth + 1)
+            out |= _types(form, defs, depth + 1)
     if not out:
         values = schema.get("enum") or ([schema["const"]] if "const" in schema else [])
         if isinstance(values, list):
@@ -180,9 +188,9 @@ def _types(schema, depth=0):
     return out
 
 
-def _value(text, schema):
+def _value(text, schema, defs):
     """What the value between the marks means. What is no JSON stays the text it is."""
-    types_ = _types(schema)
+    types_ = _types(schema, defs)
     if types_ == {"string"}:
         return text
 
@@ -199,49 +207,45 @@ def _value(text, schema):
 
 
 def _schemas(tool_list):
+    """Per tool name: the schemas of its fields, and the ones they name by "$ref"."""
     out = {}
     for t in tool_list or ():
         f = t["function"]
-        properties = (f.get("parameters") or {}).get("properties")
-        out[f["name"]] = properties if isinstance(properties, dict) else {}
+        parameters = f.get("parameters") or {}
+        found = [parameters.get(k) for k in ("properties", "$defs", "definitions")]
+        properties, defs, older = [x if isinstance(x, dict) else {} for x in found]
+        out[f["name"]] = properties, {**older, **defs}
     return out
 
 
-def parse_calls(text, names, escaped=False, tool_list=None):
-    """(plain text, [(name, arguments)]). What cannot be read stays text. names None: any name.
+def _call(text, at, schemas):
+    """(name, arguments, end) of the call at text[at], None if it cannot be read."""
+    m = _HEAD.match(text, at)
+    if not m:
+        return None
+    name, end, args = m.group(1), m.end(), {}
+    properties, defs = schemas.get(name, ({}, {}))
+    while True:
+        a = _ARG.match(text, end)
+        if not a:
+            break
+        key = a.group(1)
+        args[key] = _value(a.group(2), properties.get(key), defs)
+        end = a.end()
+    return (name, args, end + len(CALL_END)) if text.startswith(CALL_END, end) else None
+
+
+def parse_calls(text, tool_list=None):
+    """(plain text, [(name, arguments)]). What cannot be read stays text.
 
     tool_list: the tools of the request; their schemas say which values are strings.
-    escaped: kept for the Gemma side's name; here a string is never escaped.
     """
     schemas = _schemas(tool_list)
-    plain, calls, i = [], [], 0
-    while True:
-        at = text.find(CALL, i)
-        if at < 0:
-            break
-        m = _HEAD.match(text, at)
-        if not m or names is not None and m.group(1) not in names:
-            break
-        end, args = m.end(), {}
-        while True:
-            a = _ARG.match(text, end)
-            if not a:
-                break
-            key = a.group(1)
-            args[key] = _value(a.group(2), schemas.get(m.group(1), {}).get(key))
-            end = a.end()
-        if not text.startswith(CALL_END, end):
-            break
-        plain.append(text[i:at])
-        calls.append((m.group(1), args))
-        i = end + len(CALL_END)
-    plain.append(text[i:])
+    plain, calls = _tools.find_calls(text, CALL, lambda s, at: _call(s, at, schemas))
     if calls:           # the line ends between and after calls are not an answer
         plain = [p for p in plain if p.strip()]
     return "".join(plain), calls
 
 
-tools = types.SimpleNamespace(
-    CALL=CALL, CALL_END=CALL_END, BadTools=_tools.BadTools, TooComplex=_tools.TooComplex,
-    check=_tools.check, choices_calls=choices_calls, choices_json=_tools.choices_json,
-    parse_calls=parse_calls)
+tools = types.SimpleNamespace(choices_calls=choices_calls, choices_json=_tools.choices_json,
+                              parse_calls=parse_calls)

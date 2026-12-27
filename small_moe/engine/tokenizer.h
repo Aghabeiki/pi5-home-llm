@@ -41,6 +41,7 @@ int tok_decode(const Tok *t, int id, char *out);
 int tok_count(const Tok *t);              /* size of the word list */
 int tok_bos(const Tok *t);                /* the start word of the GGUF */
 int tok_is_end(const Tok *t, int id);     /* 1 for the words that end an answer */
+int tok_is_mark(const Tok *t, int id);    /* 1 for control and user defined words */
 size_t tok_block_size(const Tok *t);      /* bytes written by tok_pack */
 
 #endif

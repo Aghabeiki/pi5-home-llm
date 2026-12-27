@@ -12,6 +12,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import struct
 import subprocess
@@ -39,12 +40,12 @@ def no_arm(*also):
     missing = [p for p in (QEMU,) + also if not shutil.which(p)]
     return 'ARM tests need: ' + ', '.join(missing) if missing else None
 
-(Q4_GEMV, Q3_GEMV, Q4_GEMM4, QUANT_ROWS, QUANT_VEC, Q4_GEMM, Q8_ROWS, RMS, SCALE_MUL,
- GELU_MUL, ATTN, SOFTMAX, ADD_VALUES, ROPE, ADD, SKETCH, TURN, BEST, HEADS,
+(QUANT_ROWS, QUANT_VEC, Q4_GEMM, Q8_ROWS, RMS, SCALE_MUL,
+ GELU_MUL, ATTN, SOFTMAX, ROPE, ADD, SKETCH, TURN, BEST, HEADS,
  QUANT_FIXED, N4_GEMM, N2_GEMM, FIXED_OUT, FIXED_ROUND, N2_ROWS,
  MIX_HEADS, MIX_ROUND, TOP_OF, Q8_GEMM, BLOCK_SUMS, OFFSETS_ADD, F32_ROWS, KDA_STEP,
  EXP_MUL, SILU_MUL, SIGMOID, CONV_SILU, L2_NORM, ROPE_PAIRS, FIX_ADD, FIX_OUT,
- REPACK_Q4) = range(42)
+ REPACK_Q4) = range(38)
 SKETCH_PLACES = (384, 640)
 
 
@@ -125,7 +126,6 @@ class Engine(unittest.TestCase):
             GELU_MUL: ('k_gelu_mul', [p, p, p, i], None),
             ATTN: ('k_attn_scores', [p, i, p, l, i, i, p], None),
             SOFTMAX: ('k_softmax', [p, i], None),
-            ADD_VALUES: ('k_add_values', [p, p, l, p, i, i], None),
             ROPE: ('k_rope', [p, p, p, i], None),
             ADD: ('k_add', [p, p, i], None),
             SKETCH: ('k_sketch', [i, p, i, p, p, i], None),
@@ -253,33 +253,6 @@ class Engine(unittest.TestCase):
                 for g, e, s in zip(struct.unpack_from('<%df' % (4 * nin), m_c, out), expect, size):
                     self.assertLessEqual(abs(g - e), 1e-5 * abs(e) + 1e-6 * s, 'C reference')
 
-    def test_old_matrix_kernels(self):
-        """q4_gemv, q3_gemv, q4_gemm4 of kernels.s (pibench uses q3_gemv)."""
-        rng = random.Random(6)
-        for nblk in (1, 2, 3, 40, 96):
-            for kernel, nin in ((Q4_GEMV, 1), (Q4_GEMM4, 4)):
-                m, args, out, expect, size = self.matrix_case(rng, nblk, nin)
-                image = m.done()
-                _, got = self.arm(kernel, args + [out, 256], image)
-                self.close(got, out, expect, size)
-            levels = [-128, 127, -1, 0, 1, 64, -64, 5]
-            m = Memory(rng)
-            block = [[[rng.randrange(8) for _ in range(32)] for _ in range(4)] for _ in range(nblk)]
-            x = [[rng.randint(-128, 127) for _ in range(32)] for _ in range(nblk)]
-            args = [nblk, m.add(b''.join(pack_q3(b) for b in block)),
-                    m.add(f16([1.0] * 4 * nblk), 2), m.add(i8(sum(x, [])), 1),
-                    m.add(f32([0.5] * nblk))]
-            out = m.add(16)
-            args += [out, m.add(i8(levels), 1), 256]
-            _, got = self.arm(Q3_GEMV, args, m.done())
-            terms = [[0.5 * sum(levels[i] * v for i, v in zip(block[b][r], x[b]))
-                      for b in range(nblk)] for r in range(4)]
-            self.close(got, out, [sum(t) for t in terms], [sum(map(abs, t)) for t in terms])
-
-    def close(self, image, at, expect, size):
-        for g, e, s in zip(struct.unpack_from('<%df' % len(expect), image, at), expect, size):
-            self.assertLessEqual(abs(g - e), 1e-5 * abs(e) + 1e-6 * s)
-
     def test_every_single_weight(self):
         """One non-zero weight at a time finds any mix-up in the layout."""
         rng = random.Random(8)
@@ -332,6 +305,25 @@ class Engine(unittest.TestCase):
                 args = [m.add(f32(self.floats(rng, n, kind))), n, m.add(n, 1)]
                 r_arm, r_c, *_ = self.both(QUANT_VEC, args, m.done())
                 self.assertEqual(r_arm, r_c, (n, kind))
+
+    def test_quant_nan(self):
+        """A NaN is not hidden: its scale is NaN and its values 0, in C as on the Pi."""
+        rng = random.Random(19)
+        x = [1.0] * 64
+        x[5] = float('nan')                  # in the first 32 values only
+        for kernel, args, scales, zeros in ((QUANT_VEC, [64], 0, 64), (QUANT_ROWS, [1, 64], 2, 32)):
+            m = Memory(rng)
+            at = [m.add(f32(x))]
+            a, sa = m.add(64, 1), m.add(4 * scales)
+            call = at + args + ([a, sa] if scales else [a])
+            image = m.done()
+            for r, got in (self.arm(kernel, call, image), self.plain_c(kernel, call, image)):
+                first = struct.unpack_from('<f', got, sa)[0] if scales else r
+                self.assertTrue(math.isnan(first), kernel)
+                self.assertEqual(got[a:a + zeros], bytes(zeros), kernel)
+                if scales:                   # the next 32 values are untouched by it
+                    self.assertEqual(struct.unpack_from('<f', got, sa + 4)[0], single(1 / 127))
+                    self.assertEqual(got[a + 32:a + 64], i8([127] * 32))
 
     # ---- output list and vectors ----
 
@@ -421,20 +413,6 @@ class Engine(unittest.TestCase):
                 m.add(80)]
         *_, got, _ = self.both(ATTN, args, m.done())
         self.assertEqual(struct.unpack_from('<20i', got, args[6]), (1024 * 16384,) * 20)
-
-    def test_add_values(self):
-        rng = random.Random(18)
-        for d in (16, 48, 64, 80, 256):
-            for n in (0, 1, 2, 3, 17, 200):
-                stride = d + rng.choice((0, 0, 16, 7))
-                weight = [single(rng.uniform(0, 0.02)) for _ in range(n)]
-                m = Memory(rng)
-                args = [m.add(f32([single(rng.gauss(0, 1)) for _ in range(d)])),
-                        m.add(n * stride, 1), stride, m.add(f32(weight)), n, d]
-                image = m.done()
-                floor = 1e-5 * (1 + 64 * sum(weight))
-                self.both(ADD_VALUES, args, image, [(args[0], d, 1e-5, floor)],
-                          what='d %d n %d' % (d, n))
 
     def test_add_heads(self):
         rng = random.Random(28)
@@ -961,6 +939,23 @@ class Engine(unittest.TestCase):
 
     # ---- programs ----
 
+    def test_nothing_outside_the_buffers(self):
+        """kernel_edges.c: every kernel with its buffers against pages without access."""
+        why = no_arm(CC_ARM[0])
+        if why:
+            self.skipTest(why)
+        source = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'kernel_edges.c')
+        with open(source) as f, open(os.path.join(self.build, 'kernels.h')) as h:
+            calls, declared = f.read(), re.findall(r'^(?:void|float|int) (k_\w+)\(', h.read(), re.M)
+        self.assertEqual([k for k in declared if k + '(' not in calls], [], 'not in kernel_edges.c')
+        program = os.path.join(self.tmp.name, 'edges')
+        run(CC_ARM + ['-mcpu=cortex-a76+fp16', '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
+                      '-static', '-I', self.build, '-o', program, source,
+                      os.path.join(self.build, 'kernels_arm.s')])
+        done = subprocess.run([QEMU, '-cpu', 'cortex-a76', program], env=ENV,
+                              capture_output=True, text=True, timeout=50)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_programs_are_static(self):
         for name in ('kcheck', 'pibench'):
             with open(os.path.join(self.build, name), 'rb') as f:
@@ -976,7 +971,7 @@ class Engine(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stdout)
         lines = [json.loads(line) for line in done.stdout.decode().splitlines()]
         kinds = [(x['test'], x.get('threads'), x.get('kb'), x.get('bytes')) for x in lines]
-        expected = [(t, n, None, None) for t in ('ram_read', 'write_q4', 'write_q3') for n in (1, 2, 3, 4)]
+        expected = [(t, n, None, None) for t in ('ram_read', 'write_q4') for n in (1, 2, 3, 4)]
         expected += [('tile_q4', n, kb, None) for kb in (32, 64, 96, 128, 160, 224, 320, 448, 640)
                      for n in (1, 4)]
         expected += [('prefetch', None, None, b) for b in (0, 256, 512, 1024, 2048)]
@@ -1016,17 +1011,6 @@ def pack_q4(block):
     out = bytearray(64)
     for k, h, i, row, col in positions():
         out[16 * k + i] |= (block[row][col] & 15) << (4 * h)
-    return bytes(out)
-
-
-def pack_q3(block):
-    """block[row][column] = index 0..7 -> 48 bytes (P0, P1, H)."""
-    out = bytearray(48)
-    third_bit = ((2, 3, 0, 1), (6, 7, 4, 5))   # where in H, per group k
-    for k, h, i, row, col in positions():
-        index = block[row][col]
-        out[16 * (k // 2) + i] |= (index & 3) << (2 * (k % 2) + 4 * h)
-        out[32 + i] |= (index >> 2) << third_bit[h][k]
     return bytes(out)
 
 

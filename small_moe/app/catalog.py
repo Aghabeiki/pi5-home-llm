@@ -16,7 +16,7 @@ GEMMA_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
 # server; "size" is what is shown before. "prepared_size" is the file made from
 # it on the Pi, "ram" how much of memory it takes when it is read.
 # "context" is the longest chat the model was made for, in words (tokens).
-# "chat_ram" is what the engine needs for it: bytes at once, and for each word.
+# "chat_ram" is what the engine needs for chats: bytes at once, and for each word (see chat_bytes).
 # "layers" is the number of steps of the model, "note" helps to choose.
 # "talk" is the module that writes the chat text. "sampling" is what the maker
 # sets when the request says nothing. "back" is how many words the engine can go
@@ -24,6 +24,7 @@ GEMMA_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 64}
 # "experts": None, or the model has many small parts ("experts") of "bytes" each,
 # of which only the most used stay in memory; at least "least" of them.
 # "helper": None if the model has no helper that guesses words.
+SECOND_CHAT = 2560      # words
 MODELS = {
     "gemma-4-e2b": {
         "name": "Gemma 4 E2B (4-bit)",
@@ -35,7 +36,7 @@ MODELS = {
         "prepared_size": 16 * 10 ** 8,
         "ram": 16 * 10 ** 8,
         "context": 131072,
-        "chat_ram": (24 * 10 ** 6, 5660),
+        "chat_ram": (48 * 10 ** 6, 5660),
         "helper": HELPER_E2B,
         "layers": 35,
         "note": "The best start: small, and good with tools when it thinks first.",
@@ -56,7 +57,7 @@ MODELS = {
         "prepared_size": 9 * 10 ** 8,
         "ram": 9 * 10 ** 8,
         "context": 131072,
-        "chat_ram": (24 * 10 ** 6, 5660),
+        "chat_ram": (48 * 10 ** 6, 5660),
         "helper": HELPER_E2B,
         "layers": 35,
         "note": "The smallest.",
@@ -77,7 +78,7 @@ MODELS = {
         "prepared_size": 31 * 10 ** 8,
         "ram": 31 * 10 ** 8,
         "context": 131072,
-        "chat_ram": (80 * 10 ** 6, 13380),
+        "chat_ram": (160 * 10 ** 6, 13380),
         "helper": HELPER_E4B,
         "layers": 42,
         "note": "A little better than E2B, about half as fast; needs much more memory and room.",
@@ -98,7 +99,7 @@ MODELS = {
         "prepared_size": 7 * 10 ** 8,
         "ram": 7 * 10 ** 8,                             # without the experts
         "context": 131072,
-        "chat_ram": (90 * 10 ** 6, 3600),
+        "chat_ram": (142 * 10 ** 6, 3600),
         "helper": None,
         "layers": 24,
         "note": "Good with tools even without thinking; it is faster that way. Needs 3 GB of memory "
@@ -128,7 +129,14 @@ def spare(name):
     return MODELS[name]["prepared_size"] + 9 * 10 ** 8
 
 
+def chat_bytes(name, context):
+    """Bytes of memory for the chats when they are full. The engine holds two, which may
+    have `context` words and SECOND_CHAT more between them."""
+    fixed, per_word = MODELS[name]["chat_ram"]
+    return fixed + (context + SECOND_CHAT) * per_word
+
+
 def contexts(name):
     """The lengths of a chat a model can take: [words, bytes of memory when the chat is full]."""
     m = MODELS[name]
-    return [[n, m["chat_ram"][0] + n * m["chat_ram"][1]] for n in CONTEXTS if n <= m["context"]]
+    return [[n, chat_bytes(name, n)] for n in CONTEXTS if n <= m["context"]]

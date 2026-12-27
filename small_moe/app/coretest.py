@@ -115,7 +115,7 @@ class CoreTest:
             job = self.job = self.engine.submit(fields, "test", **more)
         late = lambda: time.monotonic() > deadline
         for kind, value in self.engine.follow(job, late):
-            if kind == "error" and not self.halt:
+            if kind in ("error", "refused") and not self.halt:
                 self.halt = "The test failed: %s" % value
             elif kind == "done" and not value.get("stopped"):
                 return None if self.halt else value

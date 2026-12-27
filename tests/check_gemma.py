@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Checks of the engine against llama.cpp's saved answers (tests/data).
+"""Checks of the engine against llama.cpp's saved answers (data/gemma).
 
-  python3 tests/test_engine.py --sme ./sme [--model gemma.sme] [--only refs,save]
-  python3 tests/test_engine.py --sme ./sme --arm ./sme-arm     # plus qemu
-  python3 tests/test_engine.py --sme ./sme --model gemma-4-e4b.sme --data tests/data/e4b
+  python3 tests/check_gemma.py --sme ./sme [--model gemma.sme] [--only refs,save]
+  python3 tests/check_gemma.py --sme ./sme --arm ./sme-arm     # plus qemu
+  python3 tests/check_gemma.py --sme ./sme --model gemma-4-e4b.sme --data tests/data/gemma/e4b
 
-The saved answers come from tests/data/make_refs.py with
+The saved answers come from data/gemma/make_refs.py with
 llama-server --no-repack --cache-ram 0 -c 4096 -np 1 --port 8094.
 """
 import argparse
@@ -21,7 +21,7 @@ import time
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DATA = os.path.join(HERE, "data")
+DATA = os.path.join(HERE, "data", "gemma")
 NAMES = "en1 en2 en3 nl1 nl2 fa1 fa2 fa3".split()
 FAILED = []
 
@@ -64,6 +64,8 @@ class Sme:
             if "debug" in d:
                 if lines is not None:
                     lines.append(line.rstrip("\n"))
+            elif "read" in d:           # how far a long read is
+                continue
             elif "token" in d:
                 if d["token"] >= 0:
                     tokens.append(d["token"])
@@ -347,7 +349,7 @@ def test_quiet():
 
 
 def test_list():
-    sys.path.insert(0, os.path.join(HERE, "..", "..", "app"))
+    sys.path.insert(0, os.path.join(HERE, "..", "small_moe", "app"))
     import wordlist
     # the word list is made from a GGUF; the phone model's source is none
     gguf = ARGS.list_from if phone_running else source_of(ARGS.model)
@@ -629,7 +631,7 @@ def test_debug():
 
 
 # ---- the phone version of the model, $SME_PHONE_MODEL; skipped without it ----
-PHONE_REF = os.environ.get("SME_PHONE_REF", os.path.join(HERE, "..", "..", "..", "..", "research", "phone"))
+PHONE_REF = os.environ.get("SME_PHONE_REF", "")          # the folder of its saved answers
 phone_running = False
 
 
@@ -770,7 +772,7 @@ def test_arm():
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("--sme", default=os.path.join(HERE, "..", "sme"))
+    p.add_argument("--sme", default=os.path.join(HERE, "..", "small_moe", "engine", "sme"))
     p.add_argument("--arm")
     p.add_argument("--data", default=DATA, help="the saved answers of this model")
     p.add_argument("--model", default=os.environ.get("SME_MODEL"), help="default: $SME_MODEL")

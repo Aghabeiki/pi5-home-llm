@@ -78,27 +78,6 @@ static void q5_0_block(const uint8_t *q, float *y)
     }
 }
 
-static void q6k_row(const uint8_t *block, float *y, int n)     // as convert.c
-{
-    for (int b = 0; b < n / 256; b++, block += 210) {
-        const uint8_t *ql = block, *qh = block + 128;
-        const int8_t *sc = (const int8_t *)block + 192;
-        float d = half(block + 208);
-        for (int m = 0; m < 2; m++, y += 128, ql += 64, qh += 32, sc += 8)
-            for (int l = 0; l < 32; l++) {
-                int is = l / 16;
-                int q1 = ((ql[l] & 15) | ((qh[l] & 3) << 4)) - 32;
-                int q2 = ((ql[l + 32] & 15) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-                y[l] = d * sc[is] * q1;
-                y[l + 32] = d * sc[is + 2] * q2;
-                y[l + 64] = d * sc[is + 4] * q3;
-                y[l + 96] = d * sc[is + 6] * q4;
-            }
-    }
-}
-
 // ---- matrices ----
 // Q4_0 or Q4_1 -> q4x4 (rows over all of a tensor's 2nd and 3rd size); the
 // offsets of Q4_1 (m + 8d) are returned in off[rows/4][nblk][4]

@@ -61,6 +61,8 @@ void k_quant_rows(const float *x, int nin, int cols, int8_t *a, float *sa);
 
 // The same rule with one scale for the whole vector (for k_q8_rows and the chat
 // memory). Returns the scale. Any n.
+// In both, a NaN among the values of one scale makes that scale NaN and its
+// values 0, so that the mistake shows in the results.
 float k_quant_vec(const float *x, int n, int8_t *a);
 
 // out[j][row] = sum over blocks of sw[b][row] * sa[b][j] * sum(w * a[b][j])
@@ -94,15 +96,10 @@ void k_attn_scores(const int8_t *q, int nq, const int8_t *k, long stride,
 // value must be finite.
 void k_softmax(float *x, int n);
 
-// y[j] += sum over i < n of weight[i] * v[i * stride + j], j < d. Put the scale
-// of vector i into weight[i]. d is a multiple of 16.
-void k_add_values(float *y, const int8_t *v, long stride, const float *weight,
-                  int n, int d);
-
-// k_add_values for up to 4 heads that look at the same vectors, with the same
-// results bit for bit: y[h * ystride + j] += sum over i < n of w[4 * i + h] *
-// v[i * stride + j], h < nh (1..4), j < d, added in the order of i. w holds 4
-// per vector, whatever nh is. d is a multiple of 16.
+// Weighted sums of vectors, for up to 4 heads that look at the same vectors:
+// y[h * ystride + j] += sum over i < n of w[4 * i + h] * v[i * stride + j],
+// h < nh (1..4), j < d, added in the order of i. w holds 4 per vector, whatever
+// nh is; the scale of vector i goes into them. d is a multiple of 16.
 void k_add_heads(float *y, long ystride, int nh, const int8_t *v, long stride,
                  const float *w, int n, int d);
 
@@ -138,7 +135,6 @@ void k_add(float *y, const float *x, int n);
 // directions, turned by k_turn). width is 512 * parts, parts 3 (E2B, 1536) or
 // 5 (E4B, 2560). Words are kept in groups of 32. A nibble place is 4 bits.
 #define K_GROUP 32                              // words per group
-#define K_MAX_PLACES 640                        // 2560 / 4
 #define K_MAX_WIDTH 2560
 // the largest table entry for so many places: the 16-bit sums must hold it
 #define K_ENTRY(places) ((places) <= 512 ? 127 : 65535 / (places))
@@ -150,9 +146,10 @@ void k_add(float *y, const float *x, int n);
 // value v at place j, 0..K_ENTRY(places) (the caller shifts it to be >= 0, one
 // scale for the whole state). out[h * ngroup * 32 + w] = sum over j of
 // tab[h][j][nibble of word w at j]: at most 65,280, so 16 bits hold it. Larger
-// entries are not allowed. places is a multiple of 128. Each group is read once for all nh. out is overwritten. To use
-// several threads, split the groups: every call then writes its own block
-// [nh][its ngroup * 32], with state h starting at its ngroup * 32 * h.
+// entries are not allowed. places is a multiple of 128. Each group is read once
+// for all nh. out is overwritten. To use several threads, split the groups:
+// every call then writes its own block [nh][its ngroup * 32], with state h
+// starting at its ngroup * 32 * h.
 void k_sketch(int ngroup, const uint8_t *bits, int nh, const uint8_t *tab,
               uint16_t *out, int places);
 

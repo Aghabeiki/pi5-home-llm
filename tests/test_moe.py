@@ -1,8 +1,10 @@
 """The model with experts.
 
-The new kernels of kernels_ref.c are compared with plain Python. With MOE_FILE
-(a prepared file of the model) in the environment, moe_main.c is built too and
-the engine is checked against itself: the same words give the same bits for any
+The new kernels of kernels_ref.c are compared with plain Python. moe_fuzz.c
+tests the expert store and the engine on a made-up model (small_ling.c, about
+170 MB in a temporary folder), in a random order fixed by MOE_SEED. With MOE_FILE
+(a prepared file of the real model) in the environment, moe_main.c is built too
+and the engine is checked against itself: the same words give the same bits for any
 batch length, number of threads and room for experts, and after mark, rewind,
 save and load. Against another implementation it is compared by hand.
 """
@@ -20,6 +22,8 @@ CC = os.environ.get('CC', 'gcc')
 TESTS = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(os.path.dirname(TESTS), 'small_moe', 'engine')
 MODEL = os.environ.get('MOE_FILE')
+SOURCES = ['moe.c', 'moe_store.c', 'moe_list.c', 'convert_moe.c', 'convert.c', 'convert_phone.c',
+           'model.c', 'tokenizer.c', 'pool.c', 'kernels_ref.c']
 CFLAGS = ['-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-D_GNU_SOURCE=',
           '-march=native', '-I', ENGINE]
 
@@ -133,16 +137,25 @@ class Kernels(unittest.TestCase):
         self.assertEqual(list(acc), [1 + 2 ** 33, -2 ** 32, -1])
 
 
+class SmallModel(unittest.TestCase):
+    def test_store_and_engine(self):
+        seed = os.environ.get('MOE_SEED', '1')
+        with tempfile.TemporaryDirectory() as folder:
+            fuzz = os.path.join(folder, 'moe_fuzz')
+            build(fuzz, [os.path.join(TESTS, 'moe_fuzz.c'), os.path.join(TESTS, 'small_ling.c'),
+                         *SOURCES], ['-O3', '-Wno-error', '-march=native'])
+            done = subprocess.run([fuzz, folder, seed], capture_output=True, text=True,
+                                  timeout=240)
+            self.assertEqual(done.returncode, 0, f'MOE_SEED={seed}\n{done.stdout}{done.stderr}')
+
+
 @unittest.skipUnless(MODEL, 'set MOE_FILE to a prepared file to test the engine with it')
 class Engine(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.dir = tempfile.mkdtemp()
         cls.main = os.path.join(cls.dir, 'moe_main')
-        build(cls.main, [os.path.join(TESTS, 'moe_main.c'), 'moe.c', 'moe_store.c',
-                         'moe_list.c', 'convert_moe.c', 'convert.c', 'convert_phone.c', 'model.c',
-                         'tokenizer.c', 'pool.c', 'kernels_ref.c'],
-              ['-O3', '-Wno-error'])
+        build(cls.main, [os.path.join(TESTS, 'moe_main.c'), *SOURCES], ['-O3', '-Wno-error'])
         r = random.Random(4)
         cls.words = os.path.join(cls.dir, 'words.bin')
         with open(cls.words, 'wb') as f:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of moe_list.c, the short output list of the model with experts.
 
-Always: a made-up list of 4096 words (converter, open, pass, pick, exact, full,
+Always: a made-up list of 4096 words (converter, open, pass, pick, exact scores,
 allowed words, old files without the sketch).
 With SME_MOE=<prepared file with sketch>: against moe.c's full list on random
 states, or on the states in SME_STATES=<file of float32 [n][1536]>; then also
@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import unittest
 
-ENGINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENGINE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "small_moe", "engine")
 SOURCES = ["moe_list.c", "moe.c", "moe_store.c", "convert_moe.c", "convert.c", "convert_phone.c",
            "tokenizer.c", "pool.c", "model.c", "kernels_ref.c"]
 
@@ -96,6 +96,18 @@ static File slurp(const char *path, uint64_t table_off, int n)
     return f;
 }
 
+// the whole list as moe_scores computes it: the reference for the made-up list
+static void full_list(const uint8_t *rows, int v, const float *h, float *out)
+{
+    int8_t a[DIM];
+    float sa[NBLK];
+    k_quant_rows(h, 1, DIM, a, sa);
+    for (int g = 0; g < v / 4; g++) {
+        const uint8_t *w = rows + (size_t)g * GROUP;
+        k_q8_gemm(NBLK, w, (const float16 *)(w + NBLK * 128), a, sa, 1, out + 4 * g, 1024);
+    }
+}
+
 // ---- checks that hold for any list and state ----
 static int by_score(const void *a, const void *b)
 {
@@ -107,10 +119,8 @@ static void sound(MoeList *l, const float *h, int nh, const float *full)
 {
     int v = moe_list_vocab(l), k = moe_list_k(l);
     int *id = malloc(v * 4), *id2 = malloc(v * 4), *first = malloc(v * 4);
-    float *s = malloc(v * 4), *s2 = malloc(v * 4), *first_s = malloc(v * 4), *mine = malloc(v * 4);
+    float *s = malloc(v * 4), *s2 = malloc(v * 4), *first_s = malloc(v * 4);
     long bytes = 0;
-    moe_list_full(l, h, mine, 4);
-    check(!memcmp(mine, full, v * 4));              // the full list: the same bits
     moe_list_pass(l, h, 1, 1);
     int n = moe_list_pick(l, 0, NULL, first, first_s, &bytes);
     check(n == k && bytes > 0 && bytes <= (long)n * GROUP);
@@ -118,8 +128,6 @@ static void sound(MoeList *l, const float *h, int nh, const float *full)
         check(!i || first[i] > first[i - 1]);       // number order
         check(!memcmp(&first_s[i], &full[first[i]], 4));
     }
-    moe_list_exact(l, h, first, n, s);
-    check(!memcmp(s, first_s, n * 4));
     // several states and threads: the same words as alone
     moe_list_pass(l, h, nh, 4);
     for (int t = nh - 1; t >= 0; t--) {
@@ -142,7 +150,7 @@ static void sound(MoeList *l, const float *h, int nh, const float *full)
     check(moe_list_pick(l, 0, allow, id, s, NULL) == 0);
     check(moe_list_pick(l, 0, NULL, id, s, NULL) == k && !memcmp(id, first, k * 4));
     check(moe_list_pick(l, nh, NULL, id, s, NULL) == 0);    // no such state
-    free(id); free(id2); free(first); free(s); free(s2); free(first_s); free(mine); free(allow);
+    free(id); free(id2); free(first); free(s); free(s2); free(first_s); free(allow);
 }
 
 // ---- the made-up list ----
@@ -182,7 +190,7 @@ static void synth(const char *path)
     for (int round = 0; round < 40; round++) {
         for (int t = 0; t < MOE_LIST_STATES; t++)
             made_up(h + (size_t)t * DIM, 8.0f, 0.3f);
-        moe_list_full(l, h, full, 1);
+        full_list(rows, v, h, full);
         for (int w = 0; w < v; w += 511) {      // against plain sums over the rows
             row_of(rows, w, x);
             double dot = 0, size = 0;
@@ -337,6 +345,7 @@ static void real(const char *path, const char *states, int most)
     moe_list_best(l, MOE_LIST_BEST);
     for (int threads = 1; getenv("SME_TIMES") && threads <= 4; threads += 3) {
         pool_start(threads);
+        moe_caps(m, threads, threads);
         int words = n < 200 ? n : 200;
         double whole = 0, pass = 0, pick = 0, five = 0;
         long bp = 0, bf = 0, be = 0;
@@ -346,7 +355,8 @@ static void real(const char *path, const char *states, int most)
             for (int i = 0; i < words; i++) {
                 const float *one = h + (size_t)i * DIM;
                 double a = now();
-                bf = moe_list_full(l, one, full, threads);
+                moe_scores(m, one, full);
+                bf = (long)v / 4 * GROUP;
                 double b = now();
                 bp = moe_list_pass(l, one, 1, threads);
                 double c = now();

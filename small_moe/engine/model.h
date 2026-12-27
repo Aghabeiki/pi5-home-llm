@@ -53,6 +53,9 @@ const int *ctx_words(const Ctx *c);
 int ctx_keeps(const Ctx *c, int n);         // what ctx_rewind(c, n) would keep
 int ctx_rewind(Ctx *c, int n);              // keep n words; returns n, or 0 if lost
 int ctx_top(const Ctx *c);                  // most words since it was last empty of memory
+// Gemma: after ctx_rewind and reading the very same words again, the chat has
+// all n words as before.
+void ctx_again(Ctx *c, int n);
 void ctx_drop(Ctx *c);                      // give its memory back; no words afterwards
 // Appends nw <= model_batch words. h gets the last hidden state (width floats) of
 // every word with want set, in order. want NULL = none.
@@ -107,7 +110,8 @@ int ctx_save(const Ctx *c, const char *file);
 int ctx_load(Ctx *c, const char *file);
 
 // ---- the model with experts (moe.h) ----
-// The same calls serve it; these say how it differs. For Gemma they do nothing.
+// The same calls serve it; these say how it differs. For Gemma they do nothing,
+// but ctx_mark_begin, ctx_begin, ctx_copy and ctx_save_at serve it, too.
 #define LONG_WORDS 2048                     // most words in one pass of it
 int model_batch(const Model *m);            // most words of one model_forward
 int model_helper(const Model *m);           // 1: model_draft can guess

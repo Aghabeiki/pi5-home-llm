@@ -28,6 +28,16 @@ class Stopped(Exception):
     pass
 
 
+def _network(work):
+    """work() only talks to the server: whatever goes wrong there is worth another try."""
+    try:
+        return work()
+    except urllib.error.URLError:       # these say what they are
+        raise
+    except OSError as e:                # a lost route, a broken TLS record
+        raise ConnectionError(e.strerror or str(e))
+
+
 class Downloader:
     """Fetches the files one after the other. A file gets its final name only
     after its checksum was right. The first file is the model, the other its
@@ -164,8 +174,11 @@ class Downloader:
             self.state, self.error = "error", "Download failed: %s" % e
         self.speed = 0.0
 
-    def _retry(self, work):
-        for attempt in range(RETRIES + 1):
+    def _retry(self, work, have=lambda: 0):
+        """work(), tried again after a lost connection. have(): the bytes there are; the
+        tries are counted anew when there are more than ever before."""
+        attempt, most = 0, have()
+        while True:
             try:
                 return work()
             except urllib.error.HTTPError as e:
@@ -175,15 +188,22 @@ class Downloader:
             except (urllib.error.URLError, http.client.HTTPException,
                     ConnectionError, TimeoutError, ValueError) as e:
                 problem = str(getattr(e, "reason", e))
-            if attempt < RETRIES and self.stop_flag.wait(self.pause):
+            attempt += 1
+            if have() > most:
+                attempt, most = 0, have()
+            if attempt > RETRIES:
+                raise Failed("No connection after %d tries (%s). Press “Go on” to continue."
+                             % (attempt, problem))
+            if self.stop_flag.wait(self.pause):
                 raise Stopped
-        raise Failed("No connection after %d tries (%s). Press Download to go on."
-                     % (RETRIES + 1, problem))
 
     def _find(self, item):
         url = "%s/api/models/%s/tree/main" % (self.host, item["repo"])
-        with urllib.request.urlopen(url, timeout=30) as r:
-            files = json.load(r)
+        def listing():
+            with urllib.request.urlopen(url, timeout=30) as r:
+                return json.load(r)
+
+        files = _network(listing)
         for f in files:
             if f.get("path") == item["remote"] and f.get("lfs"):
                 return f["size"], f["lfs"]["oid"]
@@ -211,7 +231,7 @@ class Downloader:
             need = self.size - self.done + self.spare
             if free < need:
                 raise Failed("Not enough space: %.1f GB needed, %.1f GB free." % (need / 1e9, free / 1e9))
-            self._retry(lambda: self._receive(item, part))
+            self._retry(lambda: self._receive(item, part), lambda: self._length(part))
             self._verify(item, part)
         self.state, self.sha_ok = "done", True
 
@@ -239,7 +259,8 @@ class Downloader:
             return
         url = "%s/%s/resolve/main/%s" % (self.host, item["repo"], item["remote"])
         headers = {"Range": "bytes=%d-" % have} if have else {}
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
+        request = urllib.request.Request(url, headers=headers)
+        with _network(lambda: urllib.request.urlopen(request, timeout=30)) as r:
             if have and r.status != 206:
                 have = 0                      # server ignored Range: start again
             elif have and not r.headers.get("Content-Range", "").startswith("bytes %d-" % have):
@@ -250,7 +271,7 @@ class Downloader:
                 while have < size:
                     if self.stop_flag.is_set():
                         raise Stopped
-                    data = r.read(min(CHUNK, size - have))
+                    data = _network(lambda: r.read(min(CHUNK, size - have)))
                     if not data:
                         raise ConnectionError("connection closed early")
                     f.write(data)

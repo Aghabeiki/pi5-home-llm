@@ -2,7 +2,7 @@
 import json
 import re
 
-# A tool result that is plain text and has one of these words is not a success.
+# A tool result with one of these words in a text of it is not a success.
 BAD_WORDS = re.compile(r"error|fail|not found|unable|could not|cannot|can't|unavailable|invalid|denied"
                        r"|not supported|no such", re.IGNORECASE)
 
@@ -10,10 +10,12 @@ BAD_WORDS = re.compile(r"error|fail|not found|unable|could not|cannot|can't|unav
 def _has_error(value, depth=0):
     if depth > 8:
         return True
+    if isinstance(value, str):
+        return bool(BAD_WORDS.search(value))
     if isinstance(value, dict):
         for key, v in value.items():
             name = str(key).lower()
-            if (name.startswith("error") or name in ("is_error", "failed", "exception")) and v:
+            if (name.startswith("error") or name in ("is_error", "iserror", "failed", "exception")) and v:
                 return True
             if name in ("success", "ok") and v is False:
                 return True
@@ -33,8 +35,6 @@ def succeeded(content):
         value = json.loads(content)
     except (ValueError, RecursionError):
         value = content
-    if isinstance(value, str):
-        return not BAD_WORDS.search(value)
     return value is not False and not _has_error(value)
 
 

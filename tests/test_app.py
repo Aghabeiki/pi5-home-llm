@@ -1,10 +1,13 @@
 """Memory rules, download, chat text, word lists, the engine (a fake one) and the web servers."""
+import errno
 import hashlib
 import http.client
 import json
 import os
 import shutil
+import signal
 import socket
+import ssl
 import struct
 import sys
 import tempfile
@@ -22,6 +25,7 @@ sys.dont_write_bytecode = True
 import answers  # noqa: E402
 import catalog  # noqa: E402
 import chat  # noqa: E402
+import chat_ling  # noqa: E402
 import cost  # noqa: E402
 import coretest  # noqa: E402
 import debuglog  # noqa: E402
@@ -32,6 +36,7 @@ import memory  # noqa: E402
 import model  # noqa: E402
 import sdtest  # noqa: E402
 import server  # noqa: E402
+import settings  # noqa: E402
 import state  # noqa: E402
 import tools  # noqa: E402
 import wordlist  # noqa: E402
@@ -106,6 +111,7 @@ SERVED = {"/e/f/": ("model.safetensors", PHONE), "/g/h/": (BIG_STORED, BIG), "/i
 class Fake(BaseHTTPRequestHandler):
     sha = None          # a wrong checksum to give out
     cut = 0             # number of answers that end too early
+    piece = MB          # bytes such an answer still brings
     ranges = []
 
     def log_message(self, *args):
@@ -134,7 +140,7 @@ class Fake(BaseHTTPRequestHandler):
         self.end_headers()
         if Fake.cut and not self.path.startswith("/api/"):
             Fake.cut -= 1
-            body = body[:MB]
+            body = body[:Fake.piece]
         self.wfile.write(body)
 
 
@@ -145,7 +151,7 @@ def serve(srv):
 
 class DownloadTest(unittest.TestCase):
     def setUp(self):
-        Fake.sha, Fake.cut, Fake.ranges = None, 0, []
+        Fake.sha, Fake.cut, Fake.piece, Fake.ranges = None, 0, MB, []
         self.srv = serve(ThreadingHTTPServer(("127.0.0.1", 0), Fake))
         self.dir = tempfile.mkdtemp()
         usage = namedtuple("u", "total used free")
@@ -202,11 +208,50 @@ class DownloadTest(unittest.TestCase):
         self.assertEqual(self.content(d), DATA)
 
     def test_gives_up_after_three_retries(self):
+        Fake.cut, Fake.piece = 99, 0
+        d = self.run_download()
+        self.assertEqual(d.state, "error")
+        self.assertIn("after 4 tries", d.error)
+        self.assertIn("“Go on”", d.error)
+        self.assertEqual(len(Fake.ranges), 4)
+
+    def test_tries_are_counted_anew_while_bytes_come(self):
         Fake.cut = 99
         with mock.patch.object(sys.modules[__name__], "DATA", os.urandom(9 * MB)):
             d = self.run_download()
-        self.assertEqual(d.state, "error")
-        self.assertEqual(len(Fake.ranges), 4)
+            self.assertEqual((d.state, self.content(d)), ("done", DATA), d.error)
+        self.assertGreater(len(Fake.ranges), 9)
+
+    def test_a_server_that_starts_again_each_time_is_given_up(self):
+        Fake.cut = 99
+        real = Fake.do_GET
+
+        def get(handler):
+            del handler.headers["Range"]        # it always sends the file from the start
+            real(handler)
+
+        with mock.patch.object(sys.modules[__name__], "DATA", os.urandom(9 * MB)), \
+                mock.patch.object(Fake, "do_GET", get):
+            d = self.run_download()
+        self.assertEqual((d.state, len(Fake.ranges)), ("error", 5), d.error)
+
+    def test_any_network_error_is_tried_again(self):
+        real = http.client.HTTPResponse.read
+        for error in (ssl.SSLError(1, "decryption failed or bad record mac"),
+                      OSError(errno.EHOSTUNREACH, "No route to host")):
+            reads = []
+
+            def read(response, size=None):
+                if size and size > 1000:
+                    reads.append(size)
+                    if len(reads) == 2:
+                        raise error
+                return real(response, size)
+
+            with mock.patch.object(http.client.HTTPResponse, "read", read):
+                d = self.run_download()
+            self.assertEqual((d.state, self.content(d)), ("done", DATA), d.error)
+            self.assertTrue(d.delete())
 
     def test_wrong_hash(self):
         Fake.sha = "0" * 64
@@ -287,7 +332,7 @@ class ServerTest(unittest.TestCase):
         for key in ("version", "demo", "engine", "pi", "memory", "models", "layers", "tests",
                     "settings", "history", "requests", "wordlists"):
             self.assertIn(key, s)
-        self.assertEqual((s["version"], s["layers"], s["requests"]), ("0.6.0", None, []))
+        self.assertEqual((s["version"], s["layers"], s["requests"]), (state.VERSION, None, []))
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
                                          "expert_mb": 0, "context": 8192, "word_list": "all",
@@ -511,6 +556,21 @@ class EngineBase(unittest.TestCase):
 
 
 
+class UnsuitableTest(unittest.TestCase):
+    def test_a_processor_that_cannot_run_it_is_not_tried_again(self):
+        e = engine.Engine(lambda: ["/bin/sh", "-c", "exit %d" % engine.UNSUITABLE], pauses=(0.01,))
+        e.start()
+        self.addCleanup(e.close)
+        for _ in range(200):
+            if e.error:
+                break
+            time.sleep(0.02)
+        time.sleep(0.5)         # some more turns of its thread
+        self.assertEqual((e.fails, e.status()["state"]), (1, "stopped"))
+        self.assertIn("Raspberry Pi 5", e.error)
+        self.assertEqual(list(e.follow(e.submit({"text": "hi"}))), [("error", e.error)])
+
+
 class EngineTest(EngineBase):
     def test_converted_and_layers(self):
         self.assertEqual(len(self.app.layers()), 35)
@@ -524,7 +584,7 @@ class EngineTest(EngineBase):
         r = json.loads(data)
         self.assertEqual(r["choices"][0]["message"]["content"], "Hello there سلام")
         self.assertEqual(r["choices"][0]["finish_reason"], "stop")
-        self.assertEqual(r["usage"], {"prompt_tokens": 20, "completion_tokens": 4, "total_tokens": 24,
+        self.assertEqual(r["usage"], {"prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23,
                                          "prompt_tokens_details": {"cached_tokens": 5}})
         sent = self.told()[-1]
         self.assertEqual(sent["text"], "<bos><|turn>system\n<|think|>\n<turn|>\n"
@@ -532,7 +592,7 @@ class EngineTest(EngineBase):
         self.assertEqual((sent["temp"], sent["top_k"], sent["top_p"], sent["max"], sent["stop"]),
                          (0, 64, 0.95, 4096, ["x"]))
         entry = self.app.log[-1]
-        self.assertEqual((entry["from"], entry["read"], entry["written"], entry["draft_ok"]), ("api", 15, 4, 2))
+        self.assertEqual((entry["from"], entry["read"], entry["written"], entry["draft_ok"]), ("api", 15, 3, 2))
         with open(os.path.join(self.dir, "requests.json")) as f:
             self.assertNotIn("Hello", f.read())
 
@@ -617,8 +677,9 @@ class EngineTest(EngineBase):
 
     def test_engine_error_line(self):
         status, data = self.ask("FAIL")
-        self.assertEqual(status, 500)
+        self.assertEqual(status, 400)
         self.assertIn("too long", data)
+        self.assertEqual(self.app.engine.status()["error"], "")     # not an error of the engine
         self.assertEqual(self.ask("hi")[0], 200)
 
     def test_restart_after_crash_with_growing_pause(self):
@@ -775,6 +836,141 @@ class EngineTest(EngineBase):
         self.wait(lambda: self.app.engine.pid() is None)
 
 
+    def job(self, text, **more):
+        return self.app.ask(dict({"messages": [{"role": "user", "content": text}]}, **more), "api").job
+
+    def starts(self):
+        return len([x for x in self.told() if "args" in x])
+
+    def test_engine_dies_while_it_loads_for_a_request(self):
+        e = self.app.engine
+        e.send("quiet")
+        self.wait(lambda: e.quiet)
+        real = e._write
+
+        def write(message):
+            if message.get("cmd") == "wake":        # as when Linux ends it for want of memory
+                os.kill(e.process.pid, signal.SIGKILL)
+                e.process.wait()
+            real(message)
+
+        with mock.patch.object(e, "_write", write):
+            status, data = self.ask("hi")
+        self.assertIn("The engine stopped (code -9)", data)
+        self.assertNotIn("handling", data)
+
+    def test_those_who_leave_free_their_place(self):
+        e = self.app.engine
+        events = e.follow(self.job("LONG"))
+        next(events)
+        waiting = [self.job("hi") for _ in range(engine.QUEUE - 1)]
+        with self.assertRaises(engine.Unavailable):
+            self.job("hi")
+        for job in waiting:
+            e.cancel(job)
+        self.assertEqual((e.waiting, e.status()["waiting"]), (1, 0))
+        last = self.job("hi")
+        events.close()
+        self.assertEqual(list(e.follow(last))[-1][0], "done")
+        self.wait(lambda: e.waiting == 0)
+
+    def test_a_crash_does_not_fail_those_who_wait(self):
+        self.app.engine.pauses = (0.3,)
+        jobs = [self.job("CRASH"), self.job("hi"), self.job("hi")]
+        self.assertEqual([list(self.app.engine.follow(j))[-1][0] for j in jobs], ["error", "done", "done"])
+
+    def test_an_engine_that_hangs_after_stop_is_ended_soon(self):
+        e = self.app.engine
+        e.stop_silence = 0.5
+        job = self.job("LONG")
+        events = e.follow(job)
+        next(events)
+        os.kill(e.pid(), signal.SIGSTOP)
+        e.cancel(job)
+        start = time.monotonic()
+        self.assertEqual(list(events)[-1], ("error", "The engine stopped during the answer."))
+        self.assertLess(time.monotonic() - start, 5)
+        self.assertEqual(self.ask("hi")[0], 200)
+
+    def test_exit_code_of_an_engine_that_is_still_ending(self):
+        with mock.patch("builtins.print"):
+            status, data = self.ask("LINGER")
+        self.assertEqual(status, 500, data)
+        self.assertIn("code 3", self.app.engine.status()["error"])
+
+    def test_wait_while_nothing_comes(self):
+        self.app.engine.wait_every = 0.1
+        kinds = [kind for kind, _ in self.app.engine.follow(self.job("SLOW"))]
+        self.assertGreaterEqual(kinds.count("wait"), 2, kinds)
+        self.assertEqual((kinds[-1], "text" in kinds), ("done", True))
+
+    def test_an_error_line_is_about_one_request(self):
+        e = self.app.engine
+        self.assertEqual(list(e.follow(self.job("FAIL"))), [("refused", "too long")])
+        self.assertEqual(e.status()["error"], "")
+
+    def test_engine_error_goes_once_it_answers_again(self):
+        e, first = self.app.engine, self.app.engine.pid()
+        with mock.patch("builtins.print"):
+            os.kill(first, signal.SIGKILL)
+            self.wait(lambda: e.pid() not in (None, first))
+        self.assertIn("stopped", e.status()["error"])
+        list(e.follow(self.job("FAIL")))            # no good answer, but it answers
+        self.assertEqual(e.status()["error"], "")
+
+    def test_how_far_the_reading_is(self):
+        e = self.app.engine
+        e.silence = 0.5         # each line starts the clock anew: the reading takes longer than this
+        self.assertIsNone(e.status()["reading"])
+        job = self.job("SLOW")
+        self.wait(lambda: e.status()["reading"] in ([2, 4], [3, 4]))
+        self.assertEqual(self.app.state()["engine"]["reading"][1], 4)
+        self.assertEqual(list(e.follow(job))[-1][0], "done")
+        self.assertIsNone(e.status()["reading"])
+
+    def test_error_line_of_an_unreadable_request(self):
+        self.app.engine.silence = 3
+        self.assertEqual(list(self.app.engine.follow(self.job("UNREADABLE"))),
+                         [("refused", "the line could not be read")])
+
+    def test_seed(self):
+        for seed in (0, 7, 2 ** 32 - 1):
+            self.assertEqual(self.ask("hi", seed=seed)[0], 200)
+            self.assertEqual(self.told()[-1]["seed"], seed)
+        for more in ({}, {"seed": None}):
+            self.assertEqual(self.ask("hi", **more)[0], 200)
+            self.assertNotIn("seed", self.told()[-1])
+        for bad in (-1, 2 ** 32, 1.5, "1", True):
+            self.assertEqual(self.ask("hi", seed=bad)[0], 400, bad)
+
+    def test_max_tokens_counts_when_the_newer_field_is_null(self):
+        self.assertEqual(self.ask("hi", max_completion_tokens=None, max_tokens=50)[0], 200)
+        self.assertEqual(self.told()[-1]["max"], 50)
+
+    def test_word_list_in_use_built_again_starts_the_engine_once(self):
+        first = self.app.engine.pid()
+        self.assertTrue(self.app.wordlists.build(["latin"], "", True))
+        self.app.wordlists.thread.join(10)
+        self.wait(lambda: self.app.engine.pid() not in (None, first) and self.starts() == 2)
+        self.app.tick()
+        time.sleep(0.05)
+        self.assertTrue(self.app.wordlists.build(["latin"], "", True))
+        self.app.wordlists.thread.join(10)
+        time.sleep(0.5)
+        self.app.tick()
+        self.wait(lambda: self.starts() == 3)
+        self.app.tick()
+        time.sleep(0.5)
+        self.assertEqual(self.starts(), 3)
+
+    def test_file_of_a_stopped_card_test_is_removed(self):
+        path = os.path.join(self.dir, sdtest.TEMP)
+        with open(path, "wb") as f:
+            f.write(b"x")
+        state.Tests(self.dir, lambda: None, "/nonexistent")
+        self.assertFalse(os.path.exists(path))
+
+
 def tool(name, properties, required=()):
     return {"type": "function", "function": {"name": name, "parameters": {
         "type": "object", "properties": properties, "required": list(required)}}}
@@ -803,12 +999,13 @@ def matches(template, text):
             ends = [at + len(v) for v in part["one_of"] if text.startswith(v, at)]
         else:
             ends = []
-            for end in range(at if "string" in part else at + 1, len(text) + 1):
+            for end in range(at + 1 if "int" in part else at, len(text) + 1):
                 piece = text[at:end]
                 if "int" in part:
                     fits = piece.lstrip("-").isdigit() and part["int"][0] <= int(piece) <= part["int"][1]
                 else:
-                    fits = tools.Q not in piece and len(piece.split()) <= part["string"]
+                    most = part.get("raw", part.get("string"))      # letters; below 0: any
+                    fits = tools.Q not in piece and (most < 0 or len(piece) <= most)
                 if fits:
                     ends.append(end)
         return any(go(j, end) for end in ends for j in part.get("next", [i + 1]))
@@ -842,7 +1039,7 @@ class ToolsTest(unittest.TestCase):
             text = "<|tool_call>call:light{%s}<tool_call|>" % ",".join(
                 "%s:%s" % (k, tools.value(v)) for k, v in tools.pairs(args))
             self.assertTrue(self.allowed(c, text), text)
-            self.assertEqual(tools.parse_calls(text, {"light"}), ("", [("light", args)]))
+            self.assertEqual(tools.parse_calls(text), ("", [("light", args)]))
         for bad in ("level:101,name:%sa%s" % (q, q), "level:3", "name:desk", "on:true"):
             self.assertFalse(self.allowed(c, "<|tool_call>call:light{%s}<tool_call|>" % bad), bad)
         self.assertEqual(tools.choices_calls([tool("t", {})]),
@@ -939,7 +1136,7 @@ class ToolsTest(unittest.TestCase):
             text = "<|tool_call>call:%s{%s}<tool_call|>" % (
                 name, ",".join("%s:%s" % (k, tools.value(v)) for k, v in tools.pairs(args)))
             self.assertTrue(self.allowed(made, text), text)
-            self.assertEqual(tools.parse_calls(text, {name})[1], [(name, args)])
+            self.assertEqual(tools.parse_calls(text)[1], [(name, args)])
         for bad in ("light__HassLightSet{brightness:101}", "light__HassLightSet{domain:[%sfan%s]}" % (q, q),
                     "intent__HassSetPosition{}", "media_player__HassSetVolumeRelative{volume_step:%sx%s}" % (q, q),
                     "climate__HassClimateSetTemperature{name:%sa%s}" % (q, q), "unknown{}"):
@@ -956,19 +1153,18 @@ class ToolsTest(unittest.TestCase):
         with self.assertRaises(tools.TooComplex):
             tools.choices_json({"type": "string"})
 
-    def test_escapes(self):
+    def test_text_is_as_written(self):
         q = tools.Q
-        text = "<|tool_call>call:f{a:%ssay \\\"hi\\\"%s}<tool_call|>" % (q, q)
-        self.assertEqual(tools.parse_calls(text, {"f"}, True)[1], [("f", {"a": 'say "hi"'})])
-        self.assertEqual(tools.parse_calls(text, {"f"})[1], [("f", {"a": 'say \\"hi\\"'})])
+        text = "<|tool_call>call:f{a:%sC:\\new \\\"x\\\"%s}<tool_call|>" % (q, q)
+        self.assertEqual(tools.parse_calls(text)[1], [("f", {"a": 'C:\\new \\"x\\"'})])
 
     def test_parse(self):
         q = tools.Q
         text = "A <|tool_call>call:f{a:[1,%sx,}%s],b:{c:null,d:-2.5}}<tool_call|> B" % (q, q)
-        self.assertEqual(tools.parse_calls(text, {"f"}),
+        self.assertEqual(tools.parse_calls(text),
                          ("A  B", [("f", {"a": [1, "x,}"], "b": {"c": None, "d": -2.5}})]))
-        for bad in ("<|tool_call>call:g{}<tool_call|>", "<|tool_call>call:f{a:", "<|tool_call>x"):
-            self.assertEqual(tools.parse_calls(bad, {"f"}), (bad, []))
+        for bad in ("<|tool_call>call:f{a:", "<|tool_call>x"):
+            self.assertEqual(tools.parse_calls(bad), (bad, []))
 
     def test_nothing_added_behind_a_long_beginning(self):
         system = {"role": "system", "content": "x " * 10000}
@@ -985,11 +1181,8 @@ class ToolsTest(unittest.TestCase):
                 ('{a:"Hello" she said}', {"a": '"Hello" she said'}),
                 ('{a:"open}', {"a": '"open'}),
                 ('{a:%s"x"%s}' % (tools.Q, tools.Q), {"a": '"x"'})):
-            for escaped in (False, True):
-                text = "<|tool_call>call:f%s<tool_call|>" % body
-                if escaped and tools.Q in body:
-                    continue
-                self.assertEqual(tools.parse_calls(text, {"f"}, escaped), ("", [("f", want)]))
+            text = "<|tool_call>call:f%s<tool_call|>" % body
+            self.assertEqual(tools.parse_calls(text), ("", [("f", want)]))
 
     def test_stream_holds_back_a_started_call(self):
         calls = server.Calls({"f"})
@@ -1228,9 +1421,13 @@ class ThinkingTest(EngineBase):
         self.assertIs(self.app.settings.get()["thinking"], True)
         for bad in ("yes", 1, None):
             self.assertEqual(post({"thinking": bad}), 400, bad)
-        with open(options, "w") as f:                      # the configuration page is newer
+        with open(options, "w") as f:                      # another setting is changed there
             json.dump({"thinking": False, "reserve_mb": 800}, f)
-        self.assertIs(self.app.settings.get()["thinking"], False)
+        self.assertEqual((self.app.settings.get()["thinking"], self.app.settings.get()["reserve_mb"]), (True, 800))
+        self.assertEqual(post({"thinking": False}), 200)
+        with open(options, "w") as f:                      # this one is changed there: the latest
+            json.dump({"thinking": True, "reserve_mb": 800}, f)
+        self.assertIs(self.app.settings.get()["thinking"], True)
         with open(os.path.join(HERE, "..", "small_moe", "config.yaml")) as f:
             config = f.read()
         self.assertIn("\n  thinking: true\n", config)
@@ -1250,9 +1447,13 @@ class ThinkingTest(EngineBase):
                     self.assertEqual(lines[-1][1]["think"], want, more)
                     self.assertEqual(self.app.log[-1]["think"], want)
                     self.assertEqual("<|think|>" in self.sent()["text"], want.startswith("on"))
-        list(self.app.engine.follow(self.app.ask(    # the chat box says nothing
-            {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high"}, "chat").job))
-        self.assertEqual(self.app.log[-1]["think"], "off, setting")
+        port = self.server(server.Dashboard)
+        for more, want in (({}, "off, setting"), ({"think": True}, "on, asked")):    # the chat box's switch
+            body = dict({"messages": [{"role": "user", "content": "hi"}]}, **more)
+            count = len(self.app.log)
+            self.assertEqual(self.request(port, "/api/chat", body, {"X-Small-Moe": "1"})[0], 200)
+            self.wait(lambda: len(self.app.log) > count)
+            self.assertEqual(self.app.log[-1]["think"], want)
 
     def test_request_fields(self):
         def check(more, want, setting=True):
@@ -1285,6 +1486,15 @@ class ThinkingTest(EngineBase):
                         {"chat_template_kwargs": {"enable_thinking": "false"}}):
             check(unknown, True)
             check(unknown, False, False)
+
+    def test_the_engine_is_told_where_the_beginning_ends(self):
+        messages = [{"role": "system", "content": "Be brief. ü"}, {"role": "user", "content": "hi"}]
+        self.post(messages=messages)
+        sent = self.sent()
+        head = chat.beginning(messages, [], True)
+        self.assertEqual(sent["text"].encode()[:sent["mark"]].decode(), head)
+        self.post()                         # neither system text nor tools: nothing to keep
+        self.assertNotIn("mark", self.sent())
 
     def test_only_max_tokens_ends_an_answer(self):
         for limit in (1, 100, 5000):
@@ -1774,7 +1984,7 @@ class OldThreadsTest(unittest.TestCase):
             if value is not None:
                 with open(os.path.join(folder, name), "w") as f:
                     json.dump(value, f)
-        s = state.Settings(folder)
+        s = settings.Settings(folder)
         s.take_over()
         got = s.get()
         return s, (got["read_cores"], got["write_cores"], got["reserve_mb"])
@@ -1803,7 +2013,7 @@ class ContextOptionTest(unittest.TestCase):
         def options(value):
             with open(os.path.join(folder, "options.json"), "w") as f:
                 json.dump({"context": value}, f)
-        s = state.Settings(folder)
+        s = settings.Settings(folder)
         for value, want in (("16384", 16384), (16384, 16384), ("many", 8192), ("", 8192), ("999999", 8192)):
             options(value)
             self.assertEqual(s.get()["context"], want)
@@ -1954,7 +2164,7 @@ class CostTest(unittest.TestCase):
     """The arithmetic of the cost, with two examples worked out by hand."""
 
     def settings(self, **more):
-        return dict(state.DEFAULTS, **more)
+        return dict(settings.DEFAULTS, **more)
 
     def test_only_electricity(self):
         # 5 W at 0.40 a kWh: 0.005 kW x 0.40 = 0.002 an hour; two hours of work = 0.004
@@ -1991,10 +2201,10 @@ class CostTest(unittest.TestCase):
 
     def test_settings_values(self):
         good = {"power_price": 0.25, "power_watts": 0, "device_price": 5000, "device_years": 0.5, "currency": "Fr."}
-        self.assertEqual(state.clean_settings(dict(good, currency="CHF")), dict(good, currency="CHF"))
+        self.assertEqual(settings.clean_settings(dict(good, currency="CHF")), dict(good, currency="CHF"))
         for key in cost.LIMITS:
             for bad in (float("nan"), float("inf"), True, False, "1", None, -1, 10 ** 30):
-                self.assertEqual(state.clean_settings({key: bad}), {}, (key, bad))
+                self.assertEqual(settings.clean_settings({key: bad}), {}, (key, bad))
         for text in ("€", "EUR", "$", "kr", "﷼"):
             self.assertTrue(cost.good_currency(text), text)
         for text in ("", "EURO", "<b>", "1", " €", 5, None):
@@ -2017,11 +2227,15 @@ class CostTest(unittest.TestCase):
         with open(os.path.join(folder, "settings.json"), "w") as f:
             json.dump({"options": {"reserve_mb": 700}, "values": {"reserve_mb": 900}}, f)
         with open(os.path.join(folder, "options.json"), "w") as f:     # the new options, at their defaults
-            json.dump(state.DEFAULTS, f)
-        self.assertEqual(state.Settings(folder).get()["reserve_mb"], 900)
+            json.dump(settings.DEFAULTS, f)
+        self.assertEqual(settings.Settings(folder).get()["reserve_mb"], 900)
         with open(os.path.join(folder, "options.json"), "w") as f:
-            json.dump(dict(state.DEFAULTS, power_price=0.3), f)        # the configuration page wins
-        self.assertEqual(state.Settings(folder).get()["reserve_mb"], 700)
+            json.dump(dict(settings.DEFAULTS, power_price=0.3), f)        # another setting: it stays
+        got = settings.Settings(folder).get()
+        self.assertEqual((got["reserve_mb"], got["power_price"]), (900, 0.3))
+        with open(os.path.join(folder, "options.json"), "w") as f:
+            json.dump(dict(settings.DEFAULTS, reserve_mb=800), f)          # this one: the page wins
+        self.assertEqual(settings.Settings(folder).get()["reserve_mb"], 800)
 
 
 class CostAppTest(EngineBase):
@@ -2058,7 +2272,8 @@ class CostAppTest(EngineBase):
                     {"device_years": 0}, {"currency": "EURO"}):
             status, data = self.request(port, "/api/settings", bad, self.PAGE)
             self.assertEqual(status, 400, bad)
-            self.assertIn("currency", data)
+            self.assertIn("The currency is" if "currency" in bad else "shown limits", data)
+            self.assertEqual("currency" in data, "currency" in bad)
         new = {"power_price": 0.36, "power_watts": 10, "device_price": 157.788, "currency": "kr"}
         self.assertEqual(self.request(port, "/api/settings", new, self.PAGE)[0], 200)
         with mock.patch("builtins.print") as printed:
@@ -2509,6 +2724,45 @@ class ModelsTest(EngineBase):
         self.app.tick()
         self.assertEqual((self.app.in_use(), self.app.model_problem), (MOBILE, ""))
 
+    def test_start_model_returns_after_it_is_prepared_again(self):
+        self.get(MOBILE)
+        self.app.engine.close()
+        with open(self.app.converters[D].out, "r+b") as f:
+            f.write(b"SMEG4v1\0")                   # as an older version prepared it
+        self.app = self.restarted()
+        self.app.tick()
+        self.assertEqual(self.app.in_use(), MOBILE)
+        self.wait(lambda: self.app.ready(D) and not self.app.converters[D].running)
+        self.assertEqual((self.app.in_use(), self.app._by), (D, "start"))
+
+    def test_back_also_when_the_card_is_full(self):
+        self.get(MOBILE)
+        with mock.patch.dict(os.environ, FAKE_CRASH=MOBILE + ".sme"), mock.patch("builtins.print"):
+            self.assertEqual(self.post("/api/model/use", {"model": MOBILE})[0], 200)
+            with mock.patch.object(self.app.settings, "set", side_effect=OSError(28, "No space left")):
+                def look():
+                    try:
+                        self.app.tick()
+                    except OSError:
+                        pass
+                    return self.app.model_problem
+                self.wait(look)
+                self.assertEqual(self.app.in_use(), D)
+
+    def test_a_refused_delete_keeps_the_model_in_use(self):
+        self.get(MOBILE)
+        with mock.patch.object(state, "GONE", 0.1), mock.patch.object(self.app.engine, "drop", return_value=True):
+            self.assertEqual(self.post("/api/model/remove", {"model": D})[0], 400)
+        m = self.models()
+        self.assertEqual((m["in_use"], m["by"], m["why"], m[D]["ready"]), (D, "start", "", True))
+
+    def test_message_goes_when_the_model_answers_after_all(self):
+        self.app.model_problem = "“%s” did not start 3 times in a row." % catalog.MODELS[D]["name"]
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.wait(lambda: not self.app.model_problem)
+        self.assertEqual(self.restarted().model_problem, "")
+
+
     def test_one_more_entry_in_the_table(self):
         third = dict(catalog.MODELS[MOBILE], name="Third", stored="third.safetensors", prepared="third.sme")
         with mock.patch.dict(catalog.MODELS, {"third": third}):
@@ -2590,7 +2844,7 @@ class ModelsTest(EngineBase):
     def test_contexts_of_e4b(self):
         offered = dict(catalog.contexts(E4B))
         self.assertEqual(list(offered), list(catalog.CONTEXTS))
-        self.assertEqual((offered[8192], offered[131072]), (80 * 10 ** 6 + 8192 * 13380, 1833743360))
+        self.assertEqual((offered[8192], offered[131072]), (160 * MB + (8192 + 2560) * 13380, 160 * MB + (131072 + 2560) * 13380))
 
     def test_warning_when_the_pi_is_too_small(self):
         def warnings(space, own=0):
@@ -2598,10 +2852,10 @@ class ModelsTest(EngineBase):
                     mock.patch.object(state, "rss_anon", return_value=own):
                 return {n: m["warnings"] for n, m in self.app.models_status()["all"].items()}
 
-        small = warnings(4 * GB)    # E4B: 3.1 + 0.08 + words * 13380 bytes + 0.7 GB
-        self.assertEqual(sorted(small[E4B]), [16384, 32768, 65536, 131072])
+        small = warnings(4 * GB)    # E4B: 3.1 + 0.16 + (words + 2560) * 13380 bytes + 0.7 GB
+        self.assertEqual(sorted(small[E4B]), list(catalog.CONTEXTS))
         self.assertIn("This may be too much for this Pi", small[E4B][16384])
-        self.assertIn("4.1 GB", small[E4B][16384])
+        self.assertIn("4.2 GB", small[E4B][16384])
         self.assertEqual((small[D], small[MOBILE]), ({}, {}))
         self.assertEqual(warnings(8 * GB)[E4B], {})
         with mock.patch.object(self.app.engine, "pid", return_value=1):     # its own memory comes back
@@ -2648,15 +2902,13 @@ class LingUnitTest(unittest.TestCase):
         m = catalog.MODELS[LING]
         self.assertEqual(catalog.files(LING), (("bartowski/Ling-3.0-tiny-GGUF", LING_GGUF, 4623917248, LING_GGUF),))
         self.assertEqual((m["prepared"], m["context"], m["chat_ram"], m["layers"], m["back"], m["licence"]),
-                         ("ling-3-tiny.sme", 131072, (90 * MB, 3600), 24, 0, "MIT"))
+                         ("ling-3-tiny.sme", 131072, (142 * MB, 3600), 24, 0, "MIT"))
         self.assertEqual(m["experts"], {"bytes": 1327104, "count": 2944, "least": 64})
         self.assertEqual(m["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
         for other in (D, MOBILE, E4B):
             entry = catalog.MODELS[other]
             self.assertEqual((entry["talk"], entry["experts"], entry["back"]), ("chat", None, 2048))
             self.assertEqual(entry["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 64})
-        self.assertEqual(state.talking(D)["end_words"], engine.END_WORDS)
-        self.assertEqual(state.talking(LING), {"talk": "chat_ling", "end_words": ()})
 
     def test_magic_and_head_match_moe_h(self):
         with open(os.path.join(HERE, "..", "small_moe", "engine", "moe.h")) as f:
@@ -2674,7 +2926,7 @@ class LingUnitTest(unittest.TestCase):
         self.assertEqual(model.MOE_HEAD.size, 8 + 22 * 4 + 4 * 4 + 6 * 8)
 
     def test_amount_of_memory_for_experts(self):
-        least, most = state.expert_limits(LING)
+        least, most = memory.expert_limits(LING)
         room = lambda free, limit=0: memory.experts_room(free, limit, least, most)
         self.assertEqual(room(-GB), 100)            # 64 experts, in whole steps
         self.assertEqual(room(2 * GB + 49 * MB), 2000)
@@ -2701,11 +2953,14 @@ class LingUnitTest(unittest.TestCase):
         self.assertEqual(tick(400, -5 * GB), 100)       # never under the least
         self.assertEqual(r.tick(500, 3 * GB, reserve, 3000, 85, grow=False), 100)
         self.assertEqual(r.tick(600, 3 * GB, reserve, 3000, 85, grow=False), 100)
+        r.start("k", 3000)          # told far more than fits
+        self.assertEqual(r.tick(700, 500 * MB, reserve, 3000, 85, fits=800), 800)
+        self.assertEqual((r.at_most(3000), r.at_most(500)), (800, 500))
 
     def test_will_it_fit(self):
         m = catalog.MODELS[LING]
-        base = m["ram"] + m["chat_ram"][0] + 8192 * m["chat_ram"][1] + 700 * MB
-        warn = lambda space, limit=0: state.memory_warnings(LING, 8192, space, 700 * MB, limit).get(8192, "")
+        base = m["ram"] + 142 * MB + (8192 + 2560) * 3600 + 700 * MB
+        warn = lambda space, limit=0: memory.memory_warnings(LING, 8192, space, 700 * MB, limit).get(8192, "")
         self.assertEqual(warn(base + 2100 * MB), "")
         self.assertIn("This will be slow on this Pi", warn(base + 1900 * MB))
         self.assertIn("This will be slow on this Pi", warn(base + 100 * MB))
@@ -2725,7 +2980,7 @@ class LingUnitTest(unittest.TestCase):
         text = ("<think>hm</think>Sure.<tool_call>light\n<arg_key>name</arg_key>\n<arg_value>5</arg_value>\n"
                 "<arg_key>level</arg_key>\n<arg_value>30</arg_value>\n</tool_call>")
         for step in (1, 3, len(text)):
-            calls = server.Calls({"light"}, talk=state.chat_ling, tool_list=[tool])
+            calls = server.Calls({"light"}, talk=chat_ling, tool_list=[tool])
             shown = "".join(calls.feed(text[i:i + step]) for i in range(0, len(text), step))
             rest, made = calls.end()
             self.assertEqual((shown + rest, calls.thought()), ("Sure.", "hm"))
@@ -2776,7 +3031,7 @@ class LingTest(EngineBase):
     def auto(self):
         size = os.path.getsize(self.app.converters[LING].out)
         context = self.app.settings.get()["context"]
-        free = self.free + self.own - 700 * MB - size - 90 * MB - context * 3600 - 150 * MB
+        free = self.free + self.own - 700 * MB - size - 142 * MB - (context + 2560) * 3600 - 150 * MB
         return max(100, min(3950, free // MB // 50 * 50))
 
     def test_prepared_without_helper_and_started_with_memory(self):
@@ -2797,8 +3052,8 @@ class LingTest(EngineBase):
         status, data = self.ask("", messages=messages, tools=tools_, reasoning_effort="none")
         self.assertEqual(status, 200, data)
         sent = self.requests()[-1]
-        head = state.chat_ling.beginning(messages, tools_, False)
-        self.assertEqual(sent["text"], state.chat_ling.render(messages, tools_, False))
+        head = chat_ling.beginning(messages, tools_, False)
+        self.assertEqual(sent["text"], chat_ling.render(messages, tools_, False))
         self.assertEqual(sent["mark"], len(head.encode()))
         self.assertEqual(sent["text"].encode()[:sent["mark"]].decode(), head)
         self.assertEqual((sent["temp"], sent["top_p"], sent["top_k"]), (1.0, 0.95, 20))
@@ -2807,7 +3062,7 @@ class LingTest(EngineBase):
         self.assertEqual((sent["top_k"], sent["temp"], "mark" in sent), (5, 0, False))
         self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "Hello there سلام")
 
-    def test_tool_call_thought_and_words_with_low_numbers(self):
+    def test_tool_call_and_thought(self):
         tool_ = {"type": "function", "function": {"name": "light", "parameters": {
             "type": "object", "properties": {"name": {"type": "string"}, "level": {"type": "integer"}}}}}
         status, data = self.ask("THINK CALL", tools=[tool_])
@@ -2821,7 +3076,7 @@ class LingTest(EngineBase):
         status, data = self.ask("hi", tools=[list_tool()], tool_choice="required")
         self.assertEqual(status, 200, data)
         sent = self.requests()[-1]
-        self.assertEqual(sent["choices"], state.chat_ling.choices_calls([list_tool()]))
+        self.assertEqual(sent["choices"], chat_ling.choices_calls([list_tool()]))
         self.assertTrue(sent["text"].endswith("<think></think>"))
 
     def test_experts_in_log_page_and_memory(self):
@@ -2837,6 +3092,10 @@ class LingTest(EngineBase):
         self.assertEqual(m["experts"], count * EXPERT)
         self.assertEqual((m["room"], m["engine_own"]),
                          (self.free - m["model_resident"] + count * EXPERT, self.own - count * EXPERT))
+        self.app.sample()           # the history counts them once, with the model
+        point = self.app.history[-1]
+        self.assertEqual((point["room"], point["model_resident"]),
+                         (m["room"] - m["experts"], m["model_resident"] + m["experts"]))
         shown = self.app.state()
         self.assertEqual(shown["experts"], {"ram_mb": count * EXPERT // MB,
                                             "percent": round(100 * count / 2944), "last_mb": 4.0})
@@ -2844,7 +3103,7 @@ class LingTest(EngineBase):
         self.assertEqual(self.app.memory_now()["experts"], GB)
         self.app.engine.send("quiet")
         self.wait(lambda: self.app.engine.status()["state"] == "quiet")
-        self.wait(lambda: self.app.experts_ram == 0)
+        self.wait(lambda: self.app.room.ram == 0)
 
     def test_memory_short_then_free_again(self):
         self.free, self.own = 2 * GB, 3 * GB
@@ -2868,7 +3127,7 @@ class LingTest(EngineBase):
         self.assertEqual(len([x for x in self.told() if "args" in x]), 1)
 
     def test_new_amount_while_it_writes(self):
-        self.free = 2 * GB
+        self.free, self.own = 2 * GB, 3 * GB
         self.app.settings.set({"expert_mb": 1500})
         self.app.tick()
         self.wait(lambda: self.rooms() == [1500])
@@ -2901,7 +3160,7 @@ class LingTest(EngineBase):
         self.assertEqual(self.ask("", messages=messages, tools=[list_tool()])[0], 200)
         self.wait(lambda: self.app.keeper.note is not None and self.app.keeper.valid())
         read, save = self.told()[-2:]
-        head = state.chat_ling.beginning(messages, [list_tool()], True)
+        head = chat_ling.beginning(messages, [list_tool()], True)
         self.assertEqual((read["text"], read["max"], read["mark"], save["cmd"]),
                          (head, 1, len(head.encode()), "save"))
         self.assertEqual(self.app.keeper.note["talk"], "chat_ling")
@@ -2917,7 +3176,7 @@ class LingTest(EngineBase):
     def test_word_lists_and_core_test_and_removal(self):
         self.assertEqual(self.app.gguf(), os.path.join(self.app.folder, GGUF))
         talk, more = self.app._test_talk()
-        self.assertEqual((talk, more["talk"]), (state.chat_ling, "chat_ling"))
+        self.assertEqual((talk, more["talk"]), (chat_ling, "chat_ling"))
         out = self.app.converters[LING].out
         with open(out + ".use", "wb") as f:
             f.write(b"used")
@@ -2929,6 +3188,80 @@ class LingTest(EngineBase):
         for path in (out, out + ".use", os.path.join(self.app.folder, LING_GGUF)):
             self.assertFalse(os.path.exists(path))
         self.assertTrue(os.path.exists(os.path.join(self.app.folder, HELPER)))
+
+
+    def cmds(self):
+        """The commands of the program that runs now; "start" first, a request as "text"."""
+        told = self.told()
+        first = max(i for i, x in enumerate(told) if "args" in x)
+        return ["start"] + [x.get("cmd") or "text" for x in told[first + 1:]]
+
+    def gone_to_gemma_and_back(self, free):
+        self.app.use_model(D)
+        self.wait(lambda: self.app.engine.args[2].endswith("gemma.sme") and self.app.engine.pid())
+        starts = len([x for x in self.told() if "args" in x])
+        self.free = free
+        self.app.use_model(LING)
+        self.wait(lambda: len([x for x in self.told() if "args" in x]) > starts)
+
+    def test_memory_that_others_took_while_nothing_is_held(self):
+        first = self.started_with()
+        self.app.engine.send("quiet")
+        self.wait(lambda: self.app.engine.status()["state"] == "quiet")
+        self.free = 2200 * MB
+        self.app.tick()
+        self.assertLess(self.auto(), first)
+        self.assertEqual(self.ask("hi")[0], 200)
+        self.assertEqual(self.rooms(), [self.auto()])
+        cmds = self.cmds()
+        self.assertLess(cmds.index("room"), cmds.index("wake"))     # told before it loads
+        self.gone_to_gemma_and_back(1900 * MB)
+        self.assertEqual(self.started_with(), self.auto())
+
+    def test_short_memory_while_little_is_loaded(self):
+        self.assertGreater(self.started_with(), 2500)
+        self.free, self.own = 300 * MB, GB          # far less loaded than told
+        self.app.tick()
+        self.wait(self.rooms)
+        self.assertEqual(self.rooms(), [self.auto()])
+
+    def test_loaded_in_the_background_is_heard(self):
+        self.app.engine.send("preload")
+        self.wait(lambda: self.app.room.ram == min(2944, self.started_with() * MB // EXPERT))
+
+    def test_loaded_again_after_every_start(self):
+        def woken(starts):
+            def look():
+                self.app.tick()
+                return len([x for x in self.told() if "args" in x]) == starts and "wake" in self.cmds()
+            self.wait(look)
+
+        woken(1)
+        self.app.set_settings({"context": 16384})
+        woken(2)
+        with mock.patch("builtins.print"):
+            os.kill(self.app.engine.pid(), signal.SIGKILL)
+            woken(3)
+        self.app._trial = False
+        self.app.engine.fails, self.app._preloaded = state.STARTS, None     # loading may be what ends it
+        self.app.tick()
+        self.assertIsNone(self.app._preloaded)
+
+    def test_a_new_word_list_does_not_start_it_again(self):
+        for _ in range(2):
+            self.assertTrue(self.app.wordlists.build(["latin"], "", True))
+            self.app.wordlists.thread.join(10)
+            self.app.tick()
+            time.sleep(0.3)
+            self.app.tick()
+        time.sleep(0.3)
+        self.assertEqual(len([x for x in self.told() if "args" in x]), 1)
+
+    def test_delete_waits_for_the_engines_last_file(self):
+        self.app.remove_model(LING)
+        time.sleep(0.3)
+        self.assertFalse([f for f in os.listdir(self.app.folder) if f.startswith("ling") and not f.endswith(".log")])
+        self.assertEqual(self.app.model_bytes_on_card(LING), 0)
 
 
 if __name__ == "__main__":

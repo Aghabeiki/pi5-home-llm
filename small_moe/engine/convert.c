@@ -70,6 +70,10 @@ static void skip_value(Gguf *g, int t)
         if (et == 8 || et == 9)
             while (n--)
                 skip_value(g, et);
+        else if (!type_size(et))
+            die("unknown value type %d", et);
+        else if (n > (uint64_t)(g->end - g->p) / type_size(et))     // before n * size
+            die("file too short");
         else
             take(g, n * type_size(et));
     } else if (type_size(t)) {
@@ -78,6 +82,29 @@ static void skip_value(Gguf *g, int t)
         die("unknown value type %d", t);
     }
 }
+
+// A cut file is found here, not by a crash while its tensors are read.
+static void check_tensor(const Gguf *g, const GTensor *t)
+{
+    static const struct { int type, values, bytes; } block[] = {
+        { G_F32, 1, 4 }, { G_F16, 1, 2 }, { 30 /* BF16 */, 1, 2 }, { G_Q4_0, 32, 18 },
+        { 3 /* Q4_1 */, 32, 20 }, { 6 /* Q5_0 */, 32, 22 }, { 8 /* Q8_0 */, 32, 34 },
+        { G_Q6_K, 256, 210 } };
+    uint64_t n = 1, most = 2 * g->size;         // no type has two values in a byte
+    for (int d = 0; d < 3; d++) {
+        if (!t->ne[d] || t->ne[d] > most / n)
+            die("%s: file too short for its shape", t->name);
+        n *= t->ne[d];
+    }
+    uint64_t bytes = 0;                         // other types are refused when used
+    for (size_t i = 0; i < sizeof block / sizeof *block; i++)
+        if (block[i].type == t->type)
+            bytes = (n + block[i].values - 1) / block[i].values * block[i].bytes;
+    if (g->data > g->size || t->off > g->size - g->data || bytes > g->size - g->data - t->off)
+        die("%s: file too short", t->name);
+}
+
+#define MOST_ENTRIES 65536      // tensors or keys; real files have about a thousand
 
 void gguf_open(Gguf *g, const char *path)
 {
@@ -94,10 +121,15 @@ void gguf_open(Gguf *g, const char *path)
     g->end = g->map + g->size;
     if (memcmp(take(g, 4), "GGUF", 4) || u32(g) < 2)
         die("%s is not a GGUF file", path);
-    g->nt = (int)u64(g);
-    g->nk = (int)u64(g);
-    g->t = calloc(g->nt, sizeof *g->t);
-    g->k = calloc(g->nk, sizeof *g->k);
+    uint64_t nt = u64(g), nk = u64(g);
+    if (nt > MOST_ENTRIES || nk > MOST_ENTRIES)
+        die("%s: damaged, too many entries", path);
+    g->nt = (int)nt;
+    g->nk = (int)nk;
+    g->t = calloc(nt + 1, sizeof *g->t);
+    g->k = calloc(nk + 1, sizeof *g->k);
+    if (!g->t || !g->k)
+        die("no memory");
     for (int i = 0; i < g->nk; i++) {
         gstring(g, g->k[i].key, sizeof g->k[i].key);
         g->k[i].type = (int)u32(g);
@@ -115,6 +147,8 @@ void gguf_open(Gguf *g, const char *path)
         t->off = u64(g);
     }
     g->data = ((uint64_t)(g->p - g->map) + 31) & ~31ull;
+    for (int i = 0; i < g->nt; i++)
+        check_tensor(g, &g->t[i]);
 }
 
 static const uint8_t *key_value(const Gguf *g, const char *suffix, int *type)
@@ -185,7 +219,7 @@ const GTensor *find(const Gguf *g, const char *name, int type)
 const uint8_t *tdata(const Gguf *g, const GTensor *t) { return g->map + g->data + t->off; }
 
 // ---- number formats ----
-static void q6k_row(const uint8_t *block, float *y, int n)     // ggml block_q6_K
+void q6k_row(const uint8_t *block, float *y, int n)
 {
     for (int b = 0; b < n / 256; b++, block += 210) {
         const uint8_t *ql = block, *qh = block + 128;
@@ -225,6 +259,8 @@ uint64_t pad_to(Out *o, uint64_t a)
 
 SmeTensor *entry(Out *o, const char *name, int type, uint32_t rows, uint32_t cols)
 {
+    if (o->n == (int)(sizeof o->tab / sizeof *o->tab))
+        die("too many tensors");
     SmeTensor *t = &o->tab[o->n++];
     snprintf(t->name, sizeof t->name, "%s", name);
     t->type = type;

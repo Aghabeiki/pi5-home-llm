@@ -123,6 +123,14 @@ static cpu_set_t may;                           // cores before any pinning
 static int pinned;
 #endif
 
+void pool_unpin(void)
+{
+#ifdef __aarch64__
+    if (pinned)
+        pthread_setaffinity_np(pthread_self(), sizeof may, &may);
+#endif
+}
+
 static void settle(int id)
 {
 #ifdef __aarch64__

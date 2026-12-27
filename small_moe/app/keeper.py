@@ -6,7 +6,8 @@ module decides when; engine.py talks to the engine. It keeps only the
 "beginning" of a request: the system text and the tools, everything before the
 first user message.
 
-All methods except status() and delete() are called by the engine thread.
+All methods except status() and delete() are called by the engine thread; with the
+list turned off the app's own look at memory calls due(), which then only deletes.
 """
 import collections
 import hashlib

@@ -70,10 +70,9 @@ static int safe_has(const Safe *s, const char *name)
     return strstr(s->head, key) != NULL;
 }
 
-static STensor get(const Safe *s, const char *type, const char *fmt, int layer, const char *part)
+static STensor get(const Safe *s, const char *type, const char *name)
 {
-    char name[160], key[200];
-    snprintf(name, sizeof name, fmt, layer, part);
+    char key[200];
     snprintf(key, sizeof key, "\"%s\":{", name);
     const char *p = strstr(s->head, key);
     if (!p)
@@ -102,11 +101,17 @@ static STensor get(const Safe *s, const char *type, const char *fmt, int layer, 
 }
 
 #define LAYER LM "layers.%d.%s"
-#define ONE "%2$s"              // a name without a layer number
+
+static STensor get_layer(const Safe *s, const char *type, int layer, const char *part)
+{
+    char name[160];
+    snprintf(name, sizeof name, LAYER, layer, part);
+    return get(s, type, name);
+}
 
 static float one(const Safe *s, int layer, const char *part)
 {
-    STensor t = get(s, "F32", LAYER, layer, part);
+    STensor t = get_layer(s, "F32", layer, part);
     float v;
     memcpy(&v, t.p, 4);
     return v;
@@ -159,10 +164,10 @@ static void w_small(Out *o, const Safe *s, int l, const char *name, const char *
 {
     char part[96], full[64];
     snprintf(part, sizeof part, "%s.weight", name);
-    STensor t = get(s, "U8", LAYER, l, part);
+    STensor t = get_layer(s, "U8", l, part);
     int rows = (int)t.dim[0], row = (int)t.dim[1], cols = row * (8 / bits), nblk = cols / 64;
     snprintf(part, sizeof part, "%s.weight_scale", name);
-    STensor sw = get(s, "F32", LAYER, l, part);
+    STensor sw = get_layer(s, "F32", l, part);
     if (rows % 4 || cols % 64 || (int)sw.dim[0] != rows)
         die("layer %d %s: shape %d x %d", l, name, rows, cols);
 
@@ -210,9 +215,9 @@ static void w_bytes(Out *o, const Safe *s, int l, const char *name, const char *
 {
     char part[96];
     snprintf(part, sizeof part, "%s.weight", name);
-    STensor t = get(s, "I8", LAYER, l, part);
+    STensor t = get_layer(s, "I8", l, part);
     snprintf(part, sizeof part, "%s.weight_scale", name);
-    STensor sw = get(s, "F32", LAYER, l, part);
+    STensor sw = get_layer(s, "F32", l, part);
     if (sw.dim[0] != t.dim[0] || t.dim[1] % 64)
         die("layer %d %s: shape", l, name);
     SmeTensor *e = entry(o, as, T_I8, (uint32_t)t.dim[0], (uint32_t)t.dim[1]);
@@ -226,7 +231,7 @@ static void w_bytes(Out *o, const Safe *s, int l, const char *name, const char *
 // the per-layer projection, BF16 -> int8 rows with one scale per row
 static void w_projection(Out *o, const Safe *s)
 {
-    STensor t = get(s, "BF16", ONE, 0, LM "per_layer_model_projection.weight");
+    STensor t = get(s, "BF16", LM "per_layer_model_projection.weight");
     int rows = (int)t.dim[0], cols = (int)t.dim[1];
     SmeTensor *e = entry(o, "ple_proj", T_I8, rows, cols);
     float *x = malloc((size_t)cols * 4), *scale = malloc((size_t)rows * 4);
@@ -312,13 +317,13 @@ int sme_convert_phone(const char *source, const char *helper, const char *out)
         snprintf(name, sizeof name, LAYER, layers, "self_attn.k_norm.weight");
         own += safe_has(&s, name);
     }
-    List list = { get(&s, "U8", ONE, 0, "lm_head.weight"),
-                  get(&s, "F32", ONE, 0, "lm_head.weight_scale"), 0 };
-    STensor emb = get(&s, "U8", ONE, 0, LM "embed_tokens.embedding_quantized");
-    STensor emb_s = get(&s, "F32", ONE, 0, LM "embed_tokens.embedding_scale");
-    STensor ple = get(&s, "U8", ONE, 0, LM "embed_tokens_per_layer.embedding_quantized");
-    STensor ple_s = get(&s, "F32", ONE, 0, LM "embed_tokens_per_layer.embedding_scale");
-    STensor gate = get(&s, "I8", LAYER, 0, "per_layer_input_gate.weight");
+    List list = { get(&s, "U8", "lm_head.weight"),
+                  get(&s, "F32", "lm_head.weight_scale"), 0 };
+    STensor emb = get(&s, "U8", LM "embed_tokens.embedding_quantized");
+    STensor emb_s = get(&s, "F32", LM "embed_tokens.embedding_scale");
+    STensor ple = get(&s, "U8", LM "embed_tokens_per_layer.embedding_quantized");
+    STensor ple_s = get(&s, "F32", LM "embed_tokens_per_layer.embedding_scale");
+    STensor gate = get_layer(&s, "I8", 0, "per_layer_input_gate.weight");
 
     // the fixed numbers of Gemma 4 E2B; the helper file has the same ones
     h.n_layer = layers;
@@ -336,7 +341,7 @@ int sme_convert_phone(const char *source, const char *helper, const char *out)
     h.d_sliding = 256;
     uint64_t mask = 0;
     for (int l = 0; l < layers; l++) {
-        uint64_t d = get(&s, "BF16", LAYER, l, "self_attn.q_norm.weight").dim[0];
+        uint64_t d = get_layer(&s, "BF16", l, "self_attn.q_norm.weight").dim[0];
         if (d != h.d_full && d != h.d_sliding)
             die("layer %d: key size", l);
         mask |= (uint64_t)(d == h.d_sliding) << l;
@@ -374,7 +379,7 @@ int sme_convert_phone(const char *source, const char *helper, const char *out)
     SmeTensor *t = entry(&o, "tables", T_RAW, 1, sizeof tables);
     put(&o, tables, sizeof tables);
     end_entry(&o, t);
-    STensor x = get(&s, "BF16", ONE, 0, LM "per_layer_projection_norm.weight");
+    STensor x = get(&s, "BF16", LM "per_layer_projection_norm.weight");
     w_bf16(&o, &x, "ple_norm");
     pad_to(&o, SME_ALIGN);
     w_projection(&o, &s);
@@ -386,7 +391,7 @@ int sme_convert_phone(const char *source, const char *helper, const char *out)
                 continue;
             char as[48];
             snprintf(as, sizeof as, "%d.%s", l, vector[i].as);
-            x = get(&s, "BF16", LAYER, l, vector[i].from);
+            x = get_layer(&s, "BF16", l, vector[i].from);
             w_bf16(&o, &x, as);
         }
         for (size_t i = 0; i < sizeof matrix / sizeof *matrix; i++) {
@@ -404,7 +409,7 @@ int sme_convert_phone(const char *source, const char *helper, const char *out)
         }
         fprintf(stderr, "layer %d\n", l);
     }
-    x = get(&s, "BF16", ONE, 0, LM "norm.weight");
+    x = get(&s, "BF16", LM "norm.weight");
     w_bf16(&o, &x, "output_norm");
     if (!test) {
         pad_to(&o, SME_ALIGN);

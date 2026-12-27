@@ -61,9 +61,7 @@ def check(messages):
                 raise BadChat("Only the assistant can have tool calls.")
             for c in calls:
                 arguments(c)
-        for text in parts(m.get("content")):
-            if "\0" in text:
-                raise BadChat("The text has a zero byte.")
+        parts(m.get("content"))     # only text
 
 
 def response(name, body):
@@ -72,6 +70,7 @@ def response(name, body):
 
 THOUGHT, THOUGHT_END = "<|channel>thought\n", "<channel|>"
 CHANNEL, CHANNEL_NAME = "<|channel>", "thought\n"      # opens a thought, and the name after it
+PROMPT_OPENS_THOUGHT = False        # the model may open one anywhere in its answer
 CALL = tools.CALL
 
 
@@ -100,9 +99,24 @@ def beginning(messages, tool_list, thinking=False):
     return "".join(out)
 
 
-def render(messages, tool_list=(), thinking=False):
-    """The whole prompt, ready for the model's next answer."""
-    check(messages)
+def finished(build):
+    """For a render(): what cannot be handed to the engine is a BadChat."""
+    def render(messages, tool_list=(), thinking=False):
+        """The whole prompt, ready for the model's next answer."""
+        try:
+            check(messages)
+            text = build(messages, tool_list, thinking)
+        except RecursionError:
+            raise BadChat("A value is nested too deeply.")
+        # the engine's text ends at a zero byte, wherever in the chat or the tools it was
+        if "\0" in text:
+            raise BadChat("The text has a zero byte.")
+        return text
+    return render
+
+
+@finished
+def render(messages, tool_list, thinking):
     out = [beginning(messages, tool_list, thinking)]
     rest = messages[1:] if messages[0]["role"] in ("system", "developer") else messages
     previous = None         # role of the last message that was not a tool answer
@@ -115,7 +129,8 @@ def render(messages, tool_list=(), thinking=False):
         model = m["role"] == "assistant"
         if not (model and previous == "assistant"):
             out.append("<|turn>%s\n" % ("model" if model else m["role"]))
-        if thinking and thoughts(m) and (i > asked or m.get("tool_calls")):     # not of finished answers
+        # of the running tool round; with thinking on also of earlier calls, not of finished answers
+        if thoughts(m) and (i > asked or thinking and m.get("tool_calls")):
             out.append(THOUGHT + thoughts(m) + "\n" + THOUGHT_END)
         calls = [(c.get("id"),) + arguments(c) for c in m.get("tool_calls") or []]
         for _, name, args in calls:

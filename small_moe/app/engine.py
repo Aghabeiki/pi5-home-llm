@@ -1,7 +1,8 @@
 """Runs `sme run` as a child process and talks to it in JSON lines.
 
-One thread owns the process: it writes requests and commands, reads the
-answers, and starts the program again after a crash, with growing pauses.
+One thread owns the process: it writes requests and commands, waits for the
+answers, and starts the program again after a crash, with growing pauses. A second
+thread, one for each program, reads everything it says.
 """
 import json
 import queue
@@ -10,11 +11,14 @@ import threading
 import time
 
 PAUSES = (1, 2, 4, 8, 16, 32, 60)
-QUEUE = 4               # requests that may wait
+QUEUE = 4               # requests at a time: the running one and those that wait
 SILENCE = 1800          # seconds without any line before the engine is ended
+STOPPING = 120          # the same after "stop": then it has only to end its step
+WAIT = 15               # seconds of nothing before a reader of an answer is told so
+SOON = 5                # a request waits for a start that is at most this far away
 STABLE = 300            # after this long, the next crash counts as the first
 SETTLE = 3.0            # quiet seconds before the tool list is saved
-END_WORDS = (1, 50, 106)    # <eos>, <|tool_response>, <turn|>: never shown
+UNSUITABLE = 78         # the program's exit code on a processor without the instructions it needs
 
 
 class Unavailable(Exception):
@@ -22,17 +26,17 @@ class Unavailable(Exception):
 
 
 class Job:
-    """One request. Read `events`: ("text", str) ..., then ("done", dict) or ("error", str)."""
+    """One request. Read it with Engine.follow()."""
 
-    def __init__(self, fields, source="", beginning=None, talk="chat", end_words=END_WORDS,
-                 model=None, named=False, think=""):
+    def __init__(self, fields, source="", beginning=None, talk="chat", model=None, named=False, think=""):
         self.think = think                      # for the log: thinking, and who decided
         self.fields, self.source = fields, source
         self.model, self.named = model, named   # named: the request itself asked for this model
         self.beginning = beginning          # system text and tools, if there are tools
-        self.talk, self.end_words = talk, end_words     # of the model it was written for
+        self.talk = talk                    # of the model it was written for
         self.events = queue.Queue()
-        self.cancelled = False
+        self.cancelled, self.cancelled_at = False, 0.0
+        self.counted = self.begun = False   # has a place in the queue; its turn has come
         self.start = None                   # numbers that explain a slow start, for the log
 
 
@@ -59,6 +63,8 @@ class Engine:
         self.last_job = 0.0
         self.command, self.on_done, self.may_start = command, on_done, may_start
         self.pauses, self.silence = pauses, silence
+        self.stop_silence, self.wait_every = STOPPING, WAIT
+        self.lines, self.reader = None, None    # what the program says, and who reads it
         self.jobs = queue.Queue()
         self.waiting = 0
         self.lock = threading.Lock()
@@ -67,6 +73,7 @@ class Engine:
         self.input = threading.Lock()   # one writer at a time
         self.args = None
         self.busy = self.quiet = False
+        self.reading = None             # [done, of] while the running request's text is read
         self.error = ""
         self.fails, self.next_start, self.started = 0, 0.0, 0.0
         self.last_used = time.monotonic()
@@ -89,8 +96,7 @@ class Engine:
             self.thread.join(10)
         self._end()
 
-    def submit(self, fields, source="", beginning=None, talk="chat", end_words=END_WORDS,
-               model=None, named=False, think=""):
+    def submit(self, fields, source="", beginning=None, talk="chat", model=None, named=False, think=""):
         if self.command() is None:
             raise Unavailable("The model is not ready yet.")
         with self.lock:
@@ -98,7 +104,8 @@ class Engine:
                 raise Unavailable("Too many requests are waiting.")
             self.waiting += 1
             self.number += 1
-            job = Job(dict(fields, id=self.number), source, beginning, talk, end_words, model, named, think)
+            job = Job(dict(fields, id=self.number), source, beginning, talk, model, named, think)
+            job.counted = True
             self.last_used = time.monotonic()
         self.jobs.put(job)
         background = self.background
@@ -107,12 +114,13 @@ class Engine:
         return job
 
     def follow(self, job, gone=lambda: False):
-        """("text", str) ..., then ("done", dict) or ("error", str).
+        """("text", str) ..., then ("done", dict), ("refused", str) for an error line of the
+        engine for this request, or ("error", str). While nothing comes, ("wait", None) now and then.
 
         Ends early, and stops the engine, when gone() says the reader left.
         Closing the generator early stops the engine too.
         """
-        finished, look = False, 0.0
+        finished, look, last = False, 0.0, time.monotonic()
         try:
             while not finished:
                 if time.monotonic() >= look:
@@ -120,10 +128,13 @@ class Engine:
                     if gone():
                         return
                 try:
-                    kind, value = job.events.get(timeout=0.25)
+                    kind, value = job.events.get(timeout=min(0.25, self.wait_every))
                 except queue.Empty:
-                    continue
-                finished = kind != "text"
+                    if time.monotonic() - last < self.wait_every:
+                        continue
+                    kind, value = "wait", None
+                last = time.monotonic()
+                finished = kind not in ("text", "wait")
                 yield kind, value
         finally:
             if not finished:
@@ -134,12 +145,21 @@ class Engine:
         with self.input:
             if job.cancelled:
                 return
-            job.cancelled = True
-            if self.current is job and self.process is not None:
+            job.cancelled, job.cancelled_at = True, time.monotonic()
+            with self.lock:
+                if not job.begun:
+                    self._give_place_back(job)
+            if self.current is job:
                 try:
                     self._write({"cmd": "stop", "id": job.fields["id"]})
                 except (OSError, ValueError):
                     pass        # the engine thread sees the crash
+
+    def _give_place_back(self, job):
+        """The job no longer counts for the queue. self.lock is held."""
+        if job.counted:
+            job.counted = False
+            self.waiting -= 1
 
     def drop(self, path, why):
         """The model file at `path` goes away: end what runs on it. True while the
@@ -186,12 +206,9 @@ class Engine:
             with self.input:
                 if not self._write_room():
                     return
-            self._heard(self._answer("room"))
-        except (OSError, AttributeError):
-            if self.process is not None:
-                self.process.kill()
-                self.process.wait()
-                self._crashed()
+            self._answer("room")
+        except OSError:
+            self._crashed()
 
     def _heard(self, reply):
         if isinstance(reply.get("experts"), dict):
@@ -224,10 +241,11 @@ class Engine:
         elif self.process is not None and self.process.poll() is None:
             state = "quiet" if self.quiet else "ready"
         elif self.fails:
-            state = "restarting"
+            state = "restarting" if self.next_start < float("inf") else "stopped"
         else:
             state = "starting"
-        return {"state": state, "error": self.error, "waiting": max(0, self.waiting - self.busy)}
+        return {"state": state, "error": self.error, "waiting": max(0, self.waiting - self.busy),
+                "reading": self.reading}
 
     # ---- the engine thread ----
 
@@ -237,10 +255,15 @@ class Engine:
                 item = self.jobs.get(timeout=0.2)
             except queue.Empty:
                 item = None
+            if isinstance(item, Job):
+                with self.lock:
+                    item.begun = True
             try:
                 turn = item if isinstance(item, Job) and not item.cancelled else None
                 there = self.choose(turn)       # may change what command() says
                 self._supervise()
+                if turn:
+                    self._await_start(turn)
                 self._send_room()
                 if isinstance(item, Job):
                     self._serve(item, there)
@@ -249,20 +272,20 @@ class Engine:
                 elif self.keeper:
                     self._keep()
             except Exception as e:      # the thread must live on
-                self.error = "Engine handling failed: %s" % e
-                print(self.error, flush=True)
+                why = self.error = "Engine handling failed: %s" % e
+                print(why, flush=True)
                 if isinstance(item, Job):
-                    item.events.put(("error", self.error))
+                    item.events.put(("error", why))
             finally:
                 if isinstance(item, Job):
                     self.busy = False
                     with self.lock:
-                        self.waiting -= 1
+                        self._give_place_back(item)
                     self.last_used = self.last_job = time.monotonic()
         self._end()
 
     def _end(self):
-        p, self.process = self.process, None
+        p = self.process
         if p is None:
             return
         try:
@@ -274,16 +297,26 @@ class Engine:
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
-        p.stdout.close()
+        self.reader.join(5)         # nothing it read counts after this
+        if not self.reader.is_alive():
+            p.stdout.close()
+        self.process = None         # only now: until here the program has its files
 
     def _crashed(self):
-        code = self.process.poll() if self.process else None
+        """The engine program has ended, or is of no more use."""
+        p = self.process
+        if p is None:
+            return
         self._end()
+        code = p.returncode
         if time.monotonic() - self.started > STABLE:
             self.fails = 0
         self.next_start = time.monotonic() + self.pauses[min(self.fails, len(self.pauses) - 1)]
         self.fails += 1
         self.error = "The engine stopped (code %s). It is started again." % code
+        if code == UNSUITABLE:
+            self.next_start = float("inf")      # it would end the same way
+            self.error = "The engine cannot run on this processor. It needs a Raspberry Pi 5."
         self._event("restart", code=code)
         print(self.error, flush=True)
 
@@ -304,15 +337,67 @@ class Engine:
                 self.sent_room = self.room(args)
                 self.on_experts(None)
                 extra = [] if self.sent_room is None else ["-m", str(self.sent_room)]
-                self.process = subprocess.Popen(args + extra, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                p = subprocess.Popen(args + extra, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                self.lines = queue.Queue()
+                self.reader = threading.Thread(target=self._read, args=(p.stdout, self.lines), daemon=True)
+                self.reader.start()
+                self.process = p
             except OSError as e:
                 self.next_start = time.monotonic() + self.pauses[-1]
                 self.fails += 1
                 self.error = "The engine could not start: %s" % e.strerror
 
+    def _await_start(self, job):
+        """A request whose turn comes just after a crash waits for the next start, if that is near."""
+        if self.process is not None or not 0 < self.next_start - time.monotonic() <= SOON:
+            return
+        while time.monotonic() < self.next_start and not job.cancelled:
+            if self.stopping.wait(0.05):
+                return
+        self._supervise()
+
+    def _read(self, out, lines):
+        """The reader thread: each thing the program says goes into `lines`, None at its end.
+        What it says of its experts, and that it answers again, counts at once."""
+        try:
+            for line in out:
+                try:
+                    reply = json.loads(line.decode(errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(reply, dict):
+                    self.error = ""
+                    self._heard(reply)
+                    lines.put(reply)
+        finally:
+            lines.put(None)
+
+    def _line(self, job=None):
+        """The next thing the engine says. OSError at its end, or when it says nothing for
+        too long: then it is ended. After "stop" for `job` it gets much less time."""
+        since = time.monotonic()
+        while True:
+            limit, start = self.silence, since
+            if job is not None and job.cancelled:
+                limit, start = min(limit, self.stop_silence), max(since, job.cancelled_at)
+            left = start + limit - time.monotonic()
+            if left <= 0:
+                self.process.kill()
+                raise OSError("no answer")
+            try:        # with a job: look again soon, it may be cancelled meanwhile
+                reply = self.lines.get(timeout=left if job is None else min(left, 0.25))
+            except queue.Empty:
+                continue
+            if reply is None:
+                raise OSError("end of output")
+            return reply
+
     def _write(self, message):
-        self.process.stdin.write((json.dumps(message) + "\n").encode())
-        self.process.stdin.flush()
+        p = self.process
+        if p is None:
+            raise OSError("no engine")
+        p.stdin.write((json.dumps(message) + "\n").encode())
+        p.stdin.flush()
 
     def _request(self, fields):
         """Hand a request to the engine, with the user's cores (the request's own "try" wins)."""
@@ -345,8 +430,8 @@ class Engine:
             self.quiet = name == "quiet"
             if self.quiet:
                 self.on_experts(None)       # given back
-            if name == "wake":          # wait until the model is read: nothing else runs meanwhile
-                self._heard(self._answer(name))
+            if name == "wake":          # wait for the reply: nothing else runs meanwhile
+                self._answer(name)
                 self._event("load", ms=round((time.monotonic() - begun) * 1000))
             else:
                 self._event("quiet")
@@ -356,42 +441,18 @@ class Engine:
     def _answer(self, name, number=None):
         """The engine's reply to a command."""
         while True:
-            timer = threading.Timer(self.silence, self.process.kill)
-            timer.start()
-            try:
-                line = self.process.stdout.readline()
-            finally:
-                timer.cancel()
-            if not line:
-                raise OSError("end of output")
-            try:
-                reply = json.loads(line.decode(errors="replace"))
-                if reply.get("cmd") == name and (number is None or reply.get("id") == number):
-                    return reply
-            except (ValueError, AttributeError):
-                continue
+            reply = self._line()
+            if reply.get("cmd") == name and (number is None or reply.get("id") == number):
+                return reply
 
-    def _replies(self, number):
-        """The engine's lines for request `number`, until its end. OSError if the engine dies."""
+    def _replies(self, job):
+        """The engine's lines for this request, until its end. OSError if the engine dies."""
+        number = job.fields["id"]
         while True:
-            timer = threading.Timer(self.silence, self.process.kill)
-            timer.start()
-            try:
-                line = self.process.stdout.readline()
-            finally:
-                timer.cancel()
-            if not line:
-                raise OSError("end of output")
-            try:
-                reply = json.loads(line.decode(errors="replace"))
-                if not isinstance(reply, dict):
-                    continue
-            except ValueError:
-                continue
+            reply = self._line(job)
             if "cmd" in reply:      # the answer to "stop", "wake", ...
-                self._heard(reply)
                 continue
-            if reply.get("error") and reply.get("id", number) == number:
+            if reply.get("error") and reply.get("id") in (None, number):     # None: an unreadable line
                 yield reply
                 return
             if reply.get("id") != number:
@@ -400,8 +461,6 @@ class Engine:
                 if self.debug:
                     self.debug.line(reply["debug"], number, reply.get("v"))
                 continue
-            if reply.get("done"):
-                self._heard(reply)
             yield reply
             if reply.get("done"):
                 return
@@ -474,7 +533,7 @@ class Engine:
                 self._request(job.fields)
                 self.current = job
             reply = {}
-            for reply in self._replies(job.fields["id"]):
+            for reply in self._replies(job):
                 pass
             self._watched(sampler, job.fields["id"])
             words = reply.get("prompt_n")
@@ -488,10 +547,7 @@ class Engine:
                 else:                           # spare the card: not again soon
                     keeper.failed(1800)
         except (OSError, AttributeError):
-            if self.process is not None:
-                self.process.kill()
-                self.process.wait()
-                self._crashed()
+            self._crashed()
             keeper.failed()
         finally:
             self.background = None
@@ -519,6 +575,9 @@ class Engine:
             if self.quiet:
                 self._command("wake")
             self._send_room()
+            if self.process is None:        # it died while it loaded the model
+                job.events.put(("error", self.error))
+                return
             with self.input:
                 if job.cancelled:
                     job.events.put(("error", "Stopped."))
@@ -526,20 +585,22 @@ class Engine:
                 sampler = self._watch()
                 self._request(job.fields)
                 self.current = job
-            for reply in self._replies(number):
-                if reply.get("error"):
-                    self.error = str(reply["error"])
-                    job.events.put(("error", self.error))
+            for reply in self._replies(job):
+                if reply.get("error"):      # about this request: the engine itself is fine
+                    job.events.put(("refused", str(reply["error"])))
                     return
-                if not reply.get("done") and reply.get("token") not in job.end_words and reply.get("text"):
+                if "read" in reply:         # how far the reading of a long text is
+                    self.reading = [reply["read"], reply.get("of")]
+                    continue
+                self.reading = None
+                if not reply.get("done") and reply.get("text"):
                     job.events.put(("text", reply["text"]))
         except (OSError, AttributeError):
-            self.process.kill()
-            self.process.wait()
             self._crashed()
             job.events.put(("error", "The engine stopped during the answer."))
             return
         finally:
+            self.reading = None
             with self.input:
                 self.current = None
             self._watched(sampler, number)

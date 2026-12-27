@@ -3,19 +3,21 @@
 declaration() and value() write what the template inside the GGUF writes.
 choices_*() turn schemas into the engine's "choices": a list of allowed
 templates, one per tool, each a list of {"text"}, {"one_of"}, {"int"},
-{"string"} and {"jump"} parts. A part goes on at the parts named in its "next"
+{"string"}, {"raw"} and {"jump"} parts. A part goes on at the parts named in its "next"
 (numbers inside the template, the number of parts is the end), else at the one
 after it. The exact format is in ENGINE.md, "Round 3".
 parse_calls() reads the model's calls back.
 """
+import collections
 import json
+import math
 import re
 
 Q = '<|"|>'                 # Gemma's quote sign, one special word
 CALL, CALL_END = "<|tool_call>", "<tool_call|>"
 NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-STRING_WORDS = 32           # longest free text value
-BIG = 1000000               # range of a number without one
+MOST_LETTERS = 60000        # the engine's largest limit of a free text
+BIG = 10 ** 12              # range of a number without one, the engine's limit
 TEMPLATES = 256             # most templates in one request (the engine's limit)
 PARTS = 1024                # most parts in a template (the engine's limit)
 NAMES = 4096                # most names in a "one_of" (the engine's limit)
@@ -54,6 +56,8 @@ def value(v, quote_keys=False):
 
 def kind(schema):
     t = schema.get("type")
+    if isinstance(t, list):                 # as the template writes a list of types
+        return str([str(x).upper() for x in t])
     return t.upper() if isinstance(t, str) else ""
 
 
@@ -62,8 +66,8 @@ def _parameters(properties, filtered=False):
     for key, v in pairs(properties):
         if filtered and key in STANDARD:
             continue
-        if not isinstance(v, dict):
-            raise BadTools("A tool parameter is not an object.")
+        if not isinstance(v, dict):         # "title": "x" in a free object: the template
+            v = {}                          # writes it as a parameter without a type
         inner = []
         if v.get("description"):
             inner.append("description:" + Q + str(v["description"]) + Q)
@@ -127,19 +131,22 @@ def check(tools):
                 and isinstance(f.get("name"), str) and NAME.fullmatch(f["name"])):
             raise BadTools("Every tool needs type \"function\" and a simple name.")
         p = f.get("parameters")
-        if p is not None and not (isinstance(p, dict) and isinstance(p.get("properties", {}), dict)
-                                  and isinstance(p.get("required", []), list)):
+        if p is not None and not (isinstance(p, dict) and isinstance(p.get("properties") or {}, dict)
+                                  and isinstance(p.get("required") or [], list)):     # null: none
             raise BadTools("The parameters of %s are not a schema." % f["name"])
     return tools
 
 
 # ---- schemas -> choices ----
 
-def _value_parts(schema, quote, literal, where):
-    """Parts that produce one value. quote: the text around strings; literal(v): a fixed value.
+# How a form writes values. quote: the text around a string; literal(v): a fixed value;
+# string: the part for a free text ("raw": as it is, "string": inside a JSON string);
+# inside: how entries of a list are written, None for the same way.
+Written = collections.namedtuple("Written", "quote literal string inside", defaults=(None,))
 
-    "next" and "jump" numbers count from the first of these parts.
-    """
+
+def _value_parts(schema, written, where):
+    """Parts that produce one value. "next" and "jump" numbers count from the first of them."""
     if not isinstance(schema, dict):
         raise TooComplex("%s: not a schema." % where)
     for word in ("allOf", "$ref", "pattern"):
@@ -147,46 +154,83 @@ def _value_parts(schema, quote, literal, where):
             raise TooComplex("%s: \"%s\" is not supported." % (where, word))
     for word in ("anyOf", "oneOf"):     # one of several forms: a jump to each
         if word in schema:
-            return _either(schema[word], quote, literal, where)
+            return _either(schema[word], written, where)
+    quote, literal = written.quote, written.literal
     if "const" in schema:
         return [{"text": literal(schema["const"])}]
     if "enum" in schema:
         values = schema["enum"]
         if not (isinstance(values, list) and 0 < len(values) <= NAMES
-                and all(isinstance(v, (str, int, float, bool)) for v in values)):
+                and all(v is None or isinstance(v, (str, int, float, bool)) for v in values)):
             raise TooComplex("%s: enum must list simple values." % where)
         return [{"one_of": [literal(v) for v in values]}]
     t = schema.get("type")
+    if isinstance(t, list):             # ["string", "null"]: one of these types
+        return _either([dict(schema, type=x) for x in t], written, where)
+    if t == "null":
+        return [{"text": literal(None)}]
     if t == "string":
+        # no limit of our own: the request's "max" ends an endless text
         most = schema.get("maxLength")
-        words = max(1, min(STRING_WORDS, most)) if type(most) is int else STRING_WORDS
-        return [{"text": quote}, {"string": words}, {"text": quote}]
+        letters = max(0, min(MOST_LETTERS, most)) if type(most) is int else -1
+        return [{"text": quote}, {written.string: letters}, {"text": quote}]
     if t == "boolean":
         return [{"one_of": ["true", "false"]}]
     if t in ("integer", "number"):
-        low, high = schema.get("minimum", -BIG), schema.get("maximum", BIG)
-        if not all(type(v) in (int, float) and -10 ** 12 <= v <= 10 ** 12 for v in (low, high)):
-            raise TooComplex("%s: wrong range." % where)
-        low, high = -int(-low // 1), int(high // 1)     # inwards to whole numbers
-        if low > high:
-            raise TooComplex("%s: empty range." % where)
-        parts = [{"int": [low, high]}]
-        if t == "number":       # at most one decimal
-            parts.append({"one_of": [""] + [".%d" % i for i in range(1, 10)]})
-        return parts
+        return _number(schema, t == "integer", where)
     items = schema.get("items")
     if t == "array" and isinstance(items, dict) and items.get("type") != "array":
+        inside = written.inside or written
         if "enum" in items and not {"anyOf", "oneOf", "const"} & set(items):
-            return _list_parts(schema, _value_parts(items, quote, literal, where)[0], where)
+            return _list_parts(schema, _value_parts(items, inside, where)[0], where)
         # any other list: exactly one entry
-        return [{"text": "["}] + _shift(_value_parts(items, quote, literal, where), 1) + [{"text": "]"}]
+        return [{"text": "["}] + _shift(_value_parts(items, inside, where), 1) + [{"text": "]"}]
     raise TooComplex("%s: type %s is not supported." % (where, json.dumps(t)))
 
 
-def _either(forms, quote, literal, where):
+def _number(schema, whole, where):
+    """A whole number, or one with at most one decimal, inside the limits."""
+    low, high = schema.get("minimum", -BIG), schema.get("maximum", BIG)
+    if not all(type(v) in (int, float) and -BIG <= v <= BIG for v in (low, high)):
+        raise TooComplex("%s: wrong range." % where)
+    first, last = math.ceil(low), math.floor(high)      # the whole numbers inside
+    forms = [[{"int": [first, last]}]] if first <= last else []
+    if not whole:
+        forms += _decimals(math.ceil(round(low * 10, 4)), math.floor(round(high * 10, 4)))
+    if not forms:
+        raise TooComplex("%s: empty range." % where)
+    return forms[0] if len(forms) == 1 else _choice(forms)
+
+
+def _decimals(low, high):
+    """The forms of the numbers with one decimal from low to high, both given in tenths."""
+    # The whole parts that may take every digit (w.0 to w.9, or -w.9 to -w.0). "int"
+    # writes no "-0", so below zero they end at -1 or go on from 0 upwards.
+    first = (low + 9) // 10 if low >= 0 else min(0, -((-low - 9) // 10))
+    last = (high - 9) // 10 if high >= 0 else -((-high + 9) // 10)
+    forms = []
+    if first <= last:
+        forms.append([{"int": [first, last]}, {"one_of": [".%d" % i for i in range(10)]}])
+    # the rest lies next to a limit, or is -0.x
+    rest = []
+    for edge in (low, high, 0):
+        for n in range(max(low, edge - 20), min(high, edge + 20) + 1):
+            w = abs(n) // 10
+            inside = first <= (-w if n < 0 else w) <= last and not (n < 0 and not w)
+            text = "%s%d.%d" % ("-" if n < 0 else "", w, abs(n) % 10)
+            if n % 10 and not inside and text not in rest:
+                rest.append(text)
+    return forms + ([[{"one_of": rest}]] if rest else [])
+
+
+def _either(forms, written, where):
     if not (isinstance(forms, list) and 0 < len(forms) <= 8):
         raise TooComplex("%s: anyOf must list up to 8 forms." % where)
-    forms = [_value_parts(f, quote, literal, where) for f in forms]
+    return _choice([_value_parts(f, written, where) for f in forms])
+
+
+def _choice(forms):
+    """One of these lists of parts: a jump to each."""
     total = 1 + sum(len(f) for f in forms)
     starts, out = [], []
     for form in forms:
@@ -245,7 +289,7 @@ def _join(parts):
     return out
 
 
-def _object(schema, start, end, field, quote, literal, where, comma=",", order=pairs):
+def _object(schema, start, end, field, written, where, comma=",", order=pairs):
     """The one template of an object: every optional field may be left out.
 
     There are two chains of fields: "nothing written yet" and, after it, "one
@@ -262,7 +306,7 @@ def _object(schema, start, end, field, quote, literal, where, comma=",", order=p
         return [{"text": start + end}]
     fields = []
     for key, sub in order(properties):
-        value = _value_parts(sub, quote, literal, "%s.%s" % (where, key))
+        value = _value_parts(sub, written, "%s.%s" % (where, key))
         fields.append((key in required, _join([{"text": field(key)}] + value)))       # [0] is the name
     count = len(fields)
     needed = [i for i, (must, _) in enumerate(fields) if must]
@@ -298,7 +342,7 @@ def _object(schema, start, end, field, quote, literal, where, comma=",", order=p
             segment[-1]["next"] = targets
         parts += segment
     parts.append({"text": end})
-    if parts[1]["jump"] == [2] and not any("next" in p for p in parts):
+    if parts[1]["jump"] == [2] and not any("next" in p or "jump" in p for p in parts[2:]):
         del parts[1]                # nothing to choose: no numbers to keep right
         parts = _join(parts)
     if len(parts) > PARTS:
@@ -306,17 +350,29 @@ def _object(schema, start, end, field, quote, literal, where, comma=",", order=p
     return parts
 
 
+def not_too_deep(build):
+    def built(*args):
+        try:
+            return build(*args)
+        except RecursionError:
+            raise TooComplex("A schema is nested too deeply.")
+    return built
+
+
+@not_too_deep
 def choices_calls(tools):
     if len(tools) > TEMPLATES:
         raise TooComplex("Too many tools for the forced form.")
+    written = Written(Q, value, "raw")
     out = []
     for t in tools:
         f = t["function"]
         out.append(_object(f.get("parameters"), "%scall:%s{" % (CALL, f["name"]), "}" + CALL_END,
-                           lambda k: k + ":", Q, value, f["name"]))
+                           lambda k: k + ":", written, f["name"]))
     return out
 
 
+@not_too_deep
 def choices_json(schema):
     def literal(v):
         return json.dumps(v, ensure_ascii=False)
@@ -325,8 +381,8 @@ def choices_json(schema):
         raise TooComplex("response_format: the schema must be an object.")
     # Spaced as JSON is usually written, and in the schema's own order: that is
     # what the model expects (without the space it wrote wrong numbers).
-    return [_object(schema, "{", "}", lambda k: literal(k) + ": ", '"', literal, "response_format",
-                    ", ", dict.items)]
+    return [_object(schema, "{", "}", lambda k: literal(k) + ": ", Written('"', literal, "string"),
+                    "response_format", ", ", dict.items)]
 
 
 # ---- reading calls ----
@@ -348,36 +404,31 @@ def _json_text(s, i):
     return (text, end) if s[end:end + 1] in tuple(":,}]") else None
 
 
-def _parse(s, i, escaped, depth=0):
-    """One value at s[i]; returns (value, end). ValueError if there is none.
+def _skip(s, i):
+    return _SPACE.match(s, i).end()
 
-    escaped: strings were written in the engine's forced form, as JSON strings.
-    """
+
+def _parse(s, i, depth=0):
+    """One value at s[i]; returns (value, end of it and of the spaces behind it).
+    ValueError if there is none."""
     if depth > 8:
         raise ValueError("too deep")
-    at = _SPACE.match(s, i).end()
+    at = _skip(s, i)
     if s.startswith((Q, "{", "[", '"'), at):
         i = at
     if s.startswith('"', i):
         quoted = _json_text(s, i)
         if quoted:
             return quoted
-    if s.startswith(Q, i):
+    if s.startswith(Q, i):          # the text is written as it is, up to the next quote sign
         end = s.index(Q, i + len(Q))
-        text = s[i + len(Q):end]
-        if escaped:
-            try:
-                text = json.loads('"%s"' % text, strict=False)
-            except ValueError:
-                pass
-        return text, end + len(Q)
+        return s[i + len(Q):end], _skip(s, end + len(Q))
     if s.startswith("{", i):
-        out, i = {}, i + 1
+        out, i = {}, _skip(s, i + 1)
         while not s.startswith("}", i):
-            at = _SPACE.match(s, i).end()
-            quoted = _json_text(s, at) if s.startswith('"', at) else None
+            quoted = _json_text(s, i) if s.startswith('"', i) else None
             if s.startswith(Q, i):
-                key, i = _parse(s, i, escaped)
+                key, i = _parse(s, i)
             elif quoted:
                 key, i = quoted
             else:
@@ -387,22 +438,22 @@ def _parse(s, i, escaped, depth=0):
                 key, i = m.group().strip(), m.end()
             if not s.startswith(":", i):
                 raise ValueError("colon")
-            out[key], i = _parse(s, i + 1, escaped, depth + 1)
+            out[key], i = _parse(s, i + 1, depth + 1)
             if s.startswith(",", i):
-                i += 1
+                i = _skip(s, i + 1)
             elif not s.startswith("}", i):
                 raise ValueError("object")
-        return out, i + 1
+        return out, _skip(s, i + 1)
     if s.startswith("[", i):
-        out, i = [], i + 1
+        out, i = [], _skip(s, i + 1)
         while not s.startswith("]", i):
-            v, i = _parse(s, i, escaped, depth + 1)
+            v, i = _parse(s, i, depth + 1)
             out.append(v)
             if s.startswith(",", i):
-                i += 1
+                i = _skip(s, i + 1)
             elif not s.startswith("]", i):
                 raise ValueError("list")
-        return out, i + 1
+        return out, _skip(s, i + 1)
     m = _WORD.match(s, i)
     if not m:
         raise ValueError("value")
@@ -410,28 +461,44 @@ def _parse(s, i, escaped, depth=0):
     if word in ("true", "false", "null"):
         return {"true": True, "false": False, "null": None}[word], m.end()
     if _NUMBER.fullmatch(word):
-        return json.loads(word), m.end()
+        try:
+            return json.loads(word), m.end()
+        except ValueError:
+            pass                    # "05" is no JSON number: it stays the word it is
     return word, m.end()
 
 
-def parse_calls(text, names, escaped=False, tool_list=None):
-    """(plain text, [(name, arguments)]). What cannot be read stays text. names None: any name."""
-    plain, calls, i = [], [], 0
-    while True:
-        at = text.find(CALL, i)
-        if at < 0:
-            break
-        m = re.compile(r"call:([A-Za-z0-9_.-]+)").match(text, at + len(CALL))
-        try:
-            if not m or names is not None and m.group(1) not in names or not text.startswith("{", m.end()):
-                raise ValueError("no call")
-            arguments, end = _parse(text, m.end(), escaped)
-            if not text.startswith(CALL_END, end):
-                raise ValueError("not ended")
-        except (ValueError, RecursionError):
-            break
-        plain.append(text[i:at])
-        calls.append((m.group(1), arguments))
-        i = end + len(CALL_END)
-    plain.append(text[i:])
+_CALL_HEAD = re.compile(r"<\|tool_call>call:([A-Za-z0-9_.-]+)")
+
+
+def _call(text, at):
+    """(name, arguments, end) of the call at text[at], None if it cannot be read."""
+    m = _CALL_HEAD.match(text, at)
+    if not m or not text.startswith("{", m.end()):
+        return None
+    try:
+        arguments, end = _parse(text, m.end())
+    except (ValueError, RecursionError):
+        return None
+    return (m.group(1), arguments, end + len(CALL_END)) if text.startswith(CALL_END, end) else None
+
+
+def find_calls(text, mark, read_call):
+    """(the text between the calls, [(name, arguments)]). What cannot be read stays text,
+    and the reading goes on behind it."""
+    plain, calls, done, at = [], [], 0, text.find(mark)
+    while at >= 0:
+        call = read_call(text, at)
+        if call:
+            plain.append(text[done:at])
+            calls.append(call[:2])
+            done = call[2]
+        at = text.find(mark, done if call else at + len(mark))
+    plain.append(text[done:])
+    return plain, calls
+
+
+def parse_calls(text, tool_list=None):
+    """(plain text, [(name, arguments)]). tool_list: only the other chat format needs it."""
+    plain, calls = find_calls(text, CALL, _call)
     return "".join(plain), calls

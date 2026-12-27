@@ -147,8 +147,8 @@ def made(name, *pairs):
 
 
 class CallsTest(unittest.TestCase):
-    def read(self, text, names=None):
-        return chat_ling.tools.parse_calls(text, names, False, TOOLS)
+    def read(self, text):
+        return chat_ling.tools.parse_calls(text, TOOLS)
 
     def test_schema_decides_what_a_value_is(self):
         pairs = [("room", "12"), ("level", "40"), ("warm", "true"), ("colors", '["a"]'), ("extra", '{"a": null}'),
@@ -179,7 +179,6 @@ class CallsTest(unittest.TestCase):
                      "<tool_call>read_room\n<arg_key>room</arg_key>\n</tool_call>", "just text"):
             self.assertEqual(self.read(text), (text, []))
             self.assertEqual(self.read(good + text), (text, [("ping", {})]))
-        self.assertEqual(self.read(good, names=["read_room"]), (good, []))
 
     def test_what_was_read_is_written_back_the_same(self):
         written = made("set_lamp", ("room", "hall"), ("level", "40")).replace("</arg_value>\n<arg_key>",
@@ -215,7 +214,7 @@ class FormTest(unittest.TestCase):
             needed = set(t["function"].get("parameters", {}).get("required", []))
             seen = set()
             for text in self.ways(template):
-                plain, calls = chat_ling.parse_calls(text, None, True, [t])
+                plain, calls = chat_ling.parse_calls(text, [t])
                 self.assertEqual((plain, len(calls)), ("", 1), text)
                 self.assertTrue(needed <= set(calls[0][1]), text)
                 seen.add(tuple(calls[0][1]))

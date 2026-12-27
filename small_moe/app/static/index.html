@@ -4,177 +4,298 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Pi 5 Home LLM</title>
+<script src="theme.js"></script>
 <link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
 </head>
 <body>
+<svg hidden>
+  <symbol id="i-chat" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></symbol>
+  <symbol id="i-models" viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></symbol>
+  <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l3 7 4-14 3 7h4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4.5v5M9 14.5v5"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><path d="M8 8h8v8H8z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+</svg>
+
+<header class="top">
+  <h1>Pi 5 Home LLM</h1>
+  <nav aria-label="Pages">
+    <a href="#/chat"><svg aria-hidden="true"><use href="#i-chat"/></svg>Chat</a>
+    <a href="#/models"><svg aria-hidden="true"><use href="#i-models"/></svg>Models</a>
+    <a href="#/activity"><svg aria-hidden="true"><use href="#i-activity"/></svg>Activity</a>
+    <a href="#/settings"><svg aria-hidden="true"><use href="#i-settings"/></svg>Settings</a>
+  </nav>
+  <p id="state" class="state" role="status"><i></i><span>Connecting…</span></p>
+</header>
+
+<div id="messages">
+  <p id="demo" class="alert warn" hidden>Demo data. Everything on this page is made up.</p>
+  <p id="offline" class="alert bad" role="alert" hidden></p>
+  <p id="engine-problem" class="alert bad" hidden></p>
+  <div id="model-problem" class="alert warn" hidden><p></p></div>
+  <p id="broken" class="alert bad" hidden>A part of this page could not be shown. Please reload it.</p>
+  <p id="pi-problem" class="alert warn" hidden></p>
+</div>
+
 <main>
-  <p id="demo" class="band" hidden>Demo data. Everything on this page is made up.</p>
-  <h1>Pi 5 Home LLM <small id="version"></small></h1>
-  <p id="problem" class="error" hidden></p>
-
-  <section class="tiles">
-    <div><span>Engine</span><b id="t-engine">–</b></div>
-    <div><span>Memory</span><b id="t-state">–</b></div>
-    <div><span>Free room</span><b id="t-room">–</b></div>
-    <div><span>Model in RAM</span><b id="t-model">–</b></div>
-    <div><span>Temperature</span><b id="t-temp">–</b></div>
-    <div><span>Reading</span><b id="t-read">–</b></div>
-    <div><span>Writing</span><b id="t-write">–</b></div>
-    <div><span>Guesses right</span><b id="t-guess">–</b></div>
-    <p class="note">Speeds and guesses: the last answers of this model, in word pieces a second. <span id="pi"></span></p>
+  <section id="chat" class="page" aria-label="Chat">
+    <div class="card talk">
+      <h2 class="spoken">Chat</h2>
+      <div class="head">
+        <button id="chat-new" class="quiet" type="button" hidden><svg aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
+      </div>
+      <div id="talk" class="lines" tabindex="0" role="log" aria-live="off" aria-label="Messages">
+        <div id="welcome" class="welcome">
+          <h3 id="welcome-title"></h3>
+          <p id="welcome-text" class="hint"></p>
+          <div id="welcome-try" class="chips"></div>
+          <a id="welcome-models" class="button main" href="#/models" hidden>Choose a model</a>
+        </div>
+      </div>
+      <p id="chat-none" class="alert warn" hidden>No model is in use. <a href="#/models">Choose a model</a></p>
+      <form id="ask" class="ask">
+        <textarea id="question" dir="auto" rows="1" aria-label="Your question" placeholder="Ask something"></textarea>
+        <div class="tools">
+          <select id="chat-model" aria-label="Model that answers"></select>
+          <label class="pill"><input id="chat-think" type="checkbox"><span>Think first</span></label>
+          <span id="chat-now" class="spoken" role="status"></span>
+          <button id="chat-send" class="main round" type="submit" aria-label="Send"><svg aria-hidden="true"><use href="#i-send"/></svg></button>
+          <button id="chat-stop" class="round" type="button" aria-label="Stop the answer" hidden><svg aria-hidden="true"><use href="#i-stop"/></svg></button>
+        </div>
+      </form>
+    </div>
+    <aside class="card side" aria-label="Right now">
+      <h2>Right now</h2>
+      <dl class="facts" data-now></dl>
+      <p class="hint" data-reading hidden></p>
+      <h3>Memory</h3>
+      <div class="bar" data-memory role="img"></div>
+      <p class="hint" data-room></p>
+      <h3>Last answer</h3>
+      <p id="side-last" class="hint"></p>
+    </aside>
   </section>
 
-  <section>
-    <h2>Chat</h2>
-    <div id="chat" class="chat" aria-live="polite"></div>
-    <form id="ask">
-      <p id="chat-model" class="note"></p>
-      <textarea id="question" dir="auto" rows="2" aria-label="Your question" placeholder="Ask something" required></textarea>
-      <p>
-        <button id="b-send" type="submit">Send</button>
-        <button id="b-halt" type="button" hidden>Stop</button>
-        <button id="b-new" type="button">New chat</button>
-        <span id="chat-note" class="note"></span>
-      </p>
-    </form>
+  <section id="models" class="page" aria-label="Models" hidden>
+    <div id="model-now" class="card now-model"></div>
+    <div class="card">
+      <div class="head">
+        <h2 id="models-title">Other models</h2>
+        <span id="models-free" class="hint"></span>
+        <button id="models-all" class="quiet" type="button" aria-controls="model-list"></button>
+      </div>
+      <div id="model-list"></div>
+      <p id="models-hint" class="hint">“Use” switches now and for every start of the app. A program can
+        switch, too: it names another model that is on the card.</p>
+    </div>
   </section>
 
-  <section>
-    <h2>Models <small id="m-free"></small></h2>
-    <p id="m-now" aria-live="polite"></p>
-    <p id="m-problem" class="error" hidden></p>
-    <p id="m-engine" class="error" hidden></p>
-    <div id="m-list"></div>
-    <p id="m-help" class="note" hidden>“Use” switches now and for every start of the app. A program switches by
-      naming another model that is on the card; the start model stays.</p>
-    <p><button id="m-all" class="link" type="button" aria-controls="m-list"></button></p>
-    <p><label class="check"><input type="checkbox" id="think"> Think when the program does not say</label>
-      <span id="think-saved" class="note" aria-live="polite"></span></p>
-    <p class="note">For the chat box here and for programs that say nothing about thinking. Many send nothing when
-      it is off in them: then switch it off here, too.</p>
-    <p id="kept" class="note" hidden></p>
-  </section>
-
-  <section>
-    <h2>Memory</h2>
-    <div id="bar" class="bar" role="img" aria-label="Memory use"></div>
-    <ul id="legend" class="legend"></ul>
-    <p id="experts" class="note" hidden></p>
-    <details>
-      <summary>Layers</summary>
-      <p id="x-none" class="note">The map appears when the model is ready.</p>
-      <div id="x-map" hidden>
+  <section id="activity" class="page" aria-label="Activity" hidden>
+    <div class="card">
+      <h2>Right now</h2>
+      <dl class="facts" data-now></dl>
+      <p class="hint" data-reading hidden></p>
+      <p id="pi" class="hint"></p>
+    </div>
+    <div class="card">
+      <h2>Memory</h2>
+      <div class="bar" data-memory role="img"></div>
+      <ul id="legend" class="legend"></ul>
+      <p id="memory-low" class="alert warn" hidden>Memory is short, so the model is taken out of it between answers.</p>
+      <details id="layers-fold">
+        <summary>Layers of the model</summary>
+        <p class="hint">Each box is one step of the model: in memory, partly, or still on the card.</p>
+        <ol id="layers" class="layers"></ol>
         <ul class="legend">
-          <li><i class="k-ram"></i>in RAM</li>
+          <li><i class="k-model"></i>in memory</li>
           <li><i class="k-part"></i>partly</li>
           <li><i class="k-card"></i>on the card</li>
         </ul>
-        <ol id="layers" class="layers"></ol>
-      </div>
-    </details>
-  </section>
-
-  <section>
-    <h2>Requests</h2>
-    <p class="note">Numbers only; the texts are not saved. A word here is a word piece of the model.
-      Thinking: on or off, and whether the program asked for it or the setting decided.</p>
-    <div id="requests"></div>
-  </section>
-
-  <section class="folds">
-    <details class="fold" id="f-settings">
-      <summary><h2>Settings</h2></summary>
-      <form id="settings">
-        <label>Quiet after (minutes without requests, 1–240), only if memory is short<input name="idle_minutes" type="number" min="1" max="240" required></label>
-        <label>Memory left free (MB, 300–3000)<input name="reserve_mb" type="number" min="300" max="3000" required></label>
-        <label>Cores for reading<select name="read_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
-        <label>Cores for writing<select name="write_cores"><option value="0">Auto</option><option>1</option><option>2</option><option>3</option><option>4</option></select></label>
-        <div id="x-mem" hidden>
-          <label>Memory for the model (MB, 0–7000, 0 = automatic)<input name="expert_mb" type="number" min="0" max="7000" required></label>
-          <p class="note">For the parts it keeps in memory. More = faster, less = more room for other apps.</p>
-        </div>
-        <label>Longest chat (context window, in words)<select name="context"></select></label>
-        <p id="c-warn" class="error" hidden></p>
-        <p class="note">Question, chat so far and answer together. The list ends at what the model can take. The memory is for a full chat. Reading a long text takes time: about a minute for 8,000 words.</p>
-        <label>Short answer after a home command, when the model writes nothing (empty field = only what the model writes)<input name="short_answer" type="text" maxlength="100" dir="auto" autocomplete="off"></label>
-        <h3>For the cost of the answers</h3>
-        <label>Price of 1 kWh (0–5, 0 = not filled in)<input name="power_price" type="text" inputmode="decimal" autocomplete="off" data-decimal required></label>
-        <label>Extra watts while the model works (0–50)<input name="power_watts" type="text" inputmode="decimal" autocomplete="off" data-decimal required></label>
-        <p class="note">5 is a guess. A smart plug tells you: watts while it answers minus watts at rest.</p>
-        <label>Price of the Pi with card and power supply (0–5000, 0 = not filled in)<input name="device_price" type="text" inputmode="decimal" autocomplete="off" data-decimal required></label>
-        <label>Years it should last (0.5–30)<input name="device_years" type="text" inputmode="decimal" autocomplete="off" data-decimal required></label>
-        <label>Currency (up to 3 letters or a sign)<input name="currency" type="text" maxlength="3" dir="auto" autocomplete="off" required></label>
-        <button type="submit">Save</button>
-        <span id="saved" class="note" aria-live="polite"></span>
-        <p class="note">Cores change at once. A change of chat length starts the engine again.</p>
-      </form>
-    </details>
-    <details class="fold" id="cost">
-      <summary><h2>Cost</h2></summary>
-      <p id="cost-ask" hidden>Fill in the price of 1 kWh or the price of your Pi under Settings, to see what the answers cost.</p>
-      <div id="cost-shown" hidden>
-        <div id="cost-table"></div>
-        <p id="cost-note" class="note"></p>
-        <p><button id="b-zero" type="button">Start again from zero</button></p>
-      </div>
-    </details>
-    <details class="fold" id="f-hour">
-      <summary><h2>Last hour</h2></summary>
-      <div class="pair">
-        <div><h3>Free room (GB)</h3><div id="c-room" class="chart"></div></div>
-        <div><h3>Temperature (°C)</h3><div id="c-temp" class="chart"></div></div>
-      </div>
-      <details><summary>Table</summary><div id="h-table"></div></details>
-    </details>
-    <details class="fold" id="ha" hidden>
-      <summary><h2>Home Assistant Assist</h2></summary>
-      <p>Address of the API inside Home Assistant: <code id="api-url"></code></p>
-      <p class="note">Model name: <code id="api-model"></code>, the model in use. A program may name any model that is on the card. No key. Not tested with a real Home Assistant yet.</p>
-    </details>
-    <details class="fold" id="f-words">
-      <summary><h2>Word list</h2></summary>
-      <p class="note">The words the model may write. Not needed for speed: the engine picks the
-        likely words with a small sketch first. A list only keeps the model from writing letters of
-        other writing systems. Its effect on the answers is not checked, so “All words” is the safe choice.</p>
-      <p id="x-words" class="note" hidden>Lists are for the Gemma models. The model in use does not use them.</p>
-      <form id="use-list">
-        <label>List in use<select name="word_list"></select></label>
-        <button type="submit">Use</button>
-        <span id="list-saved" class="note" aria-live="polite"></span>
-      </form>
-      <details>
-        <summary>Build a list</summary>
-        <form id="build-list">
-          <fieldset id="scripts"><legend>Writing systems (words with such letters)</legend></fieldset>
-          <p class="note">Digits, signs, emoji, plain A–Z, special and byte words always stay.</p>
-          <label>Extra words, one per line<textarea name="extra" dir="auto" rows="3"></textarea></label>
-          <button id="b-build" type="submit">Build and use</button>
-          <span id="build-note" class="note" aria-live="polite"></span>
-        </form>
       </details>
-    </details>
-    <details class="fold" id="f-cores">
-      <summary><h2>Cores for reading and writing</h2></summary>
-      <p class="note">Reads and writes with 1 to 4 cores, twice each. Takes up to 90 seconds. A question stops it. Nothing changes until you press “Use these”.</p>
-      <p><button id="b-cores" type="button">Find the fastest</button> <span id="cores-now" class="note"></span></p>
-      <p id="cores-problem" class="error" hidden></p>
-      <div id="cores-result"></div>
-      <p><button id="b-use" type="button" hidden>Use these</button> <span id="cores-used" class="note" aria-live="polite"></span></p>
-    </details>
-    <details class="fold" id="f-test">
-      <summary><h2>Test my Pi</h2></summary>
-      <p class="note">Takes about a minute and uses up to 300 MB of memory.</p>
-      <p><button id="b-test" type="button">Test my Pi</button> <span id="test-now" class="note"></span></p>
-      <div id="results"></div>
-    </details>
-    <details class="fold" id="f-debug">
-      <summary><h2>Debug log</h2></summary>
-      <label class="check"><input type="checkbox" id="debug-on"> Write the debug log</label>
-      <p class="note">Numbers about speed and memory for the app's log page, never any text. It turns itself off after 24 hours.</p>
-      <p id="debug-left" class="note" aria-live="polite"></p>
-    </details>
+    </div>
+    <div class="card wide">
+      <h2>Requests</h2>
+      <div id="requests"></div>
+      <button id="requests-all" class="quiet" type="button" aria-controls="requests" hidden></button>
+      <p class="hint">Only numbers are kept, never your texts. A “word” is a word piece of the model;
+        long words are made of several. Known words were still in memory and were not read again.</p>
+    </div>
+    <div class="card wide">
+      <h2>Last hour</h2>
+      <div class="pair">
+        <div><h3>Free memory (GB)</h3><div id="chart-room" class="chart"></div></div>
+        <div><h3>Temperature (°C)</h3><div id="chart-temp" class="chart"></div></div>
+      </div>
+      <details>
+        <summary>As a table</summary>
+        <div id="history" class="tall"></div>
+      </details>
+    </div>
+    <div class="card wide">
+      <div class="head">
+        <h2>Cost</h2>
+        <button id="cost-zero" class="quiet" type="button">Start from zero</button>
+      </div>
+      <p id="cost-ask" class="hint" hidden>Fill in the price of 1 kWh or the price of your Pi under
+        <a href="#/settings">Settings</a>, to see what the answers cost.</p>
+      <div id="cost"></div>
+      <p id="cost-note" class="hint"></p>
+    </div>
+  </section>
+
+  <section id="settings" class="page" aria-label="Settings" hidden>
+    <p class="hint wide">Every change is saved at once.</p>
+    <div class="column">
+      <div class="card">
+        <h2>Programs</h2>
+        <div class="set">
+          <div><label for="s-thinking">Think when a program does not say</label>
+            <p class="hint">Many programs send nothing when thinking is off in them. Then switch it off here, too. The chat of this page starts with it.</p></div>
+          <input id="s-thinking" name="thinking" type="checkbox" class="switch" role="switch">
+        </div>
+        <div class="set">
+          <div><label for="s-short">Short answer after a home command</label>
+            <p class="hint">Used when the model writes nothing. Empty: only what the model writes.</p></div>
+          <input id="s-short" name="short_answer" type="text" maxlength="100" dir="auto" autocomplete="off">
+        </div>
+        <div id="api" class="set stack">
+          <div><b>Connect a program</b>
+            <p class="hint">OpenAI style, no key. This address counts inside Home Assistant. For other computers,
+              set a port on the app's configuration page under Network, and use the address of your Home
+              Assistant with that port.</p></div>
+          <p class="copy"><span class="hint">Address</span><code id="api-url"></code><button type="button" class="quiet" data-copy="api-url">Copy</button></p>
+          <p class="copy"><span class="hint">Model</span><code id="api-model"></code><button type="button" class="quiet" data-copy="api-model">Copy</button></p>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Chat length and memory</h2>
+        <div class="set">
+          <div><label for="s-context">Longest chat</label>
+            <p class="hint">Question, chat so far and answer together. The memory is for a full chat.
+              The engine starts again after a change.</p></div>
+          <select id="s-context" name="context"></select>
+        </div>
+        <p id="context-warning" class="alert warn" hidden></p>
+        <div class="set">
+          <div><label for="s-reserve">Memory left free</label>
+            <p class="hint">For your other apps. <span data-limits="reserve_mb"></span> MB.</p></div>
+          <span class="unit"><input id="s-reserve" name="reserve_mb" type="text" inputmode="numeric" autocomplete="off">MB</span>
+        </div>
+        <div class="set">
+          <div><label for="s-idle">Give memory back after</label>
+            <p class="hint">Without requests for so long, and only if memory is short. <span data-limits="idle_minutes"></span> minutes.</p></div>
+          <span class="unit"><input id="s-idle" name="idle_minutes" type="text" inputmode="numeric" autocomplete="off">min</span>
+        </div>
+        <div class="set" id="set-expert">
+          <div><label for="s-expert">Memory for the model</label>
+            <p class="hint">For the parts Ling keeps in memory. More is faster, less leaves more for other
+              apps. 0 = automatic. <span data-limits="expert_mb"></span> MB.</p></div>
+          <span class="unit"><input id="s-expert" name="expert_mb" type="text" inputmode="numeric" autocomplete="off">MB</span>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Cost of the answers</h2>
+        <div class="set">
+          <div><label for="s-power">Price of 1 kWh</label><p class="hint">0 = not filled in.</p></div>
+          <input id="s-power" name="power_price" type="text" inputmode="decimal" autocomplete="off">
+        </div>
+        <div class="set">
+          <div><label for="s-watts">Extra power while the model works</label>
+            <p class="hint">5 is a guess. A smart plug tells you: watts while it answers minus watts at rest.</p></div>
+          <span class="unit"><input id="s-watts" name="power_watts" type="text" inputmode="decimal" autocomplete="off">W</span>
+        </div>
+        <div class="set">
+          <div><label for="s-device">Price of the Pi</label>
+            <p class="hint">With card and power supply. 0 = not filled in.</p></div>
+          <input id="s-device" name="device_price" type="text" inputmode="decimal" autocomplete="off">
+        </div>
+        <div class="set">
+          <div><label for="s-years">Years it should last</label></div>
+          <input id="s-years" name="device_years" type="text" inputmode="decimal" autocomplete="off">
+        </div>
+        <div class="set">
+          <div><label for="s-currency">Currency</label><p class="hint">Up to 3 letters or a sign.</p></div>
+          <input id="s-currency" name="currency" type="text" maxlength="3" dir="auto" autocomplete="off">
+        </div>
+      </div>
+    </div>
+    <div class="column">
+      <div class="card">
+        <h2>Processor cores</h2>
+        <div class="set">
+          <div><label for="s-read">For reading</label></div>
+          <select id="s-read" name="read_cores" data-cores></select>
+        </div>
+        <div class="set">
+          <div><label for="s-write">For writing</label></div>
+          <select id="s-write" name="write_cores" data-cores></select>
+        </div>
+        <div class="set">
+          <div><b>Find the fastest</b>
+            <p class="hint">Tries 1 to 4 cores. Takes up to 3 minutes; a question stops it.</p></div>
+          <button id="cores-start" type="button">Start</button>
+        </div>
+        <p id="cores-now" class="hint" role="status"></p>
+        <p id="cores-problem" class="alert bad" hidden></p>
+        <div id="cores-result"></div>
+        <button id="cores-use" class="main" type="button" hidden></button>
+      </div>
+      <div class="card">
+        <h2>Word list</h2>
+        <p id="lists-other" class="hint" hidden>Lists are for the Gemma models. The model in use has none.</p>
+        <div id="lists">
+          <div class="set">
+            <div><label for="s-list">Words the model may write</label>
+              <p class="hint">A list keeps the model from writing letters of other writing systems. It is not
+                needed for speed, and its effect on the answers is not checked: “All words” is the safe
+                choice. The engine starts again after a change.</p></div>
+            <select id="s-list" name="word_list"></select>
+          </div>
+          <details>
+            <summary>Build a list</summary>
+            <form id="list-build">
+              <fieldset id="scripts" class="checks"><legend>Writing systems</legend></fieldset>
+              <p class="hint">Digits, signs, emoji and plain A–Z always stay.</p>
+              <label class="stack">Extra words, one per line<textarea name="extra" dir="auto" rows="3"></textarea></label>
+              <button id="list-start" type="submit">Build and use</button>
+              <p id="list-note" class="hint" role="status"></p>
+            </form>
+          </details>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Checks</h2>
+        <div class="set">
+          <div><b>Test my Pi</b>
+            <p class="hint">Speed of processor, memory and card. Takes about a minute and 300 MB of memory.</p></div>
+          <button id="test-start" type="button">Start</button>
+        </div>
+        <p id="test-now" class="hint" role="status"></p>
+        <div id="test-result"></div>
+        <div class="set">
+          <div><label for="debug">Debug log</label>
+            <p id="debug-left" class="hint">Speed and memory numbers for the app's log page, never any text.
+              Turns itself off after 24 hours.</p></div>
+          <input id="debug" type="checkbox" class="switch" role="switch">
+        </div>
+      </div>
+      <p id="version" class="hint"></p>
+    </div>
   </section>
 </main>
-<script src="app.js"></script>
+
+<dialog id="sure" aria-labelledby="sure-title">
+  <form method="dialog">
+    <h2 id="sure-title"></h2>
+    <p id="sure-text"></p>
+    <div class="buttons">
+      <button value="no">Cancel</button>
+      <button id="sure-yes" class="danger" value="yes"></button>
+    </div>
+  </form>
+</dialog>
+<div id="toast" role="status"></div>
 </body>
 </html>

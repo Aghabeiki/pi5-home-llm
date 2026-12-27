@@ -3,7 +3,8 @@
 A language model on a Raspberry Pi 5, as a Home Assistant app: Google's Gemma 4 E2B
 or E4B, or Ling 3.0 Tiny, with its own small engine in C and AArch64 assembly.
 
-**Status: early.** It has a chat box, an optional OpenAI-style API and a dashboard.
+**Status: early.** It has an optional OpenAI-style API and a page with a chat, the models,
+what the Pi is doing and the settings.
 **On one Raspberry Pi 5 (8 GB), version 0.4.0 wrote 18 to 20 words (tokens) a second
 with Gemma 4 E2B (4-bit) in short chats, and 8 to 11 in a chat of 11,000 words.**
 
@@ -52,7 +53,7 @@ version was right. Its speed on the Pi is not measured yet.
 All models can think before they answer. This is on by default; it makes them much better
 with tools, and slower. You can switch it off.
 
-All models use the same engine. Each uses a small helper model, counted in the sizes
+All models use the same engine. Each Gemma model uses a small helper model, counted in the sizes
 above: the two E2B models share one
 ([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), E4B has its own
 ([source](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)).
@@ -84,7 +85,7 @@ These are small tests. They do not show how good the answers are in general.
 
 - Raspberry Pi 5 with 8 GB and Home Assistant OS (64-bit)
 - About 6 GB of free space with the default model (about 4.5 GB for the Mobile version alone,
-  about 9.2 GB for E4B alone)
+  about 9.2 GB for E4B alone, about 6.2 GB for Ling alone)
 
 ## Install
 
@@ -99,11 +100,13 @@ See `small_moe/DOCS.md` for use, the API and settings.
 
 - `small_moe/app/` dashboard, API, download, memory rules (Python standard library only)
 - `small_moe/engine/` the engine `sme`, its tokenizer and the Pi benchmark
-- `tests/` tests
+- `tests/` tests of the app, the page and the engine
 
 ## Development
 
-    python3 -m unittest discover -s tests
+    python3 -m unittest discover -s tests          # needs gcc for the engine's tests
+    CHROME=chrome-headless-shell python3 tests/test_page.py
+    python3 tests/check_gemma.py --sme sme --model gemma.sme
     DEV=1 DEMO=1 python3 small_moe/app/server.py   # http://127.0.0.1:8099 with made-up data
 
 `DEV=1` listens on 127.0.0.1 only (dashboard 8099, API 8080). `DATA_DIR`, `PORT`,

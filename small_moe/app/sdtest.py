@@ -7,6 +7,7 @@ import time
 
 BLOCK = 448 * 1024
 TEST_SIZE = 128 << 20
+TEMP = "sdtest.tmp"     # in the data folder, without a model file
 
 
 def measure(data_dir, model_path=None, test_size=TEST_SIZE, reads=200, seconds=8):
@@ -15,7 +16,7 @@ def measure(data_dir, model_path=None, test_size=TEST_SIZE, reads=200, seconds=8
     if not path or not os.path.isfile(path) or os.path.getsize(path) < 4 * BLOCK:
         if shutil.disk_usage(data_dir).free < test_size + 10 ** 9:
             raise RuntimeError("Not enough free space for the card test.")
-        path = made = os.path.join(data_dir, "sdtest.tmp")
+        path = made = os.path.join(data_dir, TEMP)
         source = "test file"
     try:
         if made:

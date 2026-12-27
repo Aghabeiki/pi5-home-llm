@@ -22,18 +22,13 @@ int moe_list_k(const MoeList *l);
 int moe_list_vocab(const MoeList *l);
 
 // cap: most threads, as for moe.c's jobs that wait for the RAM (< 2: the
-// caller alone). The return values are the bytes of the file that were read.
+// caller alone). Exact scores have the same bits as the full list (moe_scores).
 
 // h[nh][1536]: final states after the output norm, 1 <= nh <= MOE_LIST_STATES.
-// Estimates every word for every state.
+// Estimates every word for every state; returns the bytes of the file read.
 long moe_list_pass(MoeList *l, const float *h, int nh, int cap);
 // The best k words of state t of the last pass, only those with allow[word]
 // (NULL: every word): numbers ascending in id, exact scores in score (both of
 // room k). Returns how many; *bytes (may be NULL) is added to.
 int moe_list_pick(MoeList *l, int t, const uint8_t *allow, int *id, float *score, long *bytes);
-// exact scores of the given words for one state; the same bits as the full list
-long moe_list_exact(const MoeList *l, const float *h, const int *id, int n, float *out);
-// the whole list for one state, out[vocab]
-long moe_list_full(const MoeList *l, const float *h, float *out, int cap);
-
 #endif

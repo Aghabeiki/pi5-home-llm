@@ -894,88 +894,10 @@ func k_attn_scores
 99:     ret
 endfunc k_attn_scores
 
-// k_add_values(x0 y, x1 v, x2 stride, x3 weight, w4 n, w5 d)
-// 64 columns at a time stay in v16..v31 while all vectors are added.
-
-        .macro  add16 bytes, y0, y1, y2, y3
-        sxtl    v5.8h, \bytes\().8b
-        sxtl2   v6.8h, \bytes\().16b
-        scvtf   v5.8h, v5.8h                    // int8 is exact in half precision
-        scvtf   v6.8h, v6.8h
-        fcvtl   v7.4s, v5.4h
-        fcvtl2  v5.4s, v5.8h
-        fmla    \y0\().4s, v7.4s, v0.4s
-        fmla    \y1\().4s, v5.4s, v0.4s
-        fcvtl   v7.4s, v6.4h
-        fcvtl2  v6.4s, v6.8h
-        fmla    \y2\().4s, v7.4s, v0.4s
-        fmla    \y3\().4s, v6.4s, v0.4s
-        .endm
-
-func k_add_values
-        sxtw    x4, w4
-        sxtw    x5, w5
-        cbz     x4, 9f
-        mov     x9, #0                          // column
-1:      sub     x10, x5, x9
-        cmp     x10, #64
-        b.lt    4f
-        add     x11, x0, x9, lsl #2
-        ldp     q16, q17, [x11]
-        ldp     q18, q19, [x11, #32]
-        ldp     q20, q21, [x11, #64]
-        ldp     q22, q23, [x11, #96]
-        ldp     q24, q25, [x11, #128]
-        ldp     q26, q27, [x11, #160]
-        ldp     q28, q29, [x11, #192]
-        ldp     q30, q31, [x11, #224]
-        add     x12, x1, x9
-        mov     x13, x3
-        mov     x14, x4
-2:      ld1r    {v0.4s}, [x13], #4
-        ldp     q1, q2, [x12]
-        ldp     q3, q4, [x12, #32]
-        add     x12, x12, x2
-        add16   v1, v16, v17, v18, v19
-        add16   v2, v20, v21, v22, v23
-        add16   v3, v24, v25, v26, v27
-        add16   v4, v28, v29, v30, v31
-        subs    x14, x14, #1
-        b.ne    2b
-        stp     q16, q17, [x11]
-        stp     q18, q19, [x11, #32]
-        stp     q20, q21, [x11, #64]
-        stp     q22, q23, [x11, #96]
-        stp     q24, q25, [x11, #128]
-        stp     q26, q27, [x11, #160]
-        stp     q28, q29, [x11, #192]
-        stp     q30, q31, [x11, #224]
-        add     x9, x9, #64
-        b       1b
-4:      cmp     x9, x5
-        b.ge    9f
-        add     x11, x0, x9, lsl #2
-        ldp     q16, q17, [x11]
-        ldp     q18, q19, [x11, #32]
-        add     x12, x1, x9
-        mov     x13, x3
-        mov     x14, x4
-5:      ld1r    {v0.4s}, [x13], #4
-        ldr     q1, [x12]
-        add     x12, x12, x2
-        add16   v1, v16, v17, v18, v19
-        subs    x14, x14, #1
-        b.ne    5b
-        stp     q16, q17, [x11]
-        stp     q18, q19, [x11, #32]
-        add     x9, x9, #16
-        b       4b
-9:      ret
-endfunc k_add_values
 // k_add_heads(x0 y, x1 ystride, w2 nh, x3 v, x4 stride, x5 w, w6 n, w7 d)
 // 16 columns at a time: their sums for all heads stay in v16..v31 while all
 // vectors are added. A vector is turned into floats (v0..v3) once for all heads.
-// v4: its weights. The sums are fused like those of k_add_values.
+// v4: its weights. The sums are fused: one rounding per term.
 
         // load or store the 4 registers of one head; x9 = its place, x1 = step
         .macro  heads op, nh

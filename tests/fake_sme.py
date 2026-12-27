@@ -8,7 +8,8 @@ it, "FAIL" gives an error line, "LONG" writes until stopped, "CALL" calls a tool
 (as the app does before it saves a tool list). "save" writes a file, "load"
 reads it. Like the real engine it holds two chats, and "held" says what
 they have of a text ("NOHELD" in it: the answer of an engine without "held").
-"FORGET" empties both chats. "try" is kept like the real engine does; with a fixed number of
+"SLOW" says how far its reading is, "UNREADABLE" gives the error line of a
+line that cannot be read. "FORGET" empties both chats. "LINGER" closes its output a moment before it ends. "try" is kept like the real engine does; with a fixed number of
 guesses (the core test) the speeds depend on "cap" and "read_cap".
 With "debug" on, debug lines come before the done line, one of them too long and
 one with words in it. FAKE_CONVERT_FAIL=1 makes convert fail,
@@ -16,7 +17,9 @@ FAKE_CRASH=<file name> makes run end at once for that prepared file.
 
 The model with experts (a GGUF named "Ling..." and the helper "-"): convert
 writes its header (engine/moe.h); run with "-m <MB>" takes {"cmd":"room"} at any
-time, and its done lines say how many experts are in RAM.
+time, and its done lines say how many experts are in RAM. Like the real engine it
+answers "wake" at once, loads in the background and says "warm" when that is over;
+at its end it writes <model>.use.
 """
 import json
 import os
@@ -33,6 +36,7 @@ WRITE_SPEED = {1: 5, 2: 10, 3: 9, 4: 8, 0: 9.9}
 
 
 EXPERT, EXPERTS = 1327104, 2944
+KNOBS = {"cap", "read_cap", "tile_kb", "prefetch", "guess", "debug", "exact", "loaders"}     # of "try"
 
 
 def convert_moe(gguf, out):
@@ -65,6 +69,13 @@ def convert(gguf, helper, out):
 
 def run(path, options):
     room = [0]          # MB for experts
+    loading = []        # the timer of a load in the background
+    out = threading.Lock()
+
+    def line(data):
+        with out:
+            sys.stdout.write(json.dumps(data) + "\n")
+            sys.stdout.flush()
 
     def say(**data):
         if data.get("done") and room[0]:
@@ -73,8 +84,8 @@ def run(path, options):
             for kind, v in (("layers", {"read_ms": [1234.5] * 35, "write_ms": [1.5] * 35}),
                             ("pass", {"write": {"by_guess": [{"passes": i, "mean_ms": 100.5} for i in range(5)]}}),
                             ("parts", {"gb": 1.5, "secret": "hello", "Bad Key": 1, "list": [1, "there"]})):
-                print(json.dumps({"id": data["id"], "debug": kind, "v": v}), flush=True)
-        print(json.dumps(data), flush=True)
+                line({"id": data["id"], "debug": kind, "v": v})
+        line(data)
 
     def note(data):
         with open(path + ".log", "a") as f:
@@ -122,10 +133,21 @@ def run(path, options):
         item = lines.get()
         if item is None:
             break
+        if item.get("cmd") == "stop":       # never answered
+            continue
         if "cmd" in item:
             ok = True
+            ram = {}
             if item["cmd"] == "room":
                 ok, room[0] = moe, item["mb"]
+                ram = {"experts": in_ram()} if moe else {}
+            if moe and item["cmd"] in ("wake", "preload", "quiet"):
+                for timer in loading:
+                    timer.cancel()
+                ram = {"experts": {"ram": 0}}
+                if item["cmd"] != "quiet":
+                    loading.append(threading.Timer(0.2, lambda: say(cmd="warm", ok=True, experts=in_ram())))
+                    loading[-1].start()
             if item["cmd"] == "save":
                 with open(item["file"], "w", encoding="utf-8") as state:
                     state.write(read_last)
@@ -140,10 +162,20 @@ def run(path, options):
                     _, same, common = found(item["text"])
                     say(id=item["id"], cmd="held", ok=True, n=size(item["text"]), same=same, common=common)
                     continue
-            say(id=item.get("id"), cmd=item["cmd"], ok=ok)
+            say(id=item.get("id"), cmd=item["cmd"], ok=ok, **ram)
             continue
         text, number = item["text"], item["id"]
+        if set(item.get("try", {})) - KNOBS:
+            say(id=number, error="try knows " + ", ".join(sorted(KNOBS)))
+            continue
         knobs.update(item.get("try", {}))
+        if "UNREADABLE" in text:
+            say(id=None, error="the line could not be read")
+            continue
+        if "LINGER" in text:
+            os.close(1)
+            time.sleep(0.3)
+            os._exit(3)
         if "CRASH" in text:
             os._exit(3)
         if "FAIL" in text:
@@ -171,10 +203,10 @@ def run(path, options):
             except queue.Empty:
                 pass
         elif "SLOW" in text and "SLOWLIST" not in text:
-            time.sleep(0.5)
-        words = ["Hello", " there", " سلام", "<turn|>"][:item["max"]]
-        if moe:     # no end word is sent; these numbers are normal words of this model
-            words = ["Hello", " there", " سلام"][:item["max"]]
+            for done in (1, 2, 3, 4):
+                say(id=number, read=done, of=4)
+                time.sleep(0.2)
+        words = ["Hello", " there", " سلام"][:item["max"]]      # an end word is never sent
         if "QUIET" in text:         # nothing to say
             words = []
         if "BADCALL" in text:       # does not fit the tool's schema
@@ -199,7 +231,7 @@ def run(path, options):
                 thought = thought[2:]
             words = thought + words
             if "LETTERS" in text:
-                controls = ("<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", "<turn|>")
+                controls = ("<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>")
                 words = [x for w in words for x in ([w] if w in controls else w)]
             words = words[:item["max"]]
             # counted as the engine does: the words after the opening one, the closing one too
@@ -210,7 +242,7 @@ def run(path, options):
                     thinking = w == "<|channel>"
             more = {"think_n": count}
         if "LONG" in text:          # writes until told to stop
-            count = 0
+            count, stopped = 0, {}
             while count < 200:
                 say(id=number, token=1000 + count, text="la ")
                 count += 1
@@ -219,22 +251,28 @@ def run(path, options):
                 except queue.Empty:
                     continue
                 if other and other.get("cmd") == "stop" and other.get("id") == number:
-                    say(id=number, cmd="stop", ok=True)
+                    stopped = {"stopped": True}
                     break
                 if other and other.get("cmd") == "room":    # it acts at the next step
                     room[0] = other["mb"]
-                    say(id=None, cmd="room", ok=True)
+                    say(id=None, cmd="room", ok=True, experts=in_ram())
             say(id=number, done=True, prompt_n=20, cached_n=5, n=count, read_s=0.5, write_s=0.25,
-                passes=3, draft_n=0, draft_ok=0)
+                passes=3, draft_n=0, draft_ok=0, **stopped)
             continue
         for n, word in enumerate(words):
-            token = (1, 50, 106)[n % 3] if moe else 106 if word == "<turn|>" else 1000 + n
-            say(id=number, token=token, text=word)
+            say(id=number, token=1000 + n, text=word)
         if "TIMES" in text:         # what a newer engine adds, with things that must not be logged
             more = {**more, "cap": 2, "parts": {"read": {"matrix": 3.5, "note": "text"}, "write": {"attention": 1},
                                         "other": {"x": 1}}}
         say(**more, id=number, done=True, prompt_n=size(text), cached_n=5, n=len(words), read_s=0.5, write_s=0.25,
             passes=3, draft_n=4, draft_ok=2)
+
+    if moe:
+        for timer in loading:
+            timer.cancel()
+        time.sleep(0.05)
+        with open(path + ".use", "wb") as f:
+            f.write(b"used")
 
 
 if __name__ == "__main__":

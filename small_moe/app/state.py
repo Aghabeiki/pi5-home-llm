@@ -11,10 +11,7 @@ import subprocess
 import threading
 import time
 
-import answers
 import catalog
-import chat
-import chat_ling
 import coretest
 import cost
 import debuglog
@@ -23,45 +20,20 @@ import engine
 import keeper
 import memory
 import model
+import request
 import sdtest
-import tools
+import settings
 import wordlists
+from demo import Demo
 
-VERSION = "0.6.0"
-RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
-          "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "expert_mb": (0, 7000, 0), "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
+VERSION = "0.7.0"
 HISTORY_STEP, HISTORY_LEN = 30, 120
 TICK = 2                        # seconds between two looks at memory
-SLOW_BELOW = 2000 * 10 ** 6     # bytes for experts; with less, a model with experts is slow
 # a change of model is undone when the engine then cannot start this often in a row
 STARTS = 3
 SETTLED = 120           # seconds the engine has to live before the change counts as good
-SHORT = 100             # letters of the short answer after a home command
 LOG_LEN = 50
 GONE = 30               # seconds a delete waits for the engine to let go
-MAX_TOKENS = 1024
-# what "reasoning_effort" means: the model can only think or not
-EFFORTS = {"none": False, "minimal": False, "low": True, "medium": True, "high": True, "xhigh": True}
-TRY = {"cap": (0, 4), "read_cap": (0, 4), "tile_kb": (16, 512), "prefetch": (0, 4096), "guess": (-1, 4), "exact": (0, 1)}
-
-
-# the module that writes a model's chat text and reads its tool calls, by catalog "talk"
-TALK = {"chat": chat, "chat_ling": chat_ling}
-
-
-def talking(name):
-    """What a request to the engine needs to know of the model's chat form."""
-    talk = catalog.MODELS[name]["talk"]
-    # the word numbers that are never shown are Gemma's; Ling's engine sends no end words
-    return {"talk": talk, "end_words": engine.END_WORDS if talk == "chat" else ()}
-
-
-def expert_limits(name):
-    """(least, all) memory for the experts of a model, in MB."""
-    e = catalog.MODELS[name]["experts"]
-    return e["least"] * e["bytes"] / 10 ** 6, e["count"] * e["bytes"] / 10 ** 6
-
-
 def read(path):
     try:
         with open(path, "rb") as f:
@@ -75,154 +47,6 @@ def number(path, scale=1.0, base=10):
         return int(read(path), base) / scale
     except (TypeError, ValueError):
         return None
-
-
-def load_json(path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return None
-
-
-def clean_settings(values):
-    """Only known keys with good values: whole numbers inside their range, the
-    numbers for the cost inside theirs (with decimals), and the currency."""
-    out = {}
-    for key, (low, high, _) in RANGES.items():
-        v = values.get(key)
-        if type(v) is int and low <= v <= high:
-            out[key] = v
-    for key, (low, high, _) in cost.LIMITS.items():
-        v = values.get(key)
-        if type(v) in (int, float) and low <= v <= high:    # not true/false, NaN or text
-            out[key] = v
-    if cost.good_currency(values.get("currency")):
-        out["currency"] = values["currency"]
-    if type(values.get("thinking")) is bool:
-        out["thinking"] = values["thinking"]
-    v = values.get("short_answer")
-    if isinstance(v, str) and len(v) <= SHORT and v.isprintable():
-        out["short_answer"] = v.strip()
-    return out
-
-
-DEFAULTS = dict({k: r[2] for k, r in list(RANGES.items()) + list(cost.LIMITS.items())},
-                currency=cost.CURRENCY, model=catalog.DEFAULT, short_answer="Done.",
-                thinking=True)
-
-
-class Settings:
-    """Options from Home Assistant, overridden by the dashboard form.
-
-    A change on the Home Assistant configuration page wins over an older
-    dashboard value. The word list is chosen on the dashboard only.
-    """
-
-    def __init__(self, data_dir):
-        self.options_file = os.path.join(data_dir, "options.json")
-        self.saved_file = os.path.join(data_dir, "settings.json")
-        self.lock = threading.Lock()
-
-    def _options(self):
-        o = load_json(self.options_file)
-        o = dict(o) if isinstance(o, dict) else {}
-        if "short_answer" not in o and o.get("confirm_actions") is False:
-            o["short_answer"] = ""      # the switch of 0.2.2 that turned "Done." off
-        if isinstance(o.get("context"), str) and o["context"].isdecimal():
-            o["context"] = int(o["context"])        # Home Assistant gives a choice from a list as text
-        return clean_settings(o)
-
-    def _saved(self):
-        saved = load_json(self.saved_file)
-        return saved if isinstance(saved, dict) else {}
-
-    def take_over(self):
-        """The old setting "threads" (up to 0.2.1) becomes both core settings, once."""
-        def old(d):
-            t = d.get("threads") if isinstance(d, dict) else None
-            return t if type(t) is int and 1 <= t <= 4 else None
-
-        saved = self._saved()
-        values = saved.get("values") if isinstance(saved.get("values"), dict) else {}
-        if "read_cores" in values:
-            return
-        options = load_json(self.options_file)
-        t = old(values) or old(saved.get("options")) or old(options)
-        if not t:
-            return
-        now = self._options()
-        # keep the other dashboard values only if the configuration page is unchanged
-        before = saved.get("options") if isinstance(saved.get("options"), dict) else {}
-        same = all(before.get(k) == now.get(k) for k in ("idle_minutes", "reserve_mb", "context"))
-        kept = clean_settings(values) if same else {}
-        kept.update(read_cores=t, write_cores=t)
-        self._write(now, kept, saved.get("word_list") or wordlists.ALL)
-
-    def _write(self, options, values, word_list, chosen=None):
-        """chosen: (model, the configuration page's model at that time); None keeps it."""
-        saved = self._saved()
-        model_name, option = chosen or (saved.get("model"), saved.get("model_option"))
-        data = {"options": options, "values": values, "word_list": word_list}
-        if model_name in catalog.MODELS:
-            data.update(model=model_name, model_option=option)
-        with open(self.saved_file + ".tmp", "w") as f:
-            json.dump(data, f)
-        os.replace(self.saved_file + ".tmp", self.saved_file)
-
-    def _model_option(self):
-        raw = load_json(self.options_file)
-        name = raw.get("model") if isinstance(raw, dict) else None
-        return name if name in catalog.MODELS else catalog.DEFAULT
-
-    def get(self):
-        values = dict(DEFAULTS)
-        options = self._options()
-        values.update(options)
-        raw = load_json(self.options_file)      # set on the configuration page only
-        values["debug_log"] = isinstance(raw, dict) and raw.get("debug_log") is True
-        for key in ("keep_tool_list",):
-            values[key] = not (isinstance(raw, dict) and raw.get(key) is False)
-        saved = self._saved()
-        before = saved.get("options")
-        # A setting that an older version did not have counts as its default.
-        if (isinstance(before, dict) and isinstance(saved.get("values"), dict)
-                and dict(DEFAULTS, **before) == dict(DEFAULTS, **options)):
-            values.update(clean_settings(saved["values"]))
-        name = saved.get("word_list")
-        values["word_list"] = name if isinstance(name, str) else wordlists.ALL
-        # The dashboard's model stays until the model on the configuration page changes
-        # (other changes there must not switch the model back).
-        option = self._model_option()
-        chosen = saved.get("model") if saved.get("model_option") == option else None
-        values["model"] = chosen if chosen in catalog.MODELS else option
-        return values
-
-    def set(self, new):
-        new = dict(new)
-        name = new.pop("word_list", None)
-        wanted = new.pop("model", None)
-        if wanted is not None and wanted not in catalog.MODELS:
-            raise ValueError("Unknown model.")
-        if name is not None and not (isinstance(name, str) and wordlists.NAME.fullmatch(name)):
-            raise ValueError("Unknown word list.")
-        if (not new and name is None and wanted is None) or len(clean_settings(new)) != len(new):
-            if "short_answer" in new:
-                raise ValueError("The short answer is one line of at most %d letters." % SHORT)
-            if any(k in new for k in list(cost.LIMITS) + ["currency"]):
-                raise ValueError("Please enter numbers inside the shown limits, "
-                                 "and 1 to 3 letters or a sign as the currency.")
-            raise ValueError("Please enter whole numbers inside the shown limits.")
-        with self.lock:
-            values = self.get()
-            values.update(new)
-            chosen = values.pop("word_list") if name is None else name
-            values.pop("word_list", None)
-            values.pop("keep_tool_list")
-            values.pop("debug_log")             # has its own switch (debuglog.Debug)
-            values.pop("model")
-            self._write(self._options(), values, chosen,
-                        None if wanted is None else (wanted, self._model_option()))
 
 
 def pi_info():
@@ -263,8 +87,12 @@ class Tests:
     def __init__(self, data_dir, model_path, pibench):
         """model_path(): the model file in use, or None."""
         self.data_dir, self.model_path, self.pibench = data_dir, model_path, pibench
+        try:            # left by a card test that the app was stopped in
+            os.remove(os.path.join(data_dir, sdtest.TEMP))
+        except OSError:
+            pass
         self.file = os.path.join(data_dir, "tests.json")
-        saved = load_json(self.file)
+        saved = settings.load_json(self.file)
         self.results = saved if isinstance(saved, list) else []
         self.running, self.progress = False, ""
         self.lock = threading.Lock()
@@ -348,59 +176,11 @@ def engine_times(done):
     return out
 
 
-def engine_try(value):
-    """The API field "sme_try": engine knobs for measuring, checked like the engine does."""
-    if not (isinstance(value, dict) and all(
-            k in TRY and type(v) is int and TRY[k][0] <= v <= TRY[k][1] for k, v in value.items())):
-        raise chat.BadChat("sme_try takes " + ", ".join("%s (%d to %d)" % (k, *r) for k, r in TRY.items())
-                           + ", all whole numbers.")
-    return value
-
-
 def rss_anon(pid):
     for line in (read("/proc/%d/status" % pid) or "").splitlines():
         if line.startswith("RssAnon:"):
             return int(line.split()[1]) * 1024
     return 0
-
-
-def memory_warnings(name, chosen, space, reserve, limit=0):
-    """{words: sentence} for the lengths of a chat (the offered ones and the
-    chosen one) with which the model may not fit into `space`, the bytes that
-    the rest of the system leaves. Only said, never forbidden.
-    limit: the setting "expert_mb", for a model with experts."""
-    m, out = catalog.MODELS[name], {}
-    if not space:           # unknown
-        return out
-    for words in {chosen, *(n for n, _ in catalog.contexts(name))}:
-        if m["experts"]:
-            warning = experts_warning(name, m["ram"] + m["chat_ram"][0] + words * m["chat_ram"][1] + reserve,
-                                      space, limit)
-            if warning:
-                out[words] = warning
-            continue
-        need = m["ram"] + m["chat_ram"][0] + words * m["chat_ram"][1] + reserve
-        if need > space:
-            out[words] = ("This may be too much for this Pi: the model, a full chat and the memory "
-                          "left free need about %.1f GB; what else runs leaves %.1f GB." % (need / 1e9, space / 1e9))
-    return out
-
-
-def experts_warning(name, base, space, limit):
-    """For a model with experts. base: bytes needed besides the experts."""
-    least = expert_limits(name)[0] * 10 ** 6
-    free = space - base
-    if free < least:
-        return ("This does not fit this Pi: the model, a full chat, the least it needs of its parts and "
-                "the memory left free need about %.1f GB; what else runs leaves %.1f GB."
-                % ((base + least) / 1e9, space / 1e9))
-    if limit and limit * 10 ** 6 < min(free, SLOW_BELOW):
-        return ("This will be slow: “Memory for the model” is set to %d MB; about 2000 MB or more "
-                "is good." % limit)
-    if free < SLOW_BELOW:
-        return ("This will be slow on this Pi: only about %.1f GB are free for the parts the model "
-                "reads from the card; 2 GB or more is good." % (free / 1e9))
-    return ""
 
 
 class Converter:
@@ -459,57 +239,8 @@ class Converter:
             self.running = False
 
 
-def number_of(value, low, high, default, name, whole=False):
-    if value is None:
-        return default
-    if type(value) not in ((int,) if whole else (int, float)) or not low <= value <= high:
-        raise chat.BadChat("%s must be a number from %s to %s." % (name, low, high))
-    return value
-
-
-def thinking_of(body, source, setting):
-    """(think, who decided) for a request: what it says wins over the setting.
-    The chat box here says nothing."""
-    said = wants_thinking(body, None) if source == "api" else None
-    if said is None:
-        return setting, "%s, setting" % ("on" if setting else "off")
-    return said, "%s, asked" % ("on" if said else "off")
-
-
-def wants_thinking(body, default):
-    """What the request says about thinking; unknown values count as nothing said."""
-    def effort(v):
-        return EFFORTS.get(v) if isinstance(v, str) else None
-
-    def switch(d, key):
-        return d[key] if isinstance(d, dict) and type(d.get(key)) is bool else None
-
-    reasoning = body.get("reasoning")
-    for said in (effort(body.get("reasoning_effort")),
-                 effort(reasoning.get("effort")) if isinstance(reasoning, dict) else None,
-                 switch(reasoning, "enabled"),
-                 switch(body.get("chat_template_kwargs"), "enable_thinking")):
-        if said is not None:
-            return said
-    return default
-
-
 class UnknownModel(ValueError):
     """A request named a model that is not ready here."""
-
-
-class Asked:
-    """A request that was handed to the engine."""
-
-    def __init__(self, job, limit, fields, tool_list, forced, confirm="", inside=False,
-                 talk=chat, offered=(), context=0):
-        self.job, self.limit, self.fields = job, limit, fields
-        self.context = context      # of the model that answers
-        self.talk, self.tool_list = talk, offered       # the module the text was written with
-        self.names = {t["function"]["name"] for t in tool_list}
-        self.forced = forced        # the calls are written in the engine's form
-        self.confirm = confirm      # sentence for an empty answer after an action, or ""
-        self.inside = inside        # the prompt ends inside a thought
 
 
 class App:
@@ -517,7 +248,7 @@ class App:
                  sme="/usr/local/bin/sme", files=None, pauses=engine.PAUSES, host=download.HOST):
         """files: {model: files to download} in place of the catalog's, for tests."""
         os.makedirs(data_dir, exist_ok=True)
-        self.settings = Settings(data_dir)
+        self.settings = settings.Settings(data_dir)
         self.settings.take_over()
         folder = os.path.join(data_dir, "model")
         self.folder = folder
@@ -529,7 +260,7 @@ class App:
         self.converters = {name: Converter(sme, folder, name) for name in catalog.MODELS}
         # The model in use. The file also has the one before it, while a change is on trial.
         self.used_file = os.path.join(data_dir, "used-model.json")
-        used = load_json(self.used_file)
+        used = settings.load_json(self.used_file)
         self._used = used = used if isinstance(used, dict) else {}
         known = lambda v: v if v in catalog.MODELS else None
         self._model, self._last = None, known(used.get("model"))
@@ -539,6 +270,7 @@ class App:
         self.model_lock = threading.RLock()
         self._lent = None               # runs for one waiting request, without being "in use"
         self._going = None              # is being deleted
+        self._awaited = None            # the start model: another one answers while it is prepared
         self._layers = {}               # model: (file stamp, layers)
         self.tests = Tests(data_dir, self.source_in_use, pibench)
         self.wordlists = wordlists.Wordlists(os.path.join(data_dir, "wordlists"), self.gguf,
@@ -548,26 +280,23 @@ class App:
         self.memory_state = "working"
         keeper.take_over(data_dir, catalog.MODELS)
         self.keepers = {name: self._keeper(data_dir, name) for name in catalog.MODELS}
-        # the memory for experts, and how many experts the engine says it has in RAM
-        self.room, self.room_lock = memory.ExpertRoom(), threading.Lock()
-        self.experts_ram = 0
+        self.room = memory.ExpertRoom()         # the memory for experts
         self.debug = debuglog.Debug(data_dir, lambda: self.settings.get()["debug_log"], self.debug_start)
         self.system = debuglog.System()
         self.engine = engine.Engine(self.command, self._log, self._may_start, pauses=pauses,
                                     keeper=lambda: self.keeper, knobs=self.knobs, debug=self.debug,
                                     sampler=self.sampler, room=self.expert_room,
-                                    on_experts=self._experts_said, choose=self.choose)
+                                    on_experts=self.room.said, choose=self.choose)
         self.coretest = coretest.CoreTest(self.engine, report, self._test_talk)
-        self.demo = Demo() if demo else None
+        self.demo = Demo(HISTORY_STEP) if demo else None
         self.history = collections.deque(maxlen=HISTORY_LEN)
         self.log_file = os.path.join(data_dir, "requests.json")
-        entries, self.total = cost.load(load_json(self.log_file), time.time())
+        entries, self.total = cost.load(settings.load_json(self.log_file), time.time())
         self.log = collections.deque(entries, maxlen=LOG_LEN)
         self.log_lock = threading.Lock()
         self._resident = (0.0, None, 0, None)
-        self._fails = 0
         self._list_stamp = None
-        self._preloaded = False         # the model was asked for once after the start
+        self._preloaded = None          # the engine's start time for which the model was asked for
         self.lock = threading.Lock()
 
     def _keeper(self, data_dir, name):
@@ -595,6 +324,8 @@ class App:
     def in_use(self):
         """The model that answers, or None while no model is ready."""
         with self.model_lock:
+            if self._awaited and self._awaited == self.start_model() and self.ready(self._awaited):
+                self._take(self._awaited, "start")
             lost = self._model
             if lost and self.ready(lost):
                 return lost
@@ -617,6 +348,9 @@ class App:
             elif by == "fallback" and name == self._last and fresh:
                 why = self._used.get("why", why)
             self._take(name, by, why if by == "fallback" else "")
+            stands_in = by == "fallback" and why == "only" or fresh and name != start
+            if stands_in and start != self._going and self.downloaders[start].complete():
+                self._awaited = start
             if fresh and name == self._used.get("model") and by == self._used.get("by") != "start":
                 self._at = self._used.get("at") or self._at     # asked for before the restart
                 self._save_used()
@@ -625,16 +359,15 @@ class App:
     def _take(self, name, by, why=""):
         """Make `name` the model in use. self.model_lock is held."""
         old = self._model or self._last
-        self._model, self._last = name, name
+        self._model, self._last, self._awaited = name, name, None
         self._by, self._why, self._at = by, why, int(time.time())
         if old != name:             # the engine starts again by itself (other file)
             if old:
                 self.coretest.result = None             # measured with the other model
-                self._preloaded = False
                 self._resident = (0.0, None, 0, None)
                 self.engine.forgive()
             self._previous = old if old and self.ready(old) else None
-            self._trial, self._fails = why != "failed", 0
+            self._trial = why != "failed"
         self._save_used()
 
     def active(self):
@@ -703,7 +436,8 @@ class App:
 
     def _test_talk(self):
         name = self.active()
-        return TALK[catalog.MODELS[name]["talk"]], dict(talking(name), model=name)
+        talk = catalog.MODELS[name]["talk"]
+        return request.TALK[talk], {"talk": talk, "model": name}
 
     def source_in_use(self):
         name = self.active()
@@ -834,11 +568,14 @@ class App:
             if self._going:
                 raise ValueError("Another model is being deleted. Try again in a moment.")
             self._going = name      # from here on it is not ready: another one takes over
+            before = self._model, self._by, self._why
+        gone = False
         try:
             self._stop_engine_of(name)
             if not self.downloaders[name].delete(keep=self.helpers_in_use(name)):
                 return False
-            for path in (converter.out, converter.out + ".part", converter.out + ".use"):
+            for path in (converter.out, converter.out + ".part", converter.out + ".use",
+                         converter.out + ".use.part"):
                 if os.path.exists(path):
                     os.remove(path)
             self.keepers[name].delete()
@@ -850,8 +587,17 @@ class App:
                 if self._last == name:
                     self._last = None
                 self._save_used()
+            gone = True
         finally:
             self._going = None
+            if not gone:
+                self._keep_using(name, *before)
+
+    def _keep_using(self, name, before, by, why):
+        """A refused delete changes nothing: take the model back if only that replaced it."""
+        with self.model_lock:
+            if before == name and self._model != name and self._why == "deleted" and self.ready(name):
+                self._take(name, by, why)
 
     def _stop_engine_of(self, name):
         """Wait until the engine program has let go of the model's file."""
@@ -878,7 +624,8 @@ class App:
             out["all"][name] = {
                 "name": m["name"], "download": downloader.size, "card": downloader.size + m["prepared_size"],
                 "ram": m["ram"], "context": context, "contexts": catalog.contexts(name), "note": m["note"],
-                "warnings": memory_warnings(name, context, space, s["reserve_mb"] * 10 ** 6,
+                "link": m["link"], "licence": m["licence"],
+                "warnings": memory.memory_warnings(name, context, space, s["reserve_mb"] * 10 ** 6,
                                             s["expert_mb"]),
                 "experts": bool(m["experts"]),
                 "ready": name in ready, "downloaded": downloader.complete(),
@@ -906,18 +653,15 @@ class App:
 
     def _watch_change(self):
         """While a change is new: undo it if the engine cannot start with the model."""
-        name = self.in_use()
-        if not name or not self._trial:
-            return
-        if self.engine.fails >= STARTS and self.running_model() == name:
-            self._go_back(name)
-            return
-        if self.engine.fails > self._fails:
-            self._preloaded = False     # try at once again, not at the next question
-        self._fails = self.engine.fails
-        if self.engine.pid() and not self.engine.fails and time.monotonic() - self.engine.started > SETTLED:
-            self._trial = False
-            self._save_used()
+        with self.model_lock:
+            name = self.in_use()
+            if not name or not self._trial:
+                return
+            if self.engine.fails >= STARTS and self.running_model() == name:
+                self._go_back(name)
+            elif self.engine.pid() and not self.engine.fails and time.monotonic() - self.engine.started > SETTLED:
+                self._trial = False
+                self._save_used()
 
     def _go_back(self, failed):
         """To the one before, else the start model, else any ready one."""
@@ -930,13 +674,14 @@ class App:
                 self._save_used()
                 return
             names = catalog.MODELS[failed]["name"], catalog.MODELS[other]["name"]
+            said = self.engine.error.split(". ")[0]
             self.model_problem = ("“%s” did not start %d times in a row, so the app went back to "
-                                  "“%s”. %s The log page has the engine’s own message."
-                                  % (names[0], STARTS, names[1], self.engine.error.split(". ")[0] + "."))
+                                  "“%s”. %sThe log page has the engine’s own message."
+                                  % (names[0], STARTS, names[1], said + ". " if said else ""))
             print(self.model_problem, flush=True)
+            self._take(other, "fallback", "failed")     # first: a full card refuses the setting
             if start == failed:     # else it would be tried again after every start of the app
                 self.settings.set({"model": other})
-            self._take(other, "fallback", "failed")
 
     # ---- model and engine ----
 
@@ -1032,9 +777,8 @@ class App:
         return self.memory_state != "danger"
 
     def _list_built(self, name, use):
-        if self.settings.get()["word_list"] == name:
-            self.engine.restart()
-        elif use:
+        # the list in use, built again, is seen by tick(): its file has a new time
+        if use and self.settings.get()["word_list"] != name:
             self.settings.set({"word_list": name})      # other arguments: the engine starts again
 
     # ---- requests ----
@@ -1042,76 +786,14 @@ class App:
     def ask(self, body, source):
         """Check a request and hand it to the engine."""
         name, named = self.model_for(body.get("model"))     # first: nothing is queued for a wrong name
-        model_spec = catalog.MODELS[name]
-        talk = TALK[model_spec["talk"]]       # kept until the answer is finished
-        tool_list = tools.check(body.get("tools"))
-        choice = body.get("tool_choice") or "auto"
-        only = None
-        if isinstance(choice, dict):
-            f = choice.get("function")
-            only = f.get("name") if isinstance(f, dict) else None
-            if choice.get("type") != "function" or only not in [t["function"]["name"] for t in tool_list]:
-                raise tools.BadTools("tool_choice names no tool of this request.")
-        elif choice not in ("auto", "none", "required"):
-            raise tools.BadTools("tool_choice must be auto, none, required or one function.")
-        elif choice == "required" and not tool_list:
-            raise tools.BadTools("tool_choice is required, but there are no tools.")
-        if choice == "none":
-            tool_list = []
-        form = body.get("response_format") or {"type": "text"}
-        if not isinstance(form, dict) or form.get("type") not in ("text", "json_schema"):
-            raise tools.BadTools("response_format must be text or json_schema.")
-        schema = None
-        if form["type"] == "json_schema":
-            if tool_list:
-                raise tools.BadTools("Use tools or a json_schema, not both.")
-            inner = form.get("json_schema")
-            schema = inner.get("schema") if isinstance(inner, dict) else None
-        settings = self.settings.get()
-        thinking, think = thinking_of(body, source, settings["thinking"])
-        text = talk.render(body.get("messages"), tool_list, thinking)
-        usual = model_spec["sampling"]        # the maker's, when the request says nothing
-        most = self.context_of(name)
-        limit = body.get("max_completion_tokens", body.get("max_tokens"))
-        default = MAX_TOKENS * 4 if thinking else MAX_TOKENS     # thoughts count too
-        limit = min(number_of(limit, 1, 10 ** 6, default, "max_tokens", whole=True), most)
-        stop = body.get("stop") or []
-        stop = [stop] if isinstance(stop, str) else stop
-        if not (isinstance(stop, list) and len(stop) <= 4
-                and all(isinstance(t, str) and 0 < len(t) <= 100 for t in stop)):
-            raise chat.BadChat("stop must be up to 4 short texts.")
-        fields = {"text": text, "max": limit,
-                  "temp": number_of(body.get("temperature"), 0, 2, usual["temperature"], "temperature"),
-                  "top_k": number_of(body.get("top_k"), 0, 1000, usual["top_k"], "top_k", whole=True),
-                  "top_p": number_of(body.get("top_p"), 0, 1, usual["top_p"], "top_p"), "stop": stop}
-        if "sme_try" in body:
-            fields["try"] = engine_try(body["sme_try"])
-        allowed = [t for t in tool_list if only in (None, t["function"]["name"])]
-        if form["type"] == "json_schema":
-            fields["choices"] = talk.tools.choices_json(schema)
-        elif allowed and choice != "auto":      # with "auto" the model writes freely
-            fields["choices"] = talk.tools.choices_calls(allowed)
-        if thinking and "choices" in fields:
-            # A form leaves no room for thoughts. The start stays as with thinking, so
-            # that nothing is read again, and the thought is closed at once.
-            fields["text"] += (talk.THOUGHT_END if text.endswith(talk.THOUGHT)
-                               else talk.THOUGHT + talk.THOUGHT_END)
+        settings_now, most = self.settings.get(), self.context_of(name)
+        asked, head, think = request.check(body, name, settings_now, most)
         if self.memory_state == "danger":
             raise engine.Unavailable("Too little memory is free. Try again later.")
-        forced = "choices" in fields and form["type"] == "text"
-        confirm = ""
-        if schema is None:
-            confirm = answers.confirmation(body["messages"], self.settings.get()["short_answer"])
-        head = talk.beginning(body["messages"], tool_list, thinking) if tool_list else None
-        # an engine that cannot go back is told where system text and tools end
-        if not model_spec["back"] and (tool_list or body["messages"][0]["role"] in ("system", "developer")):
-            beginning = head or talk.beginning(body["messages"], tool_list, thinking)
-            fields["mark"] = len(beginning.encode("utf-8", "replace"))
         self.coretest.stop()
-        job = self.engine.submit(fields, source, head, model=name, named=named, think=think,
-                                 **talking(name))
-        return Asked(job, limit, fields, allowed, forced, confirm,
-                     fields["text"].endswith(talk.THOUGHT), talk, tool_list, most)
+        asked.job = self.engine.submit(asked.fields, source, head, model=name, named=named, think=think,
+                                       talk=catalog.MODELS[name]["talk"])
+        return asked
 
     def _log(self, job, done):
         if job.source == "test":
@@ -1143,9 +825,16 @@ class App:
             self.log.append(entry)
             self.total = cost.add(self.total, entry)
             self._save_log()
-        if self._trial and entry["model"] == self._model:
-            self._trial = False             # it answered: the change is good
-            self._save_used()
+        with self.model_lock:
+            name = catalog.MODELS.get(entry["model"], {}).get("name")
+            works = self.model_problem.startswith("“%s”" % name)        # it did start after all
+            if works:
+                self.model_problem = ""
+            if self._trial and entry["model"] == self._model:
+                self._trial = False             # it answered: the change is good
+                works = True
+            if works:
+                self._save_used()
 
     def _save_log(self):
         """The answers and the totals, in one write. Numbers only, never the text."""
@@ -1227,36 +916,27 @@ class App:
         own = rss_anon(pid) if pid else 0
         # Experts are the engine's own memory, but it can give them back: count them as room.
         spec = catalog.MODELS[self.running_model()]["experts"] if pid else None
-        experts = min(self.experts_ram * spec["bytes"], own) if spec else 0
+        experts = min(self.room.ram * spec["bytes"], own) if spec else 0
         return {"total": total, "available": available, "model_resident": resident, "experts": experts,
                 "engine_own": own - experts, "room": available - resident + experts, "reserve": reserve,
                 "psi_some10": psi, "state": self.memory_state}
 
     # ---- memory for experts ----
 
-    def _experts_said(self, numbers):
-        """What the engine says of its experts; None: it has none."""
-        ram = numbers.get("ram") if isinstance(numbers, dict) else None
-        if numbers is None:
-            self.experts_ram = 0
-        elif type(ram) is int and ram >= 0:
-            self.experts_ram = ram
-
     def _free_for_experts(self, name):
-        """Bytes left for experts: what is free without the engine, minus the reserve,
-        the prepared file, a full chat and a little to spare."""
-        s, m = self.settings.get(), catalog.MODELS[name]
+        """Bytes left for experts, with what the engine holds now."""
+        s = self.settings.get()
         pid = self.engine.pid()
         try:
             size = os.path.getsize(self.converters[name].out)
         except OSError:
-            size = m["ram"]
-        return (meminfo()[1] + (rss_anon(pid) if pid else 0) - s["reserve_mb"] * 10 ** 6 - size
-                - m["chat_ram"][0] - self.context_of(name) * m["chat_ram"][1] - memory.SPARE)
+            size = catalog.MODELS[name]["ram"]
+        return memory.experts_free(name, meminfo()[1] + (rss_anon(pid) if pid else 0), size,
+                                   s["reserve_mb"] * 10 ** 6, self.context_of(name))
 
-    def _expert_ceiling(self, name):
-        return memory.experts_room(self._free_for_experts(name), self.settings.get()["expert_mb"],
-                                   *expert_limits(name))
+    def _experts_room(self, name, limit=0):
+        """MB for the experts that fit now, or `limit` MB if that is set."""
+        return memory.experts_room(self._free_for_experts(name), limit, *memory.expert_limits(name))
 
     def expert_room(self, args):
         """MB for the experts of the engine started with args, or None without experts."""
@@ -1265,10 +945,10 @@ class App:
             return None
         s = self.settings.get()
         key = (name, s["context"], s["expert_mb"], s["reserve_mb"])
-        with self.room_lock:
-            if key != self.room.key:        # another model or other settings
-                self.room.start(key, self._expert_ceiling(name))
-            return self.room.mb
+        mb = self.room.amount(key, self._experts_room(name, s["expert_mb"]))
+        if not self.engine.pid() or self.engine.quiet:     # it holds nothing: other apps may have grown
+            mb = self.room.at_most(self._experts_room(name))
+        return mb
 
     def _watch_experts(self):
         args = self.engine.args
@@ -1278,14 +958,13 @@ class App:
         available = meminfo()[1]
         if not available:
             return
-        ceiling = self._expert_ceiling(name)
-        with self.room_lock:
-            before = self.room.mb
-            mb = self.room.tick(time.monotonic(), available - min(self.resident()[0], available),
-                                self.settings.get()["reserve_mb"] * 10 ** 6, ceiling,
-                                expert_limits(name)[0], grow=not self.engine.quiet)
+        s, before = self.settings.get(), self.room.mb
+        mb = self.room.tick(time.monotonic(), available - min(self.resident()[0], available),
+                            s["reserve_mb"] * 10 ** 6, self._experts_room(name, s["expert_mb"]),
+                            memory.expert_limits(name)[0], grow=not self.engine.quiet,
+                            fits=self._experts_room(name))
         if mb < before:
-            self.experts_ram = min(self.experts_ram, mb * 10 ** 6 // catalog.MODELS[name]["experts"]["bytes"])
+            self.room.cut(catalog.MODELS[name]["experts"]["bytes"])
         self.engine.update_room()
 
     def tick(self):
@@ -1303,7 +982,8 @@ class App:
         s = self.settings.get()
         path = self.wordlists.path(s["word_list"])
         stamp = (path, os.stat(path).st_mtime_ns) if path else None
-        if self._list_stamp and stamp and stamp[0] == self._list_stamp[0] and stamp != self._list_stamp:
+        if (self._list_stamp and stamp and stamp[0] == self._list_stamp[0] and stamp != self._list_stamp
+                and "-l" in (self.engine.args or ())):     # Ling has no use for a list
             self.engine.restart()       # the list was changed on disk
         self._list_stamp = stamp
         self._watch_experts()           # first: experts are given back before anything else
@@ -1322,9 +1002,9 @@ class App:
         if give and status == "ready":
             self.engine.send("quiet")
             self._resident = (0.0, None, 0, None)
-        elif (not self._preloaded and status == "ready" and self.memory_state == "working"
-              and self._fits(m)):
-            self._preloaded = True      # so that the first question does not wait for the card
+        elif (self._preloaded != self.engine.started and status == "ready" and self.memory_state == "working"
+              and self.engine.fails < STARTS and self._fits(m)):     # not for ever if loading ends it
+            self._preloaded = self.engine.started   # so that the next question does not wait for the card
             self.engine.send("preload")
 
     def _fits(self, m):
@@ -1332,7 +1012,7 @@ class App:
         model with experts, if its least amount of them would."""
         name = self.running_model()
         if catalog.MODELS[name]["experts"]:
-            return self._free_for_experts(name) >= expert_limits(name)[0] * 10 ** 6
+            return self._free_for_experts(name) >= memory.expert_limits(name)[0] * 10 ** 6
         try:
             size = os.path.getsize(self.converters[name].out)
         except OSError:
@@ -1340,8 +1020,8 @@ class App:
         return m["room"] - max(0, size - m["model_resident"]) >= m["reserve"]
 
     def sample(self):
-        m = self.memory_now()
-        self.history.append({"t": int(time.time()), "room": m["room"],
+        m = self.memory_now()     # the experts are shown with the model: not as room, too
+        self.history.append({"t": int(time.time()), "room": m["room"] - m["experts"],
                              "model_resident": m["model_resident"] + m["experts"], "temp_c": pi_info()["temp_c"]})
 
     def watch(self):
@@ -1363,7 +1043,8 @@ class App:
     # ---- what the dashboard shows ----
 
     def state(self):
-        base = {"version": VERSION, "demo": bool(self.demo), "settings": self.settings.get()}
+        base = {"version": VERSION, "demo": bool(self.demo), "settings": self.settings.get(),
+                "limits": settings.LIMITS}
         if self.demo:
             base.update(self.demo.state(base["settings"]))
             return base
@@ -1375,8 +1056,8 @@ class App:
         with self.log_lock:
             money = cost.summary(base["settings"], self.log, self.total, name)
         base["experts"] = self.experts_status(self.running_model())
-        base.update({"cost": money, "api_host": socket.gethostname(), "pi": pi_info(), "memory": self.memory_now(), "engine": status,
-                     "models": models, "layers": self.resident()[1], "tests": self.tests.status(),
+        base.update({"cost": money, "api_host": socket.gethostname(), "pi": pi_info(),
+                     "memory": self.memory_now(), "engine": status, "models": models, "layers": self.resident()[1], "tests": self.tests.status(),
                      "cores": self.coretest.status(), "debug": self.debug.status(),
                      "history": list(self.history), "requests": list(self.log)[::-1],
                      "toollist": self.keepers[name].status(),
@@ -1388,7 +1069,7 @@ class App:
         spec = catalog.MODELS[name]["experts"]
         if not spec:
             return None
-        ram = min(self.experts_ram, spec["count"]) if self.engine.pid() else 0
+        ram = min(self.room.ram, spec["count"]) if self.engine.pid() else 0
         with self.log_lock:
             last = cost.of_model(self.log, name)[-1:]
         return {"ram_mb": ram * spec["bytes"] // 10 ** 6, "percent": round(100 * ram / spec["count"]),
@@ -1404,95 +1085,3 @@ class App:
         if name not in (None, wordlists.ALL) and not self.demo and not self.wordlists.path(name):
             raise ValueError("Unknown word list.")
         self.settings.set(new)
-
-
-class Demo:
-    """Made-up data, clearly marked on the page. Nothing is measured here."""
-
-    TOTAL = 7944 << 20
-    ANSWER = "This is demo data. No model is running, so this text is not an answer."
-    THOUGHT = "A made-up thought, to show where the model's thoughts would be."
-    # one of each: in use (asked for by a program), ready, downloading, not downloaded
-    IN_USE, READY, COMING = "gemma-4-e4b", "gemma-4-e2b", "gemma-4-e2b-mobile"
-
-    def __init__(self):
-        self.asked = int(time.time()) - 600
-
-    def state(self, settings):
-        if not cost.filled(settings):       # made-up prices, so that there is something to see
-            settings = dict(settings, power_price=0.3, device_price=150)
-        now = int(time.time())
-        history = [{"t": now - (119 - i) * HISTORY_STEP, "room": int(2.2e9 + 3e8 * ((i // 20) % 2)),
-                    "model_resident": 14 * 10 ** 8, "temp_c": 52.0 + (i % 17) / 3} for i in range(120)]
-        room = history[-1]["room"]
-        name = self.IN_USE
-        steps = catalog.MODELS[name]["layers"]
-        ram = catalog.MODELS[name]["ram"]
-        for point in history:
-            point["model_resident"] = ram
-        requests = [{"t": now - 60 * i, "from": "chat" if i % 2 else "api", "model": name, "read": 120 + 7 * i, "cached": 300,
-                     "written": 40 + 11 * i, "thought": 25 * i if i % 2 == 0 else 0,
-                     "think": "on, asked" if i % 2 == 0 else "off, setting", "read_s": 1.5, "write_s": 4.0 + i, "draft_n": 30, "draft_ok": 18}
-                    for i in range(1, 5)]
-        total = {"read_s": 2900, "write_s": 9800, "words": 512000, "answers": 640, "since": now - 30 * 86400}
-        return {"settings": settings, "cost": cost.summary(settings, requests, total, name),
-                "pi": {"model": "Raspberry Pi 5 (demo)", "cores": 4, "temp_c": history[-1]["temp_c"],
-                       "mhz": 2400, "load": 0.8, "throttled": 0},
-                "experts": None,
-                "memory": {"total": self.TOTAL, "available": room + ram,
-                           "model_resident": ram, "experts": 0, "engine_own": 2 * 10 ** 8, "room": room,
-                           "reserve": 7 * 10 ** 8, "psi_some10": 0.4, "state": "working"},
-                "engine": {"state": "ready", "error": "", "waiting": 0},
-                "models": demo_models(settings, self.asked),
-                "layers": [1.0] * (steps * 5 // 7) + [0.5] * 4 + [0.0] * (steps - steps * 5 // 7 - 4),
-                "history": history, "requests": requests,
-                "debug": {"on": False, "left_s": 0},
-                "cores": {"running": False, "progress": "", "problem": "", "result": coretest.summary(
-                    {(kind, c): [v, v * (1.2 if (kind, c) == ("write", 4) else 1.02)]
-                     for kind, values in (("read", (40, 74, 96, 108)), ("write", (9, 15, 13, 11, 14.8)))
-                     for c, v in zip((1, 2, 3, 4, 0), values)})},
-                "wordlists": {"lists": [{"name": "latin", "words": 170000}], "building": False,
-                              "error": "", "total": 262144, "extra": "", "scanning": False,
-                              "scripts": [{"id": i, "name": n, "words": w} for i, n, w in (
-                                  ("latin", "Latin", 160000), ("han", "Han", 20000),
-                                  ("cyrillic", "Cyrillic", 16000), ("arabic", "Arabic", 9000),
-                                  ("other", "Other", 800))]},
-                "tests": {"running": False, "progress": "", "results": demo_results()}}
-
-
-def demo_models(settings, asked):
-    out = {"start": Demo.READY, "in_use": Demo.IN_USE, "by": "program", "why": "", "at": asked,
-           "default": catalog.DEFAULT, "free": 41 * 10 ** 9, "problem": "", "all": {}}
-    for name, m in catalog.MODELS.items():
-        size = m["size"] + (m["helper"][2] if m["helper"] else 0)
-        here, coming = name in (Demo.IN_USE, Demo.READY), name == Demo.COMING
-        have = size if here else size * 34 // 100 if coming else 0
-        context = min(settings["context"], m["context"])
-        out["all"][name] = {
-            "name": m["name"], "download": size, "card": size + m["prepared_size"], "ram": m["ram"],
-            "context": context, "contexts": catalog.contexts(name), "note": m["note"],
-            "warnings": memory_warnings(name, context, Demo.TOTAL, settings["reserve_mb"] * 10 ** 6,
-                                        settings["expert_mb"]),
-            "experts": bool(m["experts"]), "ready": here, "downloaded": here, "missing": size - have,
-            "short": 0, "on_card": size + m["prepared_size"] if here else have, "preparing": False,
-            "downloading": coming, "state": "done" if here else "downloading" if coming else "idle",
-            "have": have, "speed": 11 * 10 ** 6 if coming else 0,
-            "eta_s": (size - have) // (11 * 10 ** 6) if coming else None, "problem": "",
-            "prepare_failed": False,
-            "next": Demo.READY if name != Demo.READY else Demo.IN_USE}
-    return out
-
-
-def demo_results():
-    out = [{"test": "ram_read", "threads": t, "gbs": v} for t, v in zip((1, 2, 3, 4), (13.5, 12.6, 11.4, 10.4))]
-    for name, values in (("write_q4", (5.1, 8.9, 9.6, 9.8)), ("write_q3", (4.4, 8.1, 9.4, 9.9))):
-        for t, v in zip((1, 2, 3, 4), values):
-            out.append({"test": name, "threads": t, "gbs": v,
-                        "gmacs": round(v * (2 if name == "write_q4" else 8 / 3), 1)})
-    for t in (1, 4):
-        for kb, v in zip((32, 64, 96, 128, 160, 224, 320, 448, 640), (22, 24, 27, 28, 28, 27, 24, 20, 18)):
-            out.append({"test": "tile_q4", "kb": kb, "threads": t, "gmacs": v * t})
-    for n, v in zip((0, 256, 512, 1024, 2048), (7.9, 8.3, 8.8, 8.9, 8.6)):
-        out.append({"test": "prefetch", "bytes": n, "gbs": v})
-    out.append({"test": "sd_read", "kb": 448, "mbs": 88.0, "ms": 5.2, "direct": True, "source": "model file"})
-    return out

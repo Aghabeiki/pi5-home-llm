@@ -1,11 +1,11 @@
 # On the Pi (Alpine or Debian): make            -> sme, pibench, kcheck
 # On x86 with the C kernels:    make REF=1      -> sme
-# Cross build:     make AS=aarch64-linux-gnu-as LD=aarch64-linux-gnu-ld
-#                               make sme CC="$CC_ARM"
+# Cross build:     make AS=aarch64-linux-gnu-as LD=aarch64-linux-gnu-ld CC="$CC_ARM"
 # OUT=dir puts objects and programs somewhere else.
 OUT ?= .
 SRC = convert.c convert_phone.c model.c engine.c tokenizer.c pool.c moe.c moe_store.c moe_list.c convert_moe.c
 HDR = $(wildcard *.h)
+BASIS = $(wildcard basis*.bin)          # built into the converters
 
 CFLAGS = -std=c11 -O3 -Wall -Wextra -D_GNU_SOURCE=
 LDLIBS = -lm -pthread
@@ -36,13 +36,15 @@ pibench: $(OUT)/pibench
 kcheck: $(OUT)/kcheck
 endif
 
-$(OUT)/sme: $(SRC) $(KERNELS) $(HDR) Makefile
+$(OUT):
+	mkdir -p $@
+$(OUT)/sme: $(SRC) $(KERNELS) $(HDR) $(BASIS) Makefile | $(OUT)
 	$(CC) $(CFLAGS) $(ARCH) $(SMELINK) -o $@ $(SRC) $(KERNELS) $(LDLIBS)
-$(OUT)/pibench: $(OUT)/pibench.o $(OUT)/kernels.o $(OUT)/kernels_arm.o
+$(OUT)/pibench: $(OUT)/pibench.o $(OUT)/kernels_arm.o
 	$(LD) $(LINK) -o $@ $^
-$(OUT)/kcheck: $(OUT)/kcheck.o $(OUT)/kernels.o $(OUT)/kernels_arm.o
+$(OUT)/kcheck: $(OUT)/kcheck.o $(OUT)/kernels_arm.o
 	$(LD) $(LINK) -o $@ $^
-$(OUT)/%.o: %.s Makefile
+$(OUT)/%.o: %.s Makefile | $(OUT)
 	$(AS) $(ASFLAGS) -o $@ $<
 
 clean:

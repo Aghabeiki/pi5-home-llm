@@ -11,6 +11,7 @@ import select
 import socket
 import threading
 import time
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import catalog
@@ -21,8 +22,14 @@ from state import App, UnknownModel
 
 INGRESS = "172.30.32.2"
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-FILES = {"/": ("index.html", "text/html"), "/index.html": ("index.html", "text/html"),
-         "/app.js": ("app.js", "text/javascript"), "/style.css": ("style.css", "text/css")}
+KINDS = {".html": "text/html", ".js": "text/javascript", ".css": "text/css"}
+FILES = {"/" + name: (name, KINDS[os.path.splitext(name)[1]]) for name in os.listdir(STATIC)}
+FILES["/"] = FILES["/index.html"]
+LONGEST = 4 << 20       # bytes of the longest chat, also with \u signs; for the API and the page's chat
+DROP = 16 << 20         # bytes of a refused body that are still read, so that the answer arrives
+PIECE = 1 << 16
+CHUNK = re.compile(rb"([0-9a-fA-F]{1,8})[ \t]*(;.*)?\r?\n")        # the size line of a chunked body
+TOO_LONG = "too many words for the context"       # the engine's words
 
 
 class Thoughts:
@@ -36,6 +43,7 @@ class Thoughts:
         self.thought = ""
         self.answer = ""
         self.thinks = self.gap = self.after = self.answered = False
+        self.begun = False          # the answer has a letter
 
     def feed(self, piece, last=False):
         """(new thought, new answer text). last: nothing more comes."""
@@ -53,7 +61,16 @@ class Thoughts:
                 marks.append("\n" + talk.THOUGHT_END)
                 if self.calls:      # the model forgot to close the thought
                     marks += [talk.CALL, "\n" + talk.CALL]
+            # for some models a thought stands only before the answer: later the marks are text
+            over = talk.PROMPT_OPENS_THOUGHT and not self.inside
+            if over and self.begun:
+                marks = []
             found = [(self.text.find(m), m) for m in marks if m in self.text]
+            if found and over and self.text[:min(found)[0]].strip():
+                at, mark = min(found)           # the answer begins before this mark
+                self._take(self.text[:at + len(mark)])
+                self.text = self.text[at + len(mark):]
+                continue
             if not found:
                 hold = 0
                 if not last:
@@ -87,14 +104,15 @@ class Thoughts:
         if self.after and not self.answered:        # no empty lines before the answer
             text = text.lstrip("\n")
         self.answered = self.answered or bool(text)
+        self.begun = self.begun or bool(text.strip())
         self.answer += text
 
 
 class Calls:
     """Takes the thoughts out, and holds back text that may be the start of a tool call."""
 
-    def __init__(self, names, forced=False, inside=False, talk=chat, tool_list=()):
-        self.names, self.forced = names, forced
+    def __init__(self, names, inside=False, talk=chat, tool_list=()):
+        self.names = names
         self.talk, self.tool_list = talk, tool_list
         self.text, self.shown = "", 0               # the answer without thoughts
         self.new = ""                               # thoughts not yet fetched
@@ -134,7 +152,7 @@ class Calls:
             return rest, []
         # Every call that can be read goes to the program as the model wrote it, also one
         # of a tool it did not offer: the program says so, and the model goes on.
-        rest, calls = self.talk.tools.parse_calls(rest, None, self.forced, self.tool_list)
+        rest, calls = self.talk.tools.parse_calls(rest, self.tool_list)
         return rest, [{"id": "call_" + secrets.token_hex(12), "type": "function",
                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
                       for name, args in calls]
@@ -144,17 +162,40 @@ def allowed(address, dev):
     return address == ("127.0.0.1" if dev else INGRESS)
 
 
+def guarded(handle):
+    """For what nobody expected: a 500 if nothing was sent yet, and on the log page where it
+    happened. The exception's message is left out: it may hold words of the request."""
+    def run(self):
+        try:
+            handle(self)
+        except (ConnectionError, socket.timeout):
+            pass                # the client left
+        except Exception as e:
+            print("request failed: %s\n%s" % (type(e).__name__, "".join(traceback.format_tb(e.__traceback__))),
+                  flush=True)
+            if not self.sent:
+                try:
+                    self.fail(500, "Something went wrong in the app. Its log says where.")
+                except OSError:
+                    pass
+    return run
+
+
 class Base(BaseHTTPRequestHandler):
     app = None
     dev = False
     timeout = 30
     server_version = "Pi5HomeLLM"
     sys_version = ""
+    sent = False            # the head of the answer is out
+    incoming = None         # the request's body while it is read, see body_pieces
 
     def log_message(self, *args):
         pass
 
     def head(self, code, kind, length=None):
+        self.drop_rest()
+        self.sent = True
         self.send_response(code)
         self.send_header("Content-Type", kind + "; charset=utf-8")
         if length is not None:
@@ -173,14 +214,67 @@ class Base(BaseHTTPRequestHandler):
     def path_only(self):
         return re.sub("/+", "/", self.path.split("?", 1)[0])
 
+    def chunked(self):
+        return "chunked" in (self.headers.get("Transfer-Encoding") or "").lower()
+
+    def body_pieces(self):
+        """The body as it arrives. One iterator for each request: what one reader leaves, the next gets."""
+        if self.incoming is None:
+            self.incoming = self.chunks() if self.chunked() else self.exactly(self.length())
+        return self.incoming
+
+    def length(self):
+        return int(self.headers.get("Content-Length") or 0)
+
+    def exactly(self, n):
+        while n > 0:
+            piece = self.rfile.read(min(n, PIECE))
+            if not piece:
+                raise ValueError("the body ends early")
+            n -= len(piece)
+            yield piece
+
+    def chunks(self):
+        while True:
+            line = CHUNK.fullmatch(self.rfile.readline(1024))
+            if not line:
+                raise ValueError("not chunked as announced")
+            size = int(line.group(1), 16)
+            if not size:
+                break
+            yield from self.exactly(size)
+            if self.rfile.readline(2) not in (b"\r\n", b"\n"):
+                raise ValueError("not chunked as announced")
+        for _ in range(100):        # trailers, up to the empty line
+            if self.rfile.readline(1024) in (b"\r\n", b"\n", b""):
+                return
+
+    def drop_rest(self):
+        """Read what is left of a refused body: a close with data unread loses the answer."""
+        if self.command != "POST":
+            return
+        dropped = 0
+        try:
+            for piece in self.body_pieces():
+                dropped += len(piece)
+                if dropped > DROP:
+                    break
+        except (ValueError, OSError):
+            pass
+
     def read_body(self, limit):
         """The JSON object sent, or None after an error answer."""
         try:
-            length = int(self.headers.get("Content-Length") or 0)
-            if not 0 <= length <= limit:
+            if not self.chunked() and not 0 <= self.length() <= limit:
                 self.fail(413, "too large")
                 return None
-            body = json.loads(self.rfile.read(length) or b"{}")
+            data = bytearray()
+            for piece in self.body_pieces():
+                data += piece
+                if len(data) > limit:
+                    self.fail(413, "too large")
+                    return None
+            body = json.loads(data or b"{}")
             if not isinstance(body, dict):
                 raise ValueError("not an object")
             return body
@@ -206,6 +300,7 @@ class Base(BaseHTTPRequestHandler):
 
 
 class Dashboard(Base):
+    @guarded
     def do_GET(self):
         if not allowed(self.client_address[0], self.dev):
             return self.fail(403, "not allowed")
@@ -218,13 +313,14 @@ class Dashboard(Base):
                 return self.reply(200, f.read(), kind)
         self.fail(404, "not found")
 
+    @guarded
     def do_POST(self):
         if not allowed(self.client_address[0], self.dev):
             return self.fail(403, "not allowed")
         if self.headers.get("X-Small-Moe") != "1":
             return self.fail(403, "missing header")
         path, app = self.path_only(), self.app
-        body = self.read_body(512 * 1024 if path == "/api/chat" else 64 * 1024)
+        body = self.read_body(LONGEST if path == "/api/chat" else 64 * 1024)
         if body is None:
             return
         if path == "/api/chat":
@@ -270,7 +366,10 @@ class Dashboard(Base):
             line({"text": self.app.demo.ANSWER})
             return line({"done": {}})
         try:
-            asked = self.app.ask({"messages": body.get("messages")}, "chat")
+            question = {"messages": body.get("messages")}
+            if type(body.get("think")) is bool:         # the switch of this chat; else the setting counts
+                question["reasoning"] = {"enabled": body["think"]}
+            asked = self.app.ask(question, "chat")
         except ValueError as e:
             return self.fail(400, str(e))
         except Unavailable as e:
@@ -290,10 +389,13 @@ class Dashboard(Base):
             for kind, value in events:
                 if kind == "text":
                     write(calls.feed(value))
+                elif kind == "wait":
+                    line({})            # nothing to show: keeps a quiet connection open
                 else:
                     if kind == "done":
                         write(calls.end()[0])
-                    line({kind: value})
+                        value = dict(value, cut=asked.full(value), model=asked.job.model)
+                    line({"error" if kind == "refused" else kind: value})
         except OSError:
             pass        # the page was closed
         finally:
@@ -301,12 +403,13 @@ class Dashboard(Base):
 
 
 class Api(Base):
-    """OpenAI-style API, no key. A JSON content type is required, so that a web
-    page of another site cannot use it from a visitor's browser."""
+    """OpenAI-style API, no key. A JSON content type is required: a web page of another site cannot send one
+    without asking first, and that is refused. This is no wall: a page whose own name is made to point here
+    (DNS rebinding) counts as the same site. Whoever can reach the port can use the model."""
 
-    def fail(self, code, message):
+    def fail(self, code, message, name=None):
         kind = "invalid_request_error" if code < 500 else "server_error"
-        self.reply(code, {"error": {"message": message, "type": kind, "code": code}})
+        self.reply(code, {"error": {"message": message, "type": kind, "code": name or code}})
 
     def api_path(self):
         """The path without "/v1": some programs leave it out of the address."""
@@ -333,6 +436,7 @@ class Api(Base):
             out["pricing"] = {"prompt": prices[0], "completion": prices[1], "input_cache_read": "0"}
         return out
 
+    @guarded
     def do_GET(self):
         if self.api_path() == "/models":
             return self.reply(200, {"object": "list",
@@ -342,12 +446,13 @@ class Api(Base):
                 return self.reply(200, self.about(name))
         self.fail(404, "not found")
 
+    @guarded
     def do_POST(self):
         if self.api_path() != "/chat/completions":
             return self.fail(404, "not found")
         if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
             return self.fail(415, "Content-Type must be application/json.")
-        body = self.read_body(4 << 20)      # the longest chat, also with \u signs
+        body = self.read_body(LONGEST)
         if body is None:
             return
         if self.app.demo:
@@ -367,17 +472,16 @@ class Api(Base):
             return self.fail(503, str(e))
         events = self.app.engine.follow(asked.job, self.gone)
         try:
-            self.answer(body, events, asked.job, asked.limit,
-                        Calls(asked.names, asked.forced, asked.inside, asked.talk, asked.tool_list),
-                        asked.confirm, asked.context)
+            self.answer(body, asked, events)
         except OSError:
             pass                # the client left
         finally:
             events.close()      # stops the engine if the answer is not finished
 
-    def answer(self, body, events, job, limit, calls, confirm, context):
-        base = {"id": "chatcmpl-%d-%d" % (time.time(), job.fields["id"]),
-                "created": int(time.time()), "model": job.model}
+    def answer(self, body, asked, events):
+        calls = Calls(asked.names, asked.inside, asked.talk, asked.tool_list)
+        confirm, now = asked.confirm, int(time.time())
+        base = {"id": "chatcmpl-%d-%d" % (now, asked.job.fields["id"]), "created": now, "model": asked.job.model}
 
         def usage(done):
             n, prompt = done.get("n", 0), done.get("prompt_n", 0)
@@ -390,11 +494,13 @@ class Api(Base):
                 out["cost"] = price
             return out
 
-        def reason(done, called):       # the engine also ends an answer when the chat memory is full
-            most = min(limit, context - done.get("prompt_n", 0))
-            return "tool_calls" if called else "length" if done.get("n", 0) >= most else "stop"
+        def reason(done, called):
+            return "tool_calls" if called else "length" if asked.full(done) else "stop"
 
         show = body.get("include_reasoning") is not False
+
+        def why_refused(text):      # programs shorten a chat on this code
+            return "context_length_exceeded" if TOO_LONG in text else 400
 
         if not body.get("stream"):
             text, thoughts = [], []
@@ -402,8 +508,12 @@ class Api(Base):
                 if kind == "text":
                     text.append(calls.feed(value))
                     thoughts.append(calls.thought())
+                elif kind == "wait":
+                    continue
                 elif kind == "error":
                     return self.fail(500, value)
+                elif kind == "refused":         # the engine does not take this request
+                    return self.fail(400, value, why_refused(value))
                 else:
                     rest, made = calls.end()
                     content = "".join(text) + rest
@@ -440,8 +550,12 @@ class Api(Base):
                 think()
                 if shown:
                     chunk({"content": shown})
+            elif kind == "wait":
+                self.send_line(": wait\n\n")    # a comment: some clients give up on a silent stream
             elif kind == "error":
                 event({"error": {"message": value, "type": "server_error"}})
+            elif kind == "refused":
+                event({"error": {"message": value, "type": "invalid_request_error", "code": why_refused(value)}})
             else:
                 rest, made = calls.end()
                 think()

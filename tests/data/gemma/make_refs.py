@@ -1,4 +1,4 @@
-# Saves llama.cpp's answers. Start llama-server on port 8094 first (see test_engine.py).
+# Saves llama.cpp's answers. Start llama-server on port 8094 first (see check_gemma.py).
 import json, urllib.request, os, sys
 URL = "http://127.0.0.1:8094"
 def post(path, body):

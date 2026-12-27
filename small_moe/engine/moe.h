@@ -61,6 +61,9 @@ void moe_stop_when(Moe *m, moe_stop_fn fn, void *arg);
 void moe_caps(Moe *m, int all, int ram);        // most threads; 0: all of the pool
 void moe_trim(Moe *m);                          // give the buffers of long batches back
 void moe_tile(int kb);                          // piece of a matrix; 0: the usual 64
+int moe_tile_kb(void);
+void moe_floats(int on);                        // 1: attention values all in floats (slower)
+#define MOE_LOOK_AHEAD 1024                     // bytes the matrix kernels ask for early
 void moe_quiet(Moe *m);                         // give experts and file pages back
 void moe_wake(Moe *m);                          // read them again (experts: in the background)
 // seconds and bytes of the jobs that wait for the RAM, since the last call
@@ -94,6 +97,7 @@ int moe_ctx_load(MoeCtx *c, const char *file);
 void moe_loaders(Moe *m, int n);            // loader threads (default 2), before use
 void moe_room(Moe *m, long bytes);          // RAM for experts; may change at any time
 void moe_warm(Moe *m);                      // fill free room in the background
+int moe_warming(Moe *m);                    // is that still going on?
 void moe_use_save(Moe *m);                  // scores to <prepared>.use
 void moe_stats(Moe *m, MoeStats *s);        // counts since the last call
 

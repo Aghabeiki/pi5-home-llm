@@ -40,6 +40,7 @@
 #define ASK 8                   // most words that walk through them together
 #define SPANS 16                // pieces in one round, when threads share a word
 #define EXACT_FROM 0.2f         // a largest weight from here: values in floats
+static float exact_from = EXACT_FROM;   // moe_floats
 #define QK_NOPE 128             // query values of one head before its matrix
 #define V_HEAD 128
 #define KV 512                  // shared keys and values
@@ -231,9 +232,9 @@ static void mat_group(const Mat *m, long g4, const int8_t *a, const float *sa,
     const uint8_t *w = m->w + g4 * (weights + (size_t)m->nblk * 8);
     const float16 *sw = (const float16 *)(w + weights);
     if (m->type == T_Q8) {
-        k_q8_gemm(m->nblk, w, sw, a, sa, nin, out, 1024);
+        k_q8_gemm(m->nblk, w, sw, a, sa, nin, out, MOE_LOOK_AHEAD);
     } else {
-        k_q4_gemm(m->nblk, w, sw, a, sa, nin, out, 1024);
+        k_q4_gemm(m->nblk, w, sw, a, sa, nin, out, MOE_LOOK_AHEAD);
         if (m->off)
             k_offsets_add(m->nblk, m->off + g4 * m->nblk * 4, sum, nin, out);
     }
@@ -610,7 +611,7 @@ static void att_piece(const Mla *a, int word, int from, int n, const float *firs
         float most = 0;
         for (int h = h0; h < h0 + 4; h++)
             most = share[h] > most ? share[h] : most;
-        if (most >= EXACT_FROM) {
+        if (most >= exact_from) {
             float w[4 * SPAN];
             for (int j = 0; j < n; j++)
                 for (int h = 0; h < 4; h++)
@@ -1024,6 +1025,13 @@ static int gather(Moe *m, int li, const int *idx, int n, int nw, int *ids,
     return k;
 }
 
+// Tells the store which layers a long pass at layer li has still to come to.
+static void layers_ahead(Moe *m, int li, int nw)
+{
+    int ne = m->h->n_expert, layers = nw > LONG_BATCH ? li + 1 : (int)m->h->n_layer;
+    store_ahead(m->store, layers * ne, ne);
+}
+
 static void experts(Moe *m, int li, const int *idx, int n, int nw, const Quant *qf,
                     const int *place)
 {
@@ -1031,9 +1039,10 @@ static void experts(Moe *m, int li, const int *idx, int n, int nw, const Quant *
     static Item item[MOE_BATCH * MAX_USED];
     int ids[256] = { 0 }, count[256], first[256], ready[256];
     int k = gather(m, li, idx, n, nw, ids, count, first, use);
+    layers_ahead(m, li, nw);
     for (int at = 0; at < k && !stopped(m); ) {     // rounds: no more experts than room
-        int ask = m->watched && k - at > ROUND ? ROUND : k - at;
-        int round = store_want(m->store, ids + at, ask), got;
+        int most = m->watched ? ROUND : k;
+        int round = store_want(m->store, ids + at, k - at, most), got;
         at += round;
         while ((got = store_ready(m->store, ready)) > 0) {
             int ni = 0;
@@ -1056,6 +1065,7 @@ static void experts(Moe *m, int li, const int *idx, int n, int nw, const Quant *
         }
         store_done(m->store);
     }
+    layers_ahead(m, li, 0);
 }
 
 typedef struct { Moe *m; const int *idx; const float *shared; } Sum;
@@ -1305,8 +1315,11 @@ void moe_score_words(Moe *m, const float *h, const int *id, int n, float *out)
     int8_t a[DIM];
     float sa[DIM / 32], four[4];
     k_quant_rows(h, 1, DIM, a, sa);
-    for (int i = 0; i < n; i++) {
-        mat_group(&m->output, id[i] / 4, a, sa, NULL, 1, four);
+    for (int i = 0, last = -1; i < n; i++) {
+        if (id[i] / 4 != last) {        // 4 words are one calculation
+            last = id[i] / 4;
+            mat_group(&m->output, last, a, sa, NULL, 1, four);
+        }
         out[i] = four[id[i] % 4];
     }
 }
@@ -1612,7 +1625,8 @@ int moe_ctx_save(const MoeCtx *c, int n, const char *file)
     return fclose(f) || bad ? -1 : 0;
 }
 
-// a bad or short file leaves an empty chat
+// A wrong or short file leaves the chat as it was; one that then cannot be read
+// to its end leaves it empty.
 int moe_ctx_load(MoeCtx *c, const char *file)
 {
     if (!c->state)
@@ -1922,6 +1936,8 @@ void moe_room(Moe *m, long bytes) { store_room(m->store, m->room = bytes); }
 
 void moe_warm(Moe *m) { store_warm(m->store); }
 
+int moe_warming(Moe *m) { return store_warming(m->store); }
+
 void moe_stats(Moe *m, MoeStats *s)
 {
     store_counts(m->store, &s->loads, &s->bytes, &s->wait_s, &s->in_ram, &s->slots);
@@ -1979,6 +1995,8 @@ void moe_wake(Moe *m)
 }
 
 void moe_tile(int kb) { tile_bytes = kb > 0 ? (long)kb << 10 : TILE; }
+int moe_tile_kb(void) { return (int)(tile_bytes >> 10); }
+void moe_floats(int on) { exact_from = on ? 0 : EXACT_FROM; }
 
 void moe_stop_when(Moe *m, moe_stop_fn fn, void *arg)
 {
@@ -2042,6 +2060,7 @@ void moe_replay(Moe *m, const int16_t *e, int nw)
 {
     int ne = m->h->n_expert, used = m->h->n_used, sparse = m->h->n_layer - m->h->n_dense;
     for (int s = 0; s < sparse; s++) {
+        layers_ahead(m, m->h->n_dense + s, nw);
         int li = m->h->n_dense + s, ids[256], ready[256], k = 0;
         double add[256] = { 0 };
         for (int t = 0; t < nw; t++)
@@ -2055,12 +2074,14 @@ void moe_replay(Moe *m, const int16_t *e, int nw)
                 ids[k++] = li * ne + x;
                 store_used(m->store, li * ne + x, add[x], m->clock + nw);
             }
+        int most = nw > LONG_BATCH ? ROUND : k;     // as with a stop to look for
         for (int at = 0; at < k; ) {
-            at += store_want(m->store, ids + at, k - at);
+            at += store_want(m->store, ids + at, k - at, most);
             while (store_ready(m->store, ready) > 0)
                 ;
             store_done(m->store);
         }
+        layers_ahead(m, li, 0);
     }
     m->clock += nw;
 }

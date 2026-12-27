@@ -17,11 +17,13 @@ float k_quant_vec(const float *x, int n, int8_t *a)
     float max = 0;
     for (int i = 0; i < n; i++) {
         float v = fabsf(x[i]);
-        max = v > max ? v : max;
+        max = v > max || v != v ? v : max;      // a NaN stays, as with fmax on ARM
     }
     float inv = max > 0 ? 127.0f / max : 0;
-    for (int i = 0; i < n; i++)
-        a[i] = (int8_t)lrintf(x[i] * inv);
+    for (int i = 0; i < n; i++) {
+        float v = x[i] * inv;
+        a[i] = v == v ? (int8_t)lrintf(v) : 0;  // NaN or infinity in x
+    }
     return max / 127.0f;
 }
 
@@ -113,14 +115,6 @@ void k_softmax(float *x, int n)
     float inv = (float)(1.0 / sum);
     for (int i = 0; i < n; i++)
         x[i] *= inv;
-}
-
-void k_add_values(float *y, const int8_t *v, long stride, const float *weight,
-                  int n, int d)
-{
-    for (int i = 0; i < n; i++)
-        for (int j = 0; j < d; j++)
-            y[j] += weight[i] * (float)v[i * stride + j];
 }
 
 void k_add_heads(float *y, long ystride, int nh, const int8_t *v, long stride,

@@ -11,7 +11,6 @@ import catalog
 
 YEAR_S = 365.25 * 24 * 3600
 READ_MIN = 50           # words; shorter readings say little about the speed
-USUAL = (140, 10)       # words a second reading and writing on a Pi 5, until measured
 # lowest, highest, default
 LIMITS = {"power_price": (0, 5, 0),            # price of 1 kWh; 0 = not filled in
           "power_watts": (0, 50, 5),           # extra watts while the model works

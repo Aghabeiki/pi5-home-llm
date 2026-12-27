@@ -551,6 +551,11 @@ int tok_is_end(const Tok *t, int id)
     return 0;
 }
 
+int tok_is_mark(const Tok *t, int id)
+{
+    return id >= 0 && (uint32_t)id < t->h->n_tokens && (t->types[id] == T_CONTROL || t->types[id] == T_USER);
+}
+
 int tok_decode(const Tok *t, int id, char *out)
 {
     out[0] = 0;

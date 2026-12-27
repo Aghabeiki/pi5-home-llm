@@ -17,7 +17,6 @@
 #define NBLK (DIM / 32)
 #define GROUP_BYTES (NBLK * 136)        // 4 rows of the list: weights, scales
 #define CHUNK 64                // groups of K_GROUP words of one piece
-#define FULL_PIECE 256          // row groups of one piece of the full list
 
 typedef struct { int8_t a[DIM]; float sa[NBLK]; } Query;    // a state as the rows take it
 
@@ -130,7 +129,7 @@ int moe_list_vocab(const MoeList *l) { return l->vocab; }
 // ---- exact scores ----
 static void query(const float *h, Query *q) { k_quant_rows(h, 1, DIM, q->a, q->sa); }
 
-// 4 rows of the list, the same call as for the full list: the same bits
+// 4 rows of the list, the same kernel call as moe_scores makes: the same bits
 static void group_scores(const uint8_t *rows, long g, const Query *q, float *four)
 {
     const uint8_t *w = rows + (size_t)g * GROUP_BYTES;
@@ -153,33 +152,6 @@ static long scores_of(const MoeList *l, const Query *q, const int *id, int n, fl
         out[i] = four[id[i] % 4];
     }
     return groups;
-}
-
-long moe_list_exact(const MoeList *l, const float *h, const int *id, int n, float *out)
-{
-    Query q;
-    query(h, &q);
-    return scores_of(l, &q, id, n, out) * GROUP_BYTES;
-}
-
-typedef struct { const MoeList *l; const Query *q; float *y; } Full;
-
-static void full_item(void *arg, int item)
-{
-    Full *f = arg;
-    int groups = f->l->vocab / 4;
-    int last = (item + 1) * FULL_PIECE < groups ? (item + 1) * FULL_PIECE : groups;
-    for (int g = item * FULL_PIECE; g < last; g++)
-        group_scores(f->l->rows, g, f->q, f->y + 4 * (size_t)g);
-}
-
-long moe_list_full(const MoeList *l, const float *h, float *out, int cap)
-{
-    Query q;
-    query(h, &q);
-    Full f = { l, &q, out };
-    par((l->vocab / 4 + FULL_PIECE - 1) / FULL_PIECE, full_item, &f, cap);
-    return (long)(l->vocab / 4) * GROUP_BYTES;
 }
 
 // ---- the sketch ----

@@ -137,20 +137,14 @@ _start:
         put     x21, nin
         mov     x21, #PREFETCH
         put     x21, prefetch
-        mov     x21, #64                        // bytes per block: q4, then q3
-11:     put     x21, blockbytes
         mov     x19, #1
 12:     mov     x0, x19
         bl      write_run                       // x0 ticks, x1 bytes, x2 products
         mov     x20, x0
         mov     x22, x1
         mov     x23, x2
-        cmp     x21, #64
-        b.ne    13f
         text    "{\"test\":\"write_q4\",\"threads\":"
-        b       14f
-13:     text    "{\"test\":\"write_q3\",\"threads\":"
-14:     mov     x0, x19
+        mov     x0, x19
         bl      putu
         text    ",\"gbs\":"
         mov     x0, x22
@@ -165,9 +159,6 @@ _start:
         add     x19, x19, #1
         cmp     x19, #THREADS
         b.ls    12b
-        sub     x21, x21, #16
-        cmp     x21, #48
-        b.eq    11b
 
         // ---- one tile again and again ----
         addr    x21, tile_sizes
@@ -207,9 +198,7 @@ _start:
         b       15b
 
         // ---- prefetch distance ----
-18:     mov     x0, #64
-        put     x0, blockbytes
-        addr    x21, distances
+18:     addr    x21, distances
 19:     ldr     x22, [x21], #8
         cmn     x22, #1
         b.eq    20f
@@ -331,14 +320,13 @@ read_job:
         b.ne    1b
         ret
 
-// x0 = threads. Uses blockbytes and prefetch.
+// x0 = threads. Uses nin and prefetch.
 // Returns x0 = ticks, x1 = weight bytes, x2 = products.
 write_run:
         stp     x29, x30, [sp, #-32]!
         stp     x19, x20, [sp, #16]
         mov     x19, x0
-        get     x1, blockbytes
-        lsl     x20, x1, #5                     // bytes per chunk
+        mov     x20, #CHUNK * 64                // bytes per chunk
         get     x2, size
         lsr     x2, x2, #1
         udiv    x2, x2, x20
@@ -363,8 +351,7 @@ write_job:
         stp     x21, x22, [sp, #32]
         stp     x23, x24, [sp, #48]
         get     x19, chunks
-        get     x1, blockbytes
-        lsl     x22, x1, #5                     // bytes per chunk
+        mov     x22, #CHUNK * 64                // bytes per chunk
         mul     x2, x0, x19                     // first chunk of this thread
         get     x20, buf
         get     x3, size
@@ -377,22 +364,13 @@ write_job:
 1:      mov     x0, #CHUNK
         mov     x1, x20
         mov     x2, x21
-        addr    x3, in1
-        addr    x4, sa1
-        mov     x5, x23
-        cmp     x22, #64 * CHUNK
-        b.ne    2f
-        addr    x3, in4                         // the engine's kernel, 1..4 inputs
+        addr    x3, in4
         addr    x4, sa4
         get     x5, nin
         mov     x6, x23
         mov     x7, x24
         bl      k_q4_gemm
-        b       3f
-2:      addr    x6, levels
-        mov     x7, x24
-        bl      q3_gemv
-3:      add     x20, x20, x22
+        add     x20, x20, x22
         add     x21, x21, #CHUNK * 8
         subs    x19, x19, #1
         b.ne    1b
@@ -578,7 +556,7 @@ pin:    mov     x1, #1
         ret
 
 // Random bytes everywhere (real pages, not the shared zero page), then small
-// f16 scales in the second half and inputs for the kernels.
+// f16 scales in the second half and inputs for the kernel.
 fill:   get     x0, buf
         get     x1, size
         add     x1, x0, x1
@@ -599,8 +577,8 @@ fill:   get     x0, buf
 2:      stp     q0, q0, [x1], #32
         subs    x0, x0, #32
         b.ne    2b
-        addr    x0, in4                         // in1 and in4: any int8 values
-        mov     x1, #(CHUNK * 128 + CHUNK * 32) / 16
+        addr    x0, in4                         // any int8 values
+        mov     x1, #CHUNK * 128 / 16
 3:      eor     x3, x3, x3, lsl #13
         eor     x3, x3, x3, lsr #7
         eor     x3, x3, x3, lsl #17
@@ -608,9 +586,9 @@ fill:   get     x0, buf
         stp     x3, x4, [x0], #16
         subs    x1, x1, #1
         b.ne    3b
-        addr    x0, sa4                         // sa4 and sa1: 1/128
+        addr    x0, sa4                         // 1/128
         mov     w1, #0x3c000000
-        mov     x2, #CHUNK * 4 + CHUNK
+        mov     x2, #CHUNK * 4
 4:      str     w1, [x0], #4
         subs    x2, x2, #1
         b.ne    4b
@@ -694,15 +672,12 @@ tile_sizes:
         .quad   32, 64, 96, 128, 160, 224, 320, 448, 640, 0
 distances:
         .quad   0, 256, 512, 1024, 2048, -1
-levels: .byte   -7, -5, -3, -1, 1, 3, 5, 7
 s_quick: .asciz "quick"
 
         .bss
         .p2align 6
 in4:    .skip   CHUNK * 128                     // int8 [32][4][32]
-in1:    .skip   CHUNK * 32                      // int8 [32][32], directly after in4
 sa4:    .skip   CHUNK * 16                      // float [32][4]
-sa1:    .skip   CHUNK * 4                       // float [32], directly after sa4
         .p2align 7
 outs:   .skip   THREADS * 128
         .p2align 6
@@ -717,7 +692,6 @@ nthreads: .skip 8
 chunks: .skip   8
 reps:   .skip   8
 prefetch: .skip 8
-blockbytes: .skip 8
 line:   .skip   256
 nin:    .skip   8
 sk_groups: .skip 8

@@ -87,7 +87,7 @@ _start:
 
         addr    x19, job
         ldr     w9, [x19]                       // k_best returns an int
-        cmp     w9, #17
+        cmp     w9, #(best_slot - kernels) / 8
         b.ne    5f
         fmov    s0, w0
 5:      str     s0, [x19, #HEADER - 4]          // directly before the image
@@ -115,19 +115,20 @@ quit:   mov     x8, #SYS_exit_group
         .section .rodata
         .p2align 3
 kernels:
-        .quad   q4_gemv, q3_gemv, q4_gemm4                       // 0..2
-        .quad   k_quant_rows, k_quant_vec, k_q4_gemm, k_q8_rows  // 3..6
-        .quad   k_rms, k_scale_mul, k_gelu_mul, k_attn_scores    // 7..10
-        .quad   k_softmax, k_add_values, k_rope, k_add           // 11..14
-        .quad   k_sketch, k_turn, k_best, k_add_heads           // 15..18
-        .quad   k_quant_fixed, k_n4_gemm, k_n2_gemm            // 19..21
-        .quad   k_fixed_out, k_fixed_round, k_n2_rows           // 22..24
-        .quad   k_mix_heads, k_mix_round, k_top_of              // 25..27
-        .quad   k_q8_gemm, k_block_sums, k_offsets_add          // 28..30
-        .quad   k_f32_rows, k_kda_step, k_exp_mul               // 31..33
-        .quad   k_silu_mul, k_sigmoid, k_conv_silu              // 34..36
-        .quad   k_l2_norm, k_rope_pairs, k_fix_add              // 37..39
-        .quad   k_fix_out, k_repack_q4                          // 40..41
+        .quad   k_quant_rows, k_quant_vec, k_q4_gemm, k_q8_rows  // 0..3
+        .quad   k_rms, k_scale_mul, k_gelu_mul, k_attn_scores    // 4..7
+        .quad   k_softmax, k_rope, k_add, k_sketch               // 8..11
+        .quad   k_turn
+best_slot:
+        .quad   k_best, k_add_heads                              // 12..14
+        .quad   k_quant_fixed, k_n4_gemm, k_n2_gemm              // 15..17
+        .quad   k_fixed_out, k_fixed_round, k_n2_rows            // 18..20
+        .quad   k_mix_heads, k_mix_round, k_top_of               // 21..23
+        .quad   k_q8_gemm, k_block_sums, k_offsets_add           // 24..26
+        .quad   k_f32_rows, k_kda_step, k_exp_mul                // 27..29
+        .quad   k_silu_mul, k_sigmoid, k_conv_silu               // 30..32
+        .quad   k_l2_norm, k_rope_pairs, k_fix_add               // 33..35
+        .quad   k_fix_out, k_repack_q4                           // 36..37
 kernels_end:
 
         .bss

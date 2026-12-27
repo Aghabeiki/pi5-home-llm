@@ -7,15 +7,19 @@ its own small engine. **On one Raspberry Pi 5 (8 GB), version 0.4.0 wrote 18 to 
 ## First start
 
 1. Open the app from the sidebar.
-2. Under **Models**, press **Download** next to a model. For the default model it
-   fetches two files from Hugging Face, about 3.4 GB in all.
+2. On the **Models** page, press **Download** next to a model (**Show all** lists them). For
+   the default model it fetches two files from Hugging Face, about 3.4 GB in all.
    It never starts by itself. A stopped download goes on where it was, and both
    files are checked after the download.
 3. The app then prepares the model once. This writes one more file of about 1.6 GB.
-4. When **Engine** says Ready, type in the chat box.
+4. When the top of the page says **Ready**, type your question on the **Chat** page.
 
 You need about 6 GB of free space for the default model (see Models for the others). The
 model files are not part of Home Assistant backups.
+
+The page has four parts: **Chat**, **Models**, **Activity** (memory, requests, the last
+hour and the cost) and **Settings**. A note at the top about a model that did not start can be
+closed.
 
 ## Models
 
@@ -54,13 +58,13 @@ faster (20 against 13 words a second, without guesses), but its answers are weak
 in a small test it translated "Thursday" with the wrong weekday, where the 4-bit
 version was right. Its speed on the Pi is not measured yet.
 
-All models use the same engine. Each uses a small helper model that guesses words,
+All models use the same engine. Each Gemma model uses a small helper model that guesses words,
 counted in the sizes above: the two E2B models share one
 ([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), E4B has its own
 ([source](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)).
 
 If the memory of the Pi looks too small for a model with the chosen chat length and
-**Memory left free**, the dashboard says so. You can still choose it.
+**Memory left free**, the page says so. You can still choose it.
 
 ### In use and start model
 
@@ -71,7 +75,8 @@ If the memory of the Pi looks too small for a model with the chosen chat length 
 
 The model in use changes only when
 
-- you press **Use** on the page (this also makes it the start model),
+- you press **Use** on the Models page or choose it below the chat (this also makes it the
+  start model),
 - a program's request names another ready model (the start model stays),
 - you delete it, or it cannot start. Then the start model takes over if it is ready, else
   another ready one. A model that fails three times in a row right after a change is left
@@ -79,10 +84,11 @@ The model in use changes only when
 
 A finished download does not change the model in use, unless no model was ready.
 
-### The Models section
+### The Models page
 
-It shows the model in use, and any that is being downloaded or has a problem. **All models**
-opens the whole list. A press on a name shows the sizes. Only the buttons that apply are there:
+The model in use is at the top, with its speeds, the memory and room it takes and the longest
+chat. Below are the others that are being downloaded or have a problem; **Show all** opens the
+whole list. Only the buttons that apply are there:
 
 - **Download**, **Stop**, **Go on**: one download at a time. A download changes nothing
   about which model answers. The app then prepares the model; **Prepare again** appears
@@ -95,17 +101,21 @@ opens the whole list. A press on a name shows the sizes. Only the buttons that a
 The option `model` on the configuration page sets the start model. It never downloads
 anything.
 
-Word lists and core settings work with every model. The kept tool list is one per model,
-so switching back and forth does not read it again. The request list, the log and the cost
-note which model answered; speeds and the price per word of a model use only its own answers.
+Core settings work with every model, word lists with the Gemma models. The kept tool list is
+one per model, so switching back and forth does not read it again. The request list, the log
+and the cost note which model answered; speeds and the price per word of a model use only its
+own answers.
 
-## Chat box
+## Chat
 
-The chat lives in your browser only and is gone when you leave the page. One
-request runs at a time. It is answered by the model in use, named above the input.
-**Stop**, or closing the page, stops the answer.
+The chat stays in the browser tab until you press **New chat** or close the tab. The model
+that answers is chosen below the question. **Stop**, or closing the page, stops the answer;
+looking at another of the four parts does not.
 
-The chat box has no tools: it cannot switch lights or read your devices.
+**Think first** counts for this chat only and is kept with it. A new chat starts with the setting
+(see Thinking).
+
+The chat has no tools: it cannot switch lights or read your devices.
 
 ## Thinking
 
@@ -121,10 +131,11 @@ starts. It is on by default. For quick voice commands it may be better off.
   `chat_template_kwargs.enable_thinking` (true or false). With the
   Gemma models a request that switches it starts differently, so the system text and tools
   are read again.
-- **Think when the program does not say** (under Models on the dashboard, where it counts at
-  once, or `thinking` on the configuration page; on by default): Used by the chat box here and by programs that say
-  nothing about thinking. Many programs send nothing when thinking is switched off in
-  them: then switch this off, too, and the program decides.
+- **Think when a program does not say** (under **Settings**, **Programs**, where it counts
+  at once, or `thinking` on the configuration page; on by default): for programs that say
+  nothing about thinking, and where **Think first** in the chat starts. Many programs send
+  nothing when thinking is switched off in them: then switch this off, too, and the program
+  decides.
 
 The request list on the page and the `answer` line of the log say for every answer whether
 thinking was on and who decided: `on, asked`, `off, asked`, `on, setting` or `off, setting`.
@@ -141,7 +152,7 @@ A program with tools should send the `reasoning_content` of a tool-calling answe
 back with that message, so that less has to be read again.
 
 An answer held to a form (`json_schema`, `tool_choice` `required` or one function)
-is written without thoughts. In the chat box the thoughts are folded above the
+is written without thoughts. In the chat the thoughts are folded above the
 answer and are not sent back with the next question.
 
 ## API
@@ -168,13 +179,29 @@ Off by default. To use it, open the app's **Configuration** page, and under
 - `tools` and `tool_choice` (`auto`, `none`, `required`, one function): the answer
   has `tool_calls`; send the result back as a `tool` message.
 - `response_format` with `json_schema` for a simple object.
+- `max_tokens` or `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `seed` (a whole
+  number for the random choices) and `stop` (up to 4 texts; they end the answer, not a
+  thought).
+- Refused: the old `functions` field, and `n` other than 1.
+- Accepted but without effect: `parallel_tool_calls`, `frequency_penalty`,
+  `presence_penalty`, `logprobs` and `reasoning.exclude`.
+
+A request may be up to 4 MB, also sent in pieces (chunked). Up to 4 requests are taken at a
+time, the one being answered included; a fifth is refused with 503. While a stream has
+nothing to say, it sends the comment line `: wait` every 15 seconds. A chat that does not fit
+the context is refused with 400 and `context_length_exceeded` (in a stream, an error event
+with that code).
 
 The engine can be held to a form for these fields: text, a fixed value or a list of
-values, whole numbers, numbers with one decimal, yes/no, a list of up to 4 of the
-allowed values, a list with exactly one free entry, and a choice between such forms
-(`anyOf`). Every optional field may be left out. Objects inside objects are not
-supported. With `required`, one function or `json_schema` a schema outside this is
-refused with an error.
+values, whole numbers (up to 10^12 where the schema sets no limit), numbers with one
+decimal, yes/no, a list of up to 4 of the allowed values, a list with exactly one free
+entry, a choice between such forms (`anyOf`), and any of these or `null`. Every optional
+field may be left out. Objects inside objects are not supported. A text is as long as
+the model makes it, or at most `maxLength` letters; if the answer reaches its limit, it
+ends with `finish_reason` `length`. `minLength`, `multipleOf`, `format` and the
+exclusive limits are not checked. With `required`, one function or `json_schema` a
+schema outside this is refused with an error. A text in a forced tool call cannot hold
+the model's own marks (like `</arg_value>`).
 
 A form makes the answer fit the schema. It does not make it right: if the model
 wants a value that is not allowed, it has to pick another one.
@@ -221,7 +248,8 @@ Assist needs a conversation integration that lets you set the address of an
 OpenAI-style server. Give it:
 
 - Address: `http://HOSTNAME:8080/v1`. HOSTNAME is the internal name of this app;
-  the dashboard shows the whole address, and the app's info page shows the name.
+  the page shows the whole address under **Settings**, **Programs**, and the app's info page
+  shows the name.
   No port needs to be published for this.
 - Model: a ready model, for example `gemma-4-e2b`. The app switches to it when needed, so
   two programs that name different models make it start the engine again each time they
@@ -234,12 +262,14 @@ pick the wrong one. Integrations that send the old `functions` field do not work
 
 ## Settings
 
+Every change on the **Settings** page is saved at once.
+
 | Setting | Default | Meaning |
 |---|---|---|
-| Start model (`model`) | Gemma 4 E2B (4-bit) | Used after a start of the app. See Models. |
-| Think when the program does not say | on | See Thinking. |
-| Short answer after a home command | Done. | Used when the model writes nothing after an action that worked. Empty = none. |
-| Quiet after | 10 minutes | Without requests for this long, the model's memory is given back, but only if memory is short (see below). |
+| Start model (`model`) | Gemma 4 E2B (4-bit) | Used after a start of the app. On the page: **Use**. See Models. |
+| Think when a program does not say | on | See Thinking. |
+| Short answer after a home command | Done. | Used when the model writes nothing after an action that worked. One line of at most 100 letters. Empty = none. |
+| Give memory back after (Quiet after) | 10 minutes | Without requests for this long, the model's memory is given back, but only if memory is short (see below). |
 | Memory left free | 700 MB | Below this, the model's memory is given back between requests. |
 | Memory for the model (MB) | 0 (automatic) | Only for Ling 3.0 Tiny: memory for its parts, up to 7000. More = faster, less = more room for other apps. It is lowered when memory gets short. |
 | Cores for reading | Auto | 1 to 4, or Auto (all). Fewer leaves cores to Home Assistant. |
@@ -247,29 +277,30 @@ pick the wrong one. Integrations that send the old `functions` field do not work
 | Longest chat | 8192 words | The context window: question, chat so far and answer together. A list from 2048 up to what the model can take (131072). See below. |
 | Debug log | off | Numbers about speed and memory on the log page, for 24 hours. |
 | Price of 1 kWh | 0 | For the cost, 0 to 5. 0 = not filled in. |
-| Extra watts | 5 | For the cost, 0 to 50: what the Pi draws more while the model works. |
+| Extra power while the model works | 5 W | For the cost, 0 to 50: what the Pi draws more while the model works. |
 | Price of the Pi | 0 | For the cost, 0 to 5000: with card and power supply. |
 | Years it should last | 5 | For the cost, 0.5 to 30. |
-| Currency | € | Up to 3 letters or a sign. Only shown. |
+| Currency | € | 1 to 3 letters or currency signs, no dot or space. Only shown. |
 | Keep the tool list | on | Saves the read tool list to the card. Configuration page only. |
 
-You can change them on the app's configuration page or on the dashboard; the latest
-change counts. A change on the configuration page counts after the next start of the app.
+You can change them on the app's configuration page or on the Settings page. For each setting
+the latest change counts: changing one on the configuration page leaves the others as you set
+them on the page. A change on the configuration page counts after the next start of the app.
 
 Reading the model from the card takes about 20 seconds on a Pi 5, so the app keeps
 it in memory when it can. It is loaded right after the app starts, if that still
 leaves the reserve free. After the idle time it is given back only if the free room
 without it is less than twice **Memory left free**. When memory runs low it is
-given back at once. The next request after **Quiet** has to load the model again,
-which takes longer. Clicking into the chat box already starts the loading.
+given back at once. The next request after that has to load the model again,
+which takes longer. Clicking into the question box already starts the loading.
 
 ### Longest chat
 
-| Words | Memory for a full chat, E2B and E2B Mobile | E4B |
-|---|---|---|
-| 8192 | about 70 MB | about 190 MB |
-| 32768 | about 210 MB | about 520 MB |
-| 131072 | about 770 MB | about 1.8 GB |
+| Words | Memory for full chats, E2B and E2B Mobile | E4B | Ling |
+|---|---|---|---|
+| 8192 | about 110 MB | about 300 MB | about 180 MB |
+| 32768 | about 250 MB | about 630 MB | about 270 MB |
+| 131072 | about 800 MB | about 1.9 GB | about 620 MB |
 
 The engine takes the memory as the chat grows, not at once. The real limit is time: a
 Pi 5 reads about 140 words a second with E2B (4-bit), so a new text of 8000 words takes about a minute
@@ -287,9 +318,9 @@ price of 1 kWh, the price of your Pi, or both.
 - Wear: the price of the Pi, spread over the years it should last. It is counted
   only for the seconds of work.
 
-The dashboard shows it per million words read and written (from the speed of
+The Activity page shows it per million words read and written (from the speed of
 your last answers; reading only from answers with at least 50 new words), for
-the last answer, and for everything since a date. **Start again from zero**
+the last answer, and for everything since a date. **Start from zero**
 starts that count again. A changed price counts for everything since that date.
 
 The API names the price of one word in its model list (`pricing`) and the cost
@@ -300,20 +331,20 @@ words. Programs usually show these numbers as dollars; nothing is converted.
 ## Cores
 
 The number of cores for reading and for writing acts at once, without starting the
-engine again. **Find the fastest** on the dashboard reads and writes a short text
+engine again. **Find the fastest** (Settings, **Start**) reads and writes a short text
 with 1 to 4 cores (writing also with Auto), twice each, and shows words a second.
-It takes up to 90 seconds, does not start while an answer runs, and a question
-stops it. Nothing changes until you press **Use these**. Other apps and heat change
-the numbers, so two tests can differ.
+It takes up to about 3 minutes, loading the model included, does not start while an
+answer runs, and a question stops it. Nothing changes until you press the button under
+the result. Other apps and heat change the numbers, so two tests can differ.
 
 ## Debug log
 
-A switch on the dashboard (and the option `debug_log`), off by default, acts at
+A switch under Settings, **Checks** (and the option `debug_log`), off by default, acts at
 once. It writes many numbers about every answer to the app's log page: times,
 cores, processor speed, heat, memory and reading from the card. Never any text of
 a chat, tool names or device names. It turns itself off after 24 hours, because
 the log is written to the SD card. To turn it on again after that, use the switch
-on the dashboard.
+under Settings.
 
 ## Word list
 
@@ -322,26 +353,29 @@ write. It is **not needed for speed**: the engine picks the likely words with a
 small sketch first. It stays as an option, and its effect on the answers is not
 checked, so "All words" is the default.
 
-To build one, tick the writing systems you want under **Build a list**. The page
+Word lists are for the Gemma models. To build one, tick the writing systems you want under
+Settings, **Word list**, **Build a list**, and press **Build and use**. The page
 offers those found in the model's own words, with the number of words of each
 (the app reads the table once, in the background). Digits, signs, emoji, plain
 A–Z, special and byte words always stay. You can add your own words, or put a
 text file with one word number per line in `/data/wordlists`. Lists made by an
 earlier version stay and can still be used.
 
-## Words on the dashboard
+## Words on the page
 
 - **Word**: a piece of a word, as the model counts them.
-- **Layer**: one of the model's steps (35 in E2B, 42 in E4B); the map shows which are in RAM.
+- **Layer**: one of the model's steps (35 in E2B, 42 in E4B, 24 in Ling). Activity,
+  **Layers of the model**, shows which are in memory.
 - **On the card**: not in memory; it is read again from the SD card or disk.
-- **Free room**: memory that other apps can take without the model giving anything back.
-- **Guesses right**: the helper model guesses the next words; right guesses save time.
+- **Free** memory: what other apps can take without the model giving anything back.
+- **Known** (in the list of requests): words that were still in memory and not read again.
+- **Good guesses**: the helper model guesses the next words; right guesses save time.
 - **Reading, Writing**: words a second, averaged over the last answers of this Pi.
 
 ## Test my Pi
 
-Measures memory, processor and card speed. It takes about a minute and uses up to
-300 MB of memory.
+Under Settings, **Checks**. It measures memory, processor and card speed, takes about a
+minute and uses up to 300 MB of memory.
 
 ## For developers
 

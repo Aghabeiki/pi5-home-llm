@@ -1,7 +1,8 @@
 # Pi 5 Home LLM
 
 A language model on a Raspberry Pi 5, as a Home Assistant app: Google's Gemma 4 E2B
-or E4B, or Ling 3.0 Tiny, with its own small engine in C and AArch64 assembly.
+or E4B, or Ling 3.0 Tiny, with its own small engine in C and AArch64 assembly. To compare,
+one more model runs with Google's LiteRT-LM engine.
 
 **Status: early.** It has an optional OpenAI-style API and a page with a chat, the models,
 what the Pi is doing and the settings.
@@ -53,8 +54,17 @@ version was right. Its speed on the Pi is not measured yet.
 All models can think before they answer. This is on by default; it makes them much better
 with tools, and slower. Every model has its own switch for it.
 
-All models use the same engine. Each Gemma model uses a small helper model, counted in the sizes
-above: the two E2B models share one
+**Gemma 4 E2B Mobile (Google engine)**, setting `model`: `gemma-4-e2b-google`, is Google's
+Mobile model ([model page](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm), Apache 2.0 licence) run by
+Google's own engine, LiteRT-LM, instead of the app's engine. It is optional: take it to compare
+the two on your Pi. It downloads 2.5 GB, and the prepared cache adds about 0.8 GB. It needs more
+memory than the Mobile version above, more the longer the chat, and in our tests on a PC it was
+slower in long chats. Its speed is not measured on a Raspberry Pi yet. See
+`small_moe/DOCS.md`
+for what that engine does not have.
+
+All other models use the app's own engine. Each Gemma model in the table uses a small helper model,
+counted in the sizes above: the two E2B models share one
 ([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), E4B has its own
 ([source](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)).
 
@@ -98,7 +108,8 @@ See `small_moe/DOCS.md` for use, the API and settings.
 
 ## Layout
 
-- `small_moe/app/` dashboard, API, download, memory rules (Python standard library only)
+- `small_moe/app/` dashboard, API, download, memory rules (Python standard library only), and
+  `google_run.py`, which runs Google's engine
 - `small_moe/engine/` the engine `sme`, its tokenizer and the Pi benchmark. `sample.txt` is a short
   chat in many languages that Gemma reads once while it is prepared: from it the engine learns how to
   find the few hundred likely words quickly, without scoring all 262,144.
@@ -127,3 +138,6 @@ AI helped a lot in making this project, with the code and with the texts.
 
 MIT, see `LICENSE`. The models are downloaded separately, from the links above. The Gemma
 models are Google's and have the Apache 2.0 licence; Ling 3.0 Tiny has the MIT licence.
+Google's engine, the package `litert-lm-api`, has the Apache 2.0 licence. It is not in this
+repository: it is fetched from [PyPI](https://pypi.org/project/litert-lm-api/) while the app is
+built.

@@ -27,8 +27,8 @@ export function setText(e, text) {
 export const count = (n) => Math.round(n).toLocaleString("en");
 export const gb = (bytes, digits = 1) => (bytes / 1e9).toFixed(digits) + " GB";
 export const rate = (n, seconds) => (n > 0 && seconds > 0 ? (n / seconds).toFixed(1) : "–");
-// A model's name without the bits in brackets.
-export const short = (name) => name.replace(/ \(.*\)$/, "");
+// A model's name without what is in brackets; another engine than our own stays, to tell two apart.
+export const short = (info) => info.name.replace(/ \(.*\)$/, "") + (info.engine ? " (" + info.engine + ")" : "");
 // The time; with the day if it is not today.
 export function clock(t) {
   const then = new Date(t * 1000), time = then.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });

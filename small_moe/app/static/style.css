@@ -207,7 +207,7 @@ td small { display: block; color: var(--ink2); font-size: 12.5px; }
 
 /* ---- settings ---- */
 .set { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 16px; align-items: center; padding: 11px 0; border-top: 1px solid var(--line); }
-.card > h2 + .set, #lists .set { border-top: 0; padding-top: 0; }
+.card > h2 + .set, #cores > .set:first-child, #lists .set { border-top: 0; padding-top: 0; }
 .set label, .set b { font-weight: 500; }
 .set input[type="text"] { width: 110px; }
 .set select { width: 130px; }
@@ -248,7 +248,7 @@ dialog p { margin: 8px 0 18px; }
 @media (max-width: 720px) {
   .top { display: grid; grid-template-columns: auto minmax(0, 1fr); padding: 8px 14px 0; }
   .top nav { order: 3; grid-column: 1 / -1; gap: 0; }
-  .state { justify-self: end; margin: 0; }
+  .state { justify-self: end; max-width: 100%; margin: 0; }     /* a long name is cut, not put over the title */
   .top nav a { flex: 1; justify-content: center; padding: 9px 2px 8px; gap: 5px; font-size: 14px; }
   .top nav svg { width: 16px; height: 16px; }
   main { padding: 10px; }

@@ -26,6 +26,8 @@ CHROME = os.environ.get("CHROME")
 WAIT = 8                        # seconds until a condition has to be true
 PAGES = ("chat", "models", "activity", "settings")
 D, MOBILE, E4B, LING = T.D, T.MOBILE, T.E4B, T.LING
+GOOGLE = "gemma-4-e2b-google"
+GOOGLE_STORED = T.catalog.MODELS[GOOGLE]["stored"]
 NAME, MOBILE_NAME, E4B_NAME = ("Gemma 4 E2B", "Gemma 4 E2B Mobile", "Gemma 4 E4B")
 KEYS = {"Enter": 13, "Escape": 27, "Tab": 9, "Backspace": 8, "ArrowDown": 40, "ArrowUp": 38, " ": 32}
 
@@ -285,12 +287,17 @@ def tearDownModule():
 class PageTest(unittest.TestCase):
     """The app of the app tests: the default model is on the card, two more are on a server."""
     ling = False        # with a model with experts on a server too
+    google = False      # with the model on Google's engine, and its stand-in
 
     def setUp(self):
         m = self.m = T.ModelsTest("test_download_does_not_switch")
         if self.ling:
             usual = m.more_files
             m.more_files = lambda: dict(usual(), **{LING: (("x/y", T.LING_GGUF, 400),)})
+        if self.google:
+            files, more = m.more_files, m.more
+            m.more_files = lambda: dict(files(), **{GOOGLE: (("k/l", GOOGLE_STORED, 400),)})
+            m.more = lambda: dict(more(), google=(T.FAKE, "google"))
         m.setUp()
         self.addCleanup(m.doCleanups)
         self.addCleanup(m.tearDown)
@@ -1348,11 +1355,42 @@ class ExpertsPageTest(PageTest):
         self.assertIn(self.app.settings.get()["expert_mb"], (0, 2000))
 
 
+class GooglePageTest(PageTest):
+    """A model on Google's engine: its name, and what it does not have."""
+    google = True
+
+    def test_4_engine_label_and_missing_settings(self):
+        tab = self.tab
+        with open(os.path.join(self.app.folder, GOOGLE_STORED), "wb") as f:
+            f.write(b"G" * 400)
+        self.wait(lambda: self.app.ready(GOOGLE))
+        tab.size(360, 800)
+        self.show("settings")
+        self.assertTrue(tab.shown("#s-read"))
+        self.assertTrue(tab.shown("#s-list"))
+        self.assertFalse(tab.shown("#cores-other"))
+        self.app.use_model(GOOGLE)
+        tab.until(lambda: tab.shown("#cores-other"))
+        self.assertFalse(tab.shown("#s-read"))
+        self.assertTrue(tab.shown("#lists-other"))
+        self.assertFalse(tab.shown("#s-list"))
+        self.go("models")
+        tab.says("#model-now .badge", "In use")
+        tab.says("#model-now .name", "(Google engine)")
+        for page in PAGES:
+            self.go(page)
+            self.assertEqual(tab.js(self.AUDIT) + self.nameless(), [], page)
+        tab.says("#state", "(Google engine)")
+        self.assertTrue(tab.js("document.querySelector('.top h1').getBoundingClientRect().right"
+                               " <= document.querySelector('#state').getBoundingClientRect().left"),
+                        "the state is over the title")
+
+
 def load_tests(loader, tests, pattern):
-    """The second class is only for its own tests, not for all of the first again."""
+    """The later classes are only for their own tests, not for all of the first again."""
     suite = unittest.TestSuite(loader.loadTestsFromTestCase(PageTest))
-    suite.addTests(ExpertsPageTest(n) for n in loader.getTestCaseNames(ExpertsPageTest)
-                   if n in ExpertsPageTest.__dict__)
+    for case in (ExpertsPageTest, GooglePageTest):
+        suite.addTests(case(n) for n in loader.getTestCaseNames(case) if n in case.__dict__)
     return suite
 
 

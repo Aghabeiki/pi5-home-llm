@@ -17,6 +17,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import catalog
 import chat
 import cost
+import engines
 from engine import Unavailable
 from state import App, UnknownModel
 
@@ -431,6 +432,8 @@ class Api(Base):
                 "supported_parameters": ["max_tokens", "temperature", "top_p", "top_k", "stop",
                                          "tools", "tool_choice", "response_format",
                                          "reasoning", "reasoning_effort", "include_reasoning"]}
+        if not engines.of(model).forms:
+            out["supported_parameters"].remove("response_format")
         # how OpenRouter says it; the model can only think or not, so there is one word for "on"
         out["reasoning"] = {"mandatory": False, "default_enabled": self.app.settings.get()["think"][model],
                             "supported_efforts": ["medium", "none"], "default_effort": "medium"}

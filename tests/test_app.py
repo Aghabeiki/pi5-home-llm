@@ -30,6 +30,7 @@ import coretest  # noqa: E402
 import debuglog  # noqa: E402
 import download  # noqa: E402
 import engine  # noqa: E402
+import engines  # noqa: E402
 import keeper  # noqa: E402
 import memory  # noqa: E402
 import model  # noqa: E402
@@ -557,7 +558,8 @@ class EngineBase(unittest.TestCase):
 
 class UnsuitableTest(unittest.TestCase):
     def test_a_processor_that_cannot_run_it_is_not_tried_again(self):
-        e = engine.Engine(lambda: ["/bin/sh", "-c", "exit %d" % engine.UNSUITABLE], pauses=(0.01,))
+        program = engines.Program(catalog.DEFAULT, ["/bin/sh", "-c", "exit %d" % engine.UNSUITABLE], None)
+        e = engine.Engine(lambda: program, pauses=(0.01,))
         e.start()
         self.addCleanup(e.close)
         for _ in range(200):
@@ -572,8 +574,8 @@ class UnsuitableTest(unittest.TestCase):
 
 class EngineTest(EngineBase):
     def test_converted_and_layers(self):
-        self.assertEqual(len(self.app.layers()), 35)
-        self.assertEqual(self.app.layers()[1], (32768, 16384))
+        self.assertEqual(len(self.app.look(self.app.active()).layers), 35)
+        self.assertEqual(self.app.look(self.app.active()).layers[1], (32768, 16384))
         self.assertEqual(len(self.app.resident()[1]), 35)
         self.assertEqual(self.told()[0], {"args": ["-t", "0", "-c", "8192"]})
 
@@ -645,13 +647,13 @@ class EngineTest(EngineBase):
             self.assertEqual(offered, sorted(offered, key=lambda c: c[1]))
         self.assertIn(self.app.settings.get()["context"], catalog.CONTEXTS)
         self.app.settings.set({"context": 65536})
-        self.assertEqual(self.app.command()[-2:], ["-c", "65536"])
+        self.assertEqual(self.app.command().args[-2:], ["-c", "65536"])
         with self.assertRaises(ValueError):
             self.app.settings.set({"context": 262144})
         # a model that takes less than what is set
         with mock.patch.dict(catalog.MODELS[catalog.DEFAULT], context=32768):
             self.assertEqual(self.app.context_of(catalog.DEFAULT), 32768)
-            self.assertEqual(self.app.command()[-2:], ["-c", "32768"])
+            self.assertEqual(self.app.command().args[-2:], ["-c", "32768"])
             self.assertEqual(catalog.contexts(catalog.DEFAULT)[-1][0], 32768)
 
     def test_api_refusals(self):
@@ -2355,8 +2357,10 @@ class ModelsTest(EngineBase):
         return dict(m["all"], **{k: m[k] for k in ("start", "in_use", "by", "why", "at", "problem")})
 
     def runs(self, name):
-        args = self.app.engine.args
-        return bool(args) and args[2].endswith(name) and self.app.engine.pid() and os.path.exists(args[2] + ".log")
+        program = self.app.engine.program
+        if not program or not catalog.MODELS[program.model]["prepared"].endswith(name):
+            return False
+        return self.app.engine.pid() and os.path.exists(self.app.converters[program.model].out + ".log")
 
     def get(self, name):
         """Download a model and wait until it is prepared."""
@@ -2405,7 +2409,7 @@ class ModelsTest(EngineBase):
         for _ in range(3):
             self.app.tick()
         self.assertEqual((self.models()["start"], self.models()["in_use"], Fake.ranges), (MOBILE, D, []))
-        self.assertTrue(self.app.command()[2].endswith("gemma.sme"))
+        self.assertTrue(self.app.command().args[2].endswith("gemma.sme"))
 
     def test_download_does_not_switch(self):
         self.get(MOBILE)
@@ -2815,7 +2819,7 @@ class ModelsTest(EngineBase):
         self.assertEqual(Fake.ranges, [None, None])         # the model and its own helper
         self.assertEqual(self.converted_from(E4B), [BIG_STORED, BIG_HELPER])
         self.assertEqual(self.converted_from(D), [GGUF, HELPER])
-        self.assertEqual((len(self.app.layers()), len(self.app.resident()[1])), (42, 42))
+        self.assertEqual((len(self.app.look(self.app.active()).layers), len(self.app.resident()[1])), (42, 42))
         self.assertEqual(self.ask("hi")[0], 200)
         # E2B goes: nothing else needs its helper, so that goes too
         mine = sum(os.path.getsize(os.path.join(self.app.folder, n)) for n in (GGUF, "gemma.sme", HELPER))
@@ -2906,7 +2910,7 @@ class LingUnitTest(unittest.TestCase):
         m = catalog.MODELS[LING]
         self.assertEqual(catalog.files(LING), (("bartowski/Ling-3.0-tiny-GGUF", LING_GGUF, 4623917248, LING_GGUF),))
         self.assertEqual((m["prepared"], m["context"], m["chat_ram"], m["layers"], m["back"], m["licence"]),
-                         ("ling-3-tiny.sme", 131072, (142 * MB, 3600), 24, 0, "MIT"))
+                         ("ling-3-tiny.sme", 131072, (142 * MB, 3600, 2560), 24, 0, "MIT"))
         self.assertEqual(m["experts"], {"bytes": 1327104, "count": 2944, "least": 64})
         self.assertEqual(m["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
         for other in (D, MOBILE, E4B):
@@ -3010,10 +3014,10 @@ class LingTest(EngineBase):
             f.write(b"ling" * 100)
         self.app.tick()
         self.wait(lambda: not self.app.converters[LING].running)
-        self.wait(lambda: self.app.layers(LING) is not None)
+        self.wait(lambda: self.app.look(LING) is not None)
         self.app.use_model(LING)
         self.wait(lambda: os.path.exists(self.app.converters[LING].out + ".log")
-                  and self.app.engine.status()["state"] == "ready" and self.app.engine.args[2].endswith("ling-3-tiny.sme"))
+                  and self.app.engine.status()["state"] == "ready" and self.app.engine.program.args[2].endswith("ling-3-tiny.sme"))
 
     def more_files(self):
         return {LING: (("x/y", LING_GGUF, 400),)}
@@ -3043,10 +3047,10 @@ class LingTest(EngineBase):
             self.assertEqual(f.read(8), b"SMELNG1\0")
             f.seek(512)
             self.assertEqual(json.loads(f.read(100).rstrip(b"\0")), [LING_GGUF, "-"])
-        self.assertEqual(len(self.app.layers()), 24)
+        self.assertEqual(len(self.app.look(self.app.active()).layers), 24)
         self.assertEqual(self.started_with(), self.auto())
-        self.assertNotIn("-l", self.app.command())
-        self.assertNotIn("-m", self.app.command())      # a new amount does not start it again
+        self.assertNotIn("-l", self.app.command().args)
+        self.assertNotIn("-m", self.app.command().args)     # a new amount does not start it again
         entry = self.app.models_status()["all"][LING]
         self.assertEqual((entry["download"], entry["experts"], entry["ready"]), (400, True, True))
 
@@ -3185,7 +3189,7 @@ class LingTest(EngineBase):
         with open(out + ".use", "wb") as f:
             f.write(b"used")
         self.app.use_model(D)
-        self.wait(lambda: self.app.engine.args[2].endswith("gemma.sme"))
+        self.wait(lambda: self.app.engine.program.args[2].endswith("gemma.sme"))
         on_card = 400 + os.path.getsize(out) + 4
         self.assertEqual(self.app.model_bytes_on_card(LING), on_card)
         self.app.remove_model(LING)
@@ -3202,7 +3206,7 @@ class LingTest(EngineBase):
 
     def gone_to_gemma_and_back(self, free):
         self.app.use_model(D)
-        self.wait(lambda: self.app.engine.args[2].endswith("gemma.sme") and self.app.engine.pid())
+        self.wait(lambda: self.app.engine.program.args[2].endswith("gemma.sme") and self.app.engine.pid())
         starts = len([x for x in self.told() if "args" in x])
         self.free = free
         self.app.use_model(LING)

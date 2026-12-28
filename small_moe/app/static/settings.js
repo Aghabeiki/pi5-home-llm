@@ -66,7 +66,7 @@ function drawFields(d) {
 }
 
 function drawChoices(d) {
-  const m = d.models, info = m.all[m.in_use || m.start], now = d.settings.context;
+  const m = d.models, info = current(d), now = d.settings.context;
   // a length from before that the model does not offer stays until another one is chosen
   const lengths = info.contexts.some(([n]) => n === now) ? info.contexts
     : [...info.contexts, [now, 0]].sort((a, b) => a[0] - b[0]);
@@ -85,6 +85,9 @@ function drawApi(d) {
   setText($("api-url"), d.api_host ? "http://" + d.api_host + ":8080/v1" : "");
   setText($("api-model"), d.models.in_use || d.models.start);
 }
+
+// The model the settings are about: the one in use, or the one that will be.
+const current = (d) => d.models.all[d.models.in_use || d.models.start];
 
 // ---- cores ----
 
@@ -125,9 +128,9 @@ function drawScripts(w) {
 }
 
 function drawLists(d) {
-  const w = d.wordlists, model = d.models.all[d.models.in_use || d.models.start];
-  $("lists").hidden = model.experts;
-  $("lists-other").hidden = !model.experts;
+  const w = d.wordlists, takes = current(d).word_list;
+  $("lists").hidden = !takes;
+  $("lists-other").hidden = takes;
   onChange("scripts", [w.scripts, w.scanning], () => drawScripts(w));
   $("list-start").disabled = d.demo || w.building || !w.scripts.length;
   let note = w.building ? "Building…" : w.error;
@@ -182,6 +185,8 @@ export function drawSettings(d) {
   drawChoices(d);
   drawFields(d);
   drawApi(d);
+  $("cores").hidden = !current(d).knobs;
+  $("cores-other").hidden = current(d).knobs;
   onChange("cores", [d.cores, d.demo, d.engine.state], () => drawCores(d));
   drawLists(d);
   onChange("tests", [d.tests, d.demo], () => drawTests(d));

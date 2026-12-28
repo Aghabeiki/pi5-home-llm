@@ -1,8 +1,9 @@
 # Pi 5 Home LLM
 
 An early version. It runs a language model (Gemma 4 E2B or E4B, or Ling 3.0 Tiny) with
-its own small engine. **On one Raspberry Pi 5 (8 GB), version 0.4.0 wrote 18 to 20 words
-(tokens) a second with E2B in short chats.** How good its answers are is only tested a little.
+its own small engine; one more model runs with Google's engine, to compare. **On one
+Raspberry Pi 5 (8 GB), version 0.4.0 wrote 18 to 20 words (tokens) a second with E2B in short
+chats.** How good its answers are is only tested a little.
 
 ## First start
 
@@ -58,8 +59,16 @@ faster (20 against 13 words a second, without guesses), but its answers are weak
 in a small test it translated "Thursday" with the wrong weekday, where the 4-bit
 version was right. Its speed on the Pi is not measured yet.
 
-All models use the same engine. Each Gemma model uses a small helper model that guesses words,
-counted in the sizes above: the two E2B models share one
+**Gemma 4 E2B Mobile (Google engine)**, setting `model`: `gemma-4-e2b-google`, is Google's
+Mobile model ([model page](https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm), Apache 2.0 licence) run by
+Google's own engine, LiteRT-LM, instead of the app's engine. It is optional: take it to compare
+the two on your Pi. It downloads 2.5 GB, and the prepared cache adds about 0.8 GB. It needs more
+memory than the Mobile version above, more the longer the chat, and in our tests on a PC it was
+slower in long chats. Its speed is not measured on a Raspberry Pi yet. See
+[What Google's engine does not have](#what-googles-engine-does-not-have).
+
+All other models use the app's own engine. Each Gemma model in the table uses a small helper model
+that guesses words, counted in the sizes above: the two E2B models share one
 ([source](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF)), E4B has its own
 ([source](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF)).
 
@@ -101,9 +110,9 @@ whole list. Only the buttons that apply are there:
 The option `model` on the configuration page sets the start model. It never downloads
 anything.
 
-Core settings work with every model, word lists with the Gemma models. The kept tool list is
-one per model, so switching back and forth does not read it again. The request list, the log
-and the cost note which model answered; speeds and the price per word of a model use only its
+With the app's own engine, core settings work with every model and word lists with the Gemma
+models. The kept tool list is one per model, so switching back and forth does not read it
+again. The request list, the log and the cost note which model answered; speeds and the price per word of a model use only its
 own answers.
 
 ## Chat
@@ -205,6 +214,9 @@ exclusive limits are not checked. With `required`, one function or `json_schema`
 schema outside this is refused with an error. A text in a forced tool call cannot hold
 the model's own marks (like `</arg_value>`).
 
+With Google's engine there are no forms: see
+[What Google's engine does not have](#what-googles-engine-does-not-have).
+
 A form makes the answer fit the schema. It does not make it right: if the model
 wants a value that is not allowed, it has to pick another one.
 
@@ -218,8 +230,8 @@ program should answer with the error, so that the model can go on. A call that
 cannot be read stays in the answer as text. Without `temperature` a request gets
 1.0, the value of the model's maker.
 
-**The tool list is kept.** After a request with tools, the app saves what the model
-read of the system text and the tools to one file (about 42 MB for Home
+**The tool list is kept** (not with Google's engine). After a request with tools, the app
+saves what the model read of the system text and the tools to one file (about 42 MB for Home
 Assistant's list), and loads it instead of reading it all again. There is one such file per model. It is written at
 most once in 30 minutes, holds no chat, is left out of backups and is deleted with
 its model. The option **Keep the tool list** (`keep_tool_list`) turns it off.
@@ -236,6 +248,22 @@ it over Home Assistant's internal network even when no port is set.
 Requests must have `Content-Type: application/json`. Only text messages; no images
 or sound. Special words of the model written inside a message (such as
 `<turn|>`) work as special words.
+
+### What Google's engine does not have
+
+With **Gemma 4 E2B Mobile (Google engine)**:
+
+- `tool_choice` `required` or one function, and `json_schema`, are refused with error 400:
+  its answers cannot be held to a form. `auto` and `none` work as with the other models.
+- no core settings and no **Find the fastest**: it uses up to 4 cores.
+- no word lists.
+- no kept tool list: after a start of the app the tools are read again.
+- no helper that guesses words.
+- chats of at most 32768 words.
+
+Tools, thinking, stop texts and the two chats in memory work as with the other models. The
+length of chat it has ready grows with the chat, up to **Longest chat**. When it grows, what was
+read before is read again, so that one answer waits longer.
 
 ## Use it with Home Assistant Assist
 
@@ -269,7 +297,7 @@ Every change on the **Settings** page is saved at once.
 | Memory for the model (MB) | 0 (automatic) | Only for Ling 3.0 Tiny: memory for its parts, up to 7000. More = faster, less = more room for other apps. It is lowered when memory gets short. |
 | Cores for reading | Auto | 1 to 4, or Auto (all). Fewer leaves cores to Home Assistant. |
 | Cores for writing | Auto | 1 to 4, or Auto: the engine chooses by measuring. More is not always faster. |
-| Longest chat | 8192 words | The context window: question, chat so far and answer together. A list from 2048 up to what the model can take (131072). See below. |
+| Longest chat | 8192 words | The context window: question, chat so far and answer together. A list from 2048 up to what the model can take (131072; 32768 with Google's engine). See below. |
 | Debug log | off | Numbers about speed and memory on the log page, for 24 hours. |
 | Price of 1 kWh | 0 | For the cost, 0 to 5. 0 = not filled in. |
 | Extra power while the model works | 5 W | For the cost, 0 to 50: what the Pi draws more while the model works. |
@@ -325,8 +353,8 @@ words. Programs usually show these numbers as dollars; nothing is converted.
 
 ## Cores
 
-The number of cores for reading and for writing acts at once, without starting the
-engine again. **Find the fastest** (Settings, **Start**) reads and writes a short text
+With the app's own engine, the number of cores for reading and for writing acts at once,
+without starting the engine again. **Find the fastest** (Settings, **Start**) reads and writes a short text
 with 1 to 4 cores (writing also with Auto), twice each, and shows words a second.
 It takes up to about 3 minutes, loading the model included, does not start while an
 answer runs, and a question stops it. Nothing changes until you press the button under
@@ -348,8 +376,8 @@ write. It is **not needed for speed**: the engine picks the likely words with a
 small sketch first. It stays as an option, and its effect on the answers is not
 checked, so "All words" is the default.
 
-Word lists are for the Gemma models. To build one, tick the writing systems you want under
-Settings, **Word list**, **Build a list**, and press **Build and use**. The page
+Word lists are for the Gemma models with the app's own engine. To build one, tick the
+writing systems you want under Settings, **Word list**, **Build a list**, and press **Build and use**. The page
 offers those found in the model's own words, with the number of words of each
 (the app reads the table once, in the background). Digits, signs, emoji, plain
 A–Z, special and byte words always stay. You can add your own words, or put a

@@ -37,7 +37,7 @@ function drawFrame(d) {
   setText($("offline"), store.offline);
   if (store.offline) tellState("bad", "No connection");
   if (!d) return;
-  const m = d.models, name = m.in_use && short(m.all[m.in_use].name);
+  const m = d.models, name = m.in_use && short(m.all[m.in_use]);
   if (!store.offline) {
     const [colour, words] = STATES[d.engine.state] || ["", d.engine.state];
     const waiting = d.engine.waiting ? ", " + d.engine.waiting + " waiting" : "";

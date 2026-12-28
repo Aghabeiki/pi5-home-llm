@@ -188,6 +188,15 @@ def experts_warning(name, base, space, limit):
     return ""
 
 
+def resident(path, ranges=()):
+    """(bytes of the file that are in RAM, share of each (offset, length) of it)."""
+    pages = Pages(path)
+    try:
+        return pages.resident(), [round(min(1.0, pages.resident(off, n) / n), 2) for off, n in ranges]
+    finally:
+        pages.close()
+
+
 class Pages:
     """A file mapped read-only, only to ask mincore about it."""
 

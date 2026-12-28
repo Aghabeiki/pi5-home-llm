@@ -2,6 +2,7 @@
 import catalog
 import chat
 import chat_ling
+import engines
 import tools
 
 MAX_TOKENS = 1024
@@ -80,7 +81,7 @@ def check(body, name, settings, context):
     settings: Settings.get(). context: the longest chat. beginning: system text and tools if
     there are tools, else None. think: for the log. BadChat or BadTools if it cannot be taken.
     """
-    model_spec = catalog.MODELS[name]
+    model_spec, runtime = catalog.MODELS[name], engines.of(name)
     talk = TALK[model_spec["talk"]]       # kept until the answer is finished
     tool_list = tools.check(body.get("tools"))
     choice = body.get("tool_choice") or "auto"
@@ -126,11 +127,16 @@ def check(body, name, settings, context):
     if seed is not None:
         fields["seed"] = seed
     if "sme_try" in body:
+        if not runtime.knobs:
+            raise chat.BadChat("This model's engine does not take sme_try.")
         fields["try"] = engine_try(body["sme_try"])
     allowed = [t for t in tool_list if only in (None, t["function"]["name"])]
+    # with "auto" the model writes freely; anything else holds it to a form
+    if (form["type"] == "json_schema" or allowed and choice != "auto") and not runtime.forms:
+        raise chat.BadChat("This model's engine cannot be held to a form (tool_choice, json_schema).")
     if form["type"] == "json_schema":
         fields["choices"] = talk.tools.choices_json(schema)
-    elif allowed and choice != "auto":      # with "auto" the model writes freely
+    elif allowed and choice != "auto":
         fields["choices"] = talk.tools.choices_calls(allowed)
     if thinking and "choices" in fields:
         # A form leaves no room for thoughts. The start stays as with thinking, so

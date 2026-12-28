@@ -83,7 +83,7 @@ function drawRequests(d) {
     (every ? list : list.slice(0, FEW)).map((r) => {
       const id = r.model || m.default;
       const [think, who] = (r.think || "").split(", ");
-      return [[m.all[id] ? short(m.all[id].name) : id, clock(r.t) + " · " + (r.from === "chat" ? "chat" : "program")
+      return [[m.all[id] ? short(m.all[id]) : id, clock(r.t) + " · " + (r.from === "chat" ? "chat" : "program")
         + (think ? " · thinking " + think + " (" + who + ")" : "")],
         count(r.cached), [count(r.read), speedOf(r.read, r.read_s)],
         [count(r.written), [r.thought ? count(r.thought) + " thought" : "", speedOf(r.written, r.write_s)].filter(Boolean).join(", ")], lasting(r.read_s + r.write_s)];

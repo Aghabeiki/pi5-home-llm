@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0
+
+- A second engine to compare: **Gemma 4 E2B Mobile (Google engine)**, Google's Mobile model run
+  by Google's LiteRT-LM (Apache 2.0). It is optional, and the other models work as before. It
+  needs more memory than the app's own engine and was slower in long chats on a PC; its speed is
+  not measured on a Raspberry Pi yet. It has no forced answer forms (`required`,
+  `json_schema`), core settings, word lists or kept tool list.
+- The app is built on Debian now instead of Alpine, because Google's engine needs it. While the
+  app is built, the engine's package is fetched from PyPI. The next update takes longer to build.
+
 ## 0.8.1
 
 - The app no longer writes "Done." when the model answers nothing, and the setting for it is gone.

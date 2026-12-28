@@ -15,6 +15,11 @@ With "debug" on, debug lines come before the done line, one of them too long and
 one with words in it. FAKE_CONVERT_FAIL=1 makes convert fail,
 FAKE_CRASH=<file name> makes run end at once for that prepared file.
 
+With "google" before the other arguments it stands in for google_run.py:
+"prepare MODEL FOLDER" writes a cache file and ready.json (FAKE_GOOGLE_VERSION:
+of another package), "run MODEL FOLDER -c MOST" needs that note, refuses "try"
+and cannot save or load. It writes what it was told into <folder>.log.
+
 The model with experts (a GGUF named "Ling..." and the helper "-"): convert
 writes its header (engine/moe.h); run with "-m <MB>" takes {"cmd":"room"} at any
 time, and its done lines say how many experts are in RAM. Like the real engine it
@@ -67,7 +72,20 @@ def convert(gguf, helper, out):
         f.truncate(16384 * (layers + 1))
 
 
-def run(path, options):
+def prepare_google(source, folder):
+    if os.environ.get("FAKE_CONVERT_FAIL"):
+        sys.exit("prepare: no luck")
+    st = os.stat(source)
+    os.makedirs(folder, exist_ok=True)
+    name = "%s_%d_%d.xnnpack_cache" % (os.path.basename(source), st.st_mtime_ns, st.st_size)
+    with open(os.path.join(folder, name), "wb") as f:
+        f.write(b"c" * 5000)
+    with open(os.path.join(folder, "ready.json"), "w") as f:
+        json.dump({"version": os.environ.get("FAKE_GOOGLE_VERSION", "0.21.0"), "size": st.st_size,
+                   "mtime_ns": st.st_mtime_ns}, f)
+
+
+def run(path, options, google=False):
     room = [0]          # MB for experts
     loading = []        # the timer of a load in the background
     out = threading.Lock()
@@ -136,6 +154,9 @@ def run(path, options):
         if item.get("cmd") == "stop":       # never answered
             continue
         if "cmd" in item:
+            if google and item["cmd"] in ("save", "load", "list", "room"):
+                say(id=item.get("id"), cmd=item["cmd"], ok=False)
+                continue
             ok = True
             ram = {}
             if item["cmd"] == "room":
@@ -165,6 +186,9 @@ def run(path, options):
             say(id=item.get("id"), cmd=item["cmd"], ok=ok, **ram)
             continue
         text, number = item["text"], item["id"]
+        if google and "try" in item:
+            say(id=number, error="try is not known here")
+            continue
         if set(item.get("try", {})) - KNOBS:
             say(id=number, error="try knows " + ", ".join(sorted(KNOBS)))
             continue
@@ -276,7 +300,15 @@ def run(path, options):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "convert":
+    if sys.argv[1] == "google":
+        mode, source, folder = sys.argv[2:5]
+        if mode == "prepare":
+            prepare_google(source, folder)
+        elif os.path.isfile(os.path.join(folder, "ready.json")) and os.path.isfile(source):
+            run(folder, sys.argv[5:], google=True)
+        else:
+            sys.exit(4)
+    elif sys.argv[1] == "convert":
         convert(*sys.argv[2:5])
     else:
         run(sys.argv[2], sys.argv[3:])

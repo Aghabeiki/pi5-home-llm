@@ -1,6 +1,5 @@
 """Everything the dashboard shows: Pi, memory, settings, history, tests, demo data."""
 import collections
-import hashlib
 import json
 import os
 import platform
@@ -17,16 +16,16 @@ import cost
 import debuglog
 import download
 import engine
+import engines
 import keeper
 import memory
-import model
 import request
 import sdtest
 import settings
 import wordlists
 from demo import Demo
 
-VERSION = "0.8.1"
+VERSION = "0.9.0"
 HISTORY_STEP, HISTORY_LEN = 30, 120
 TICK = 2                        # seconds between two looks at memory
 # a change of model is undone when the engine then cannot start this often in a row
@@ -184,20 +183,20 @@ def rss_anon(pid):
 
 
 class Converter:
-    """Runs `sme convert` once, after the download. One per model."""
+    """Prepares a model once, after the download. One per model."""
 
-    def __init__(self, sme, folder, name=catalog.DEFAULT):
-        self.sme, self.folder, self.name = sme, folder, name
+    def __init__(self, runtime, name):
+        self.runtime, self.name = runtime, name
         self.lock = threading.Lock()
         self.running, self.error = False, ""
 
     @property
     def source(self):
-        return os.path.join(self.folder, catalog.MODELS[self.name]["stored"])
+        return self.runtime.source(self.name)
 
     @property
     def out(self):
-        return os.path.join(self.folder, catalog.MODELS[self.name]["prepared"])
+        return self.runtime.prepared(self.name)
 
     def start(self):
         with self.lock:
@@ -210,16 +209,13 @@ class Converter:
     def _run(self):
         tail = collections.deque(maxlen=3)
         try:
-            for name in (self.out, self.out + ".part"):
-                if os.path.exists(name):
-                    os.remove(name)
+            engines.remove(self.out)
+            engines.remove(self.out + ".part")
             need = catalog.MODELS[self.name]["prepared_size"] + 10 ** 8
-            if shutil.disk_usage(self.folder).free < need:
+            if shutil.disk_usage(self.runtime.folder).free < need:
                 self.error = "Not enough free space to prepare the model: %.1f GB needed." % (need / 1e9)
                 return
-            helper = catalog.MODELS[self.name]["helper"]
-            helper = os.path.join(self.folder, helper[1]) if helper else "-"
-            p = subprocess.Popen([self.sme, "convert", self.source, helper, self.out],
+            p = subprocess.Popen(self.runtime.prepare(self.name),
                                  stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
                                  errors="replace")
             for line in p.stderr:
@@ -227,12 +223,11 @@ class Converter:
                 print(line, end="", flush=True)
             code = p.wait()
             p.stderr.close()
-            if not code and model.inspect(self.out, os.path.getsize(self.source)) is None:
+            if not code and self.runtime.look(self.name) is None:
                 self.error = "The prepared file does not fit this version of the app."
-            elif code or not os.path.isfile(self.out):
+            elif code:
                 self.error = "Preparing the model failed (code %d). %s" % (code, " ".join(tail))
-                if os.path.exists(self.out + ".part"):
-                    os.remove(self.out + ".part")
+                engines.remove(self.out + ".part")
         except OSError as e:
             self.error = "Preparing the model failed: %s" % (e.strerror or e)
         finally:
@@ -245,8 +240,10 @@ class UnknownModel(ValueError):
 
 class App:
     def __init__(self, data_dir, demo=False, pibench="/usr/local/bin/pibench",
-                 sme="/usr/local/bin/sme", files=None, pauses=engine.PAUSES, host=download.HOST):
-        """files: {model: files to download} in place of the catalog's, for tests."""
+                 sme="/usr/local/bin/sme", files=None, pauses=engine.PAUSES, host=download.HOST,
+                 google=engines.GOOGLE_RUN):
+        """google: the argument list of google_run.py.
+        files: {model: files to download} in place of the catalog's, for tests."""
         os.makedirs(data_dir, exist_ok=True)
         self.settings = settings.Settings(data_dir)
         self.settings.take_over()
@@ -257,7 +254,8 @@ class App:
             self.downloaders[name] = download.Downloader(
                 folder, host=host, files=(files or {}).get(name) or catalog.files(name),
                 spare=catalog.spare(name))
-        self.converters = {name: Converter(sme, folder, name) for name in catalog.MODELS}
+        self.runtimes = {"own": engines.Own(folder, sme), "google": engines.Google(folder, google)}
+        self.converters = {name: Converter(self.runtime(name), name) for name in catalog.MODELS}
         # The model in use. The file also has the one before it, while a change is on trial.
         self.used_file = os.path.join(data_dir, "used-model.json")
         used = settings.load_json(self.used_file)
@@ -271,15 +269,13 @@ class App:
         self._lent = None               # runs for one waiting request, without being "in use"
         self._going = None              # is being deleted
         self._awaited = None            # the start model: another one answers while it is prepared
-        self._layers = {}               # model: (file stamp, layers)
         self.tests = Tests(data_dir, self.source_in_use, pibench)
         self.wordlists = wordlists.Wordlists(os.path.join(data_dir, "wordlists"), self.gguf,
                                              self._list_built, self.vocabulary)
-        self.sme = sme
-        self._engine_hash = (None, "")
         self.memory_state = "working"
         keeper.take_over(data_dir, catalog.MODELS)
-        self.keepers = {name: self._keeper(data_dir, name) for name in catalog.MODELS}
+        self.keepers = {name: self._keeper(data_dir, name) for name in catalog.MODELS
+                        if self.runtime(name).saves}
         self.room = memory.ExpertRoom()         # the memory for experts
         self.debug = debuglog.Debug(data_dir, lambda: self.settings.get()["debug_log"], self.debug_start)
         self.system = debuglog.System()
@@ -299,6 +295,10 @@ class App:
         self._preloaded = None          # the engine's start time for which the model was asked for
         self.lock = threading.Lock()
 
+    def runtime(self, name):
+        """The engine of a model."""
+        return self.runtimes[catalog.MODELS[name]["engine"]]
+
     def _keeper(self, data_dir, name):
         """A model has its own saved beginning: it is still there after a switch and back."""
         spec = catalog.MODELS[name]
@@ -316,7 +316,7 @@ class App:
         return self.settings.get()["model"]
 
     def ready(self, name):
-        return name != self._going and self.layers(name) is not None
+        return name != self._going and self.look(name) is not None
 
     def ready_models(self):
         return [n for n in catalog.MODELS if self.ready(n)]
@@ -417,8 +417,8 @@ class App:
 
     @property
     def keeper(self):
-        """The saved beginning of the model that runs."""
-        return self.keepers[self.running_model()]
+        """The saved beginning of the model that runs, or None if its engine saves none."""
+        return self.keepers.get(self.running_model())
 
     @property
     def converter(self):
@@ -427,12 +427,8 @@ class App:
 
     def running_model(self):
         """The model of the engine program that runs now."""
-        args = self.engine.args
-        if args and self.engine.pid():
-            for name in catalog.MODELS:
-                if args[2] == self.converters[name].out:
-                    return name
-        return self.active()
+        program = self.engine.program
+        return program.model if program and self.engine.pid() else self.active()
 
     def _test_talk(self):
         name = self.active()
@@ -446,7 +442,7 @@ class App:
     def gguf(self):
         """A GGUF with the words of the Gemma models (all have the same), or None.
         Word lists are made for them only."""
-        gemma = [n for n, m in catalog.MODELS.items() if m["talk"] == "chat"]
+        gemma = [n for n in catalog.MODELS if self.runtime(n).takes_words(n)]
         for name in gemma:
             if catalog.MODELS[name]["stored"].endswith(".gguf") and self.downloaders[name].complete():
                 return self.converters[name].source
@@ -467,22 +463,11 @@ class App:
         helper = self._any_helper()
         return os.path.getsize(helper) if helper else 0
 
-    def layers(self, name=None):
-        """(offset, length) per layer of a converted file (without name: of the
-        model in use), or None if it is not usable."""
-        name = name or self.active()
-        downloader, converter = self.downloaders[name], self.converters[name]
-        if converter.running or not downloader.complete():
+    def look(self, name):
+        """The engines.Look at a prepared model, or None if it is not usable."""
+        if self.converters[name].running or not self.downloaders[name].complete():
             return None
-        try:
-            st = os.stat(converter.out)
-            stamp = (st.st_mtime_ns, st.st_size, os.path.getsize(converter.source))
-        except OSError:
-            return None
-        info = self._layers.get(name)
-        if not info or info[0] != stamp:
-            info = self._layers[name] = (stamp, model.inspect(converter.out, stamp[2]))
-        return info[1]
+        return self.runtime(name).look(name)
 
     # ---- what the page's buttons do, each for one model ----
 
@@ -529,20 +514,20 @@ class App:
 
     @staticmethod
     def _bytes_of(paths):
-        """Bytes of these files and of their unfinished ".part" files."""
+        """Bytes of these files or folders and of their unfinished ".part" files."""
         total = 0
         for path in paths:
             for path in (path, path + ".part"):
                 try:
-                    total += os.path.getsize(path)
+                    total += engines.size(path)
                 except OSError:
                     pass
         return total
 
     def _own_bytes(self, name):
         """Bytes of the files only this model has: not its helper."""
-        converter = self.converters[name]     # ".use": the engine's note of the experts used
-        return self._bytes_of((converter.source, converter.out, converter.out + ".use"))
+        converter = self.converters[name]
+        return self._bytes_of((converter.source, converter.out) + converter.runtime.extra(name))
 
     def helpers_in_use(self, but):
         """Helper files that a model other than `but` needs: one that is on the
@@ -574,13 +559,12 @@ class App:
             self._stop_engine_of(name)
             if not self.downloaders[name].delete(keep=self.helpers_in_use(name)):
                 return False
-            for path in (converter.out, converter.out + ".part", converter.out + ".use",
-                         converter.out + ".use.part"):
-                if os.path.exists(path):
-                    os.remove(path)
-            self.keepers[name].delete()
+            for path in (converter.out,) + converter.runtime.extra(name):
+                engines.remove(path)
+                engines.remove(path + ".part")
+            if name in self.keepers:
+                self.keepers[name].delete()
             converter.error = ""
-            self._layers.pop(name, None)
             with self.model_lock:
                 if self._previous == name:
                     self._previous = None
@@ -600,10 +584,10 @@ class App:
                 self._take(name, by, why)
 
     def _stop_engine_of(self, name):
-        """Wait until the engine program has let go of the model's file."""
+        """Wait until the engine program has let go of the model's files."""
         self.in_use()
-        path, end = self.converters[name].out, time.monotonic() + GONE
-        while self.engine.drop(path, "The model was deleted."):
+        end = time.monotonic() + GONE
+        while self.engine.drop(name, "The model was deleted."):
             if time.monotonic() > end:
                 raise ValueError("The engine is still busy with this model. Try again in a moment.")
             time.sleep(0.05)
@@ -618,11 +602,13 @@ class App:
         ready = self.ready_models()
         for name, m in catalog.MODELS.items():
             downloader, converter = self.downloaders[name], self.converters[name]
+            runtime = converter.runtime
             now = downloader.status()["download"]
             context = self.context_of(name)
             others = [n for n in ready if n != name]
             out["all"][name] = {
-                "name": m["name"], "download": downloader.size, "card": downloader.size + m["prepared_size"],
+                "name": m["name"], "engine": runtime.label, "knobs": runtime.knobs,
+                "word_list": runtime.takes_words(name), "download": downloader.size, "card": downloader.size + m["prepared_size"],
                 "ram": m["ram"], "context": context, "contexts": catalog.contexts(name), "note": m["note"],
                 "link": m["link"], "licence": m["licence"], "thinks": s["think"][name],
                 "warnings": memory.memory_warnings(name, context, space, s["reserve_mb"] * 10 ** 6,
@@ -686,6 +672,9 @@ class App:
     # ---- model and engine ----
 
     def knobs(self):
+        """What goes with every request as "try", if the running engine takes it."""
+        if not self.runtime(self.running_model()).knobs:
+            return {}
         s = self.settings.get()
         return {"cap": s["write_cores"], "read_cap": s["read_cores"], "guess": -1,
                 "debug": int(self.debug.on())}
@@ -694,15 +683,16 @@ class App:
         return debuglog.Sampler(pid, self.system, self._model_bytes, lambda: self._resident[2])
 
     def _model_bytes(self):
-        """Bytes of the converted file that are in RAM now, or None."""
+        """Bytes of the model's mapped files that are in RAM now, or None."""
+        name = self.running_model()
         try:
-            pages = memory.Pages(self.converters[self.running_model()].out)
-            try:
-                return pages.resident()
-            finally:
-                pages.close()
+            return sum(memory.resident(path)[0] for path in self.runtime(name).mapped(name))
         except (OSError, ValueError):
             return None
+
+    def _mapped_size(self, name):
+        """Bytes of the files the model's engine maps. OSError if they are not there."""
+        return sum(os.path.getsize(path) for path in self.runtime(name).mapped(name))
 
     def debug_start(self):
         """The first line of the debug log: what the numbers were measured on."""
@@ -715,9 +705,8 @@ class App:
         def version(text):
             return [int(x) for x in re.findall(r"\d+", text)[:3]]
 
-        s = self.settings.get()
-        stamp = self._stamp(self.running_model())
-        out = {"app": version(VERSION), "model": self.running_model(), "kernel": version(platform.release()),
+        s, name = self.settings.get(), self.running_model()
+        out = {"app": version(VERSION), "model": name, "kernel": version(platform.release()),
                "page": os.sysconf("SC_PAGE_SIZE"), "cores": os.cpu_count(),
                # 1 performance, 2 ondemand, 3 powersave, 4 schedutil, 5 conservative
                "governor": code("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
@@ -726,11 +715,13 @@ class App:
                "ram_mb": meminfo()[0] // 10 ** 6,
                "settings": dict({k: v for k, v in s.items() if type(v) in (int, bool)}, think=s["think"]),
                "own_word_list": s["word_list"] != wordlists.ALL}
-        if stamp:       # model file size, and the engine program as a number
-            out["model_mb"], out["engine"] = stamp[0] // 10 ** 6, int(stamp[2][:8], 16)
+        if self._stamp(name):       # size of the model's files, and the engine as a number
+            out["model_mb"], out["engine"] = self._mapped_size(name) // 10 ** 6, self.runtime(name).code()
         return out
 
     def start_cores(self):
+        if not self.runtime(self.active()).knobs:
+            raise ValueError("The engine of the model in use has no core settings to try.")
         if self.tests.status()["running"]:
             raise ValueError("“Test my Pi” is running. Try again when it is done.")
         if self.memory_state == "danger":
@@ -752,26 +743,19 @@ class App:
     def _stamp(self, name):
         """What a saved tool list depends on: the model, its file and the engine."""
         try:
-            model_file, program = os.stat(self.converters[name].out), os.stat(self.sme)
-            seen = (program.st_mtime_ns, program.st_size)
-            if self._engine_hash[0] != seen:
-                with open(self.sme, "rb") as f:
-                    self._engine_hash = (seen, hashlib.sha256(f.read()).hexdigest())
+            model_file = os.stat(self.converters[name].out)
         except OSError:
             return None
-        return [model_file.st_size, model_file.st_mtime_ns, self._engine_hash[1], name]
+        version = self.runtime(name).version()
+        return None if version is None else [model_file.st_size, model_file.st_mtime_ns, version, name]
 
     def command(self):
         lent = self._lent
         name = lent if lent and self.ready(lent) else self.active()
         if self.demo or not self.ready(name):
             return None
-        s = self.settings.get()
-        args = [self.sme, "run", self.converters[name].out, "-t", "0", "-c", str(self.context_of(name))]
-        words = self.wordlists.path(s["word_list"])
-        if words and catalog.MODELS[name]["talk"] == "chat":    # a list of Gemma's words
-            args += ["-l", words]
-        return args
+        words = self.wordlists.path(self.settings.get()["word_list"])
+        return self.runtime(name).program(name, self.context_of(name), words)
 
     def _may_start(self):
         return self.memory_state != "danger"
@@ -885,26 +869,25 @@ class App:
     # ---- memory ----
 
     def resident(self):
-        """(bytes of the converted file in RAM, share per layer), looked at most every 10 s."""
+        """(bytes of the model in RAM, share per layer or None), looked at most every 10 s."""
         name = self.running_model()
-        layers = self.layers(name)
-        now_stamp = self._layers[name][0] if layers else None
+        runtime, look = self.runtime(name), self.look(name)
+        stamp_now = (name, look.stamp if look else None)
+        layers = look.layers if look else None
         with self.lock:
             when, stamp, total, shares = self._resident
-            if stamp == (name, now_stamp) and (shares is None) == (layers is None) and time.monotonic() - when < 10:
+            if stamp == stamp_now and (shares is None) == (layers is None) and time.monotonic() - when < 10:
                 return total, shares
             total, shares = 0, None
-            if layers:
+            if look:
                 try:
-                    pages = memory.Pages(self.converters[name].out)
-                    try:
-                        total = pages.resident()
-                        shares = [round(min(1.0, pages.resident(off, n) / n), 2) for off, n in layers]
-                    finally:
-                        pages.close()
+                    first, *rest = runtime.mapped(name)
+                    total, shares = memory.resident(first, layers or ())
+                    total = runtime.in_ram(name, total + sum(memory.resident(path)[0] for path in rest))
+                    shares = shares or None
                 except OSError:
                     pass
-            self._resident = (time.monotonic(), (name, now_stamp), total, shares)
+            self._resident = (time.monotonic(), stamp_now, total, shares)
             return total, shares
 
     def memory_now(self):
@@ -928,7 +911,7 @@ class App:
         s = self.settings.get()
         pid = self.engine.pid()
         try:
-            size = os.path.getsize(self.converters[name].out)
+            size = self._mapped_size(name)
         except OSError:
             size = catalog.MODELS[name]["ram"]
         return memory.experts_free(name, meminfo()[1] + (rss_anon(pid) if pid else 0), size,
@@ -938,10 +921,9 @@ class App:
         """MB for the experts that fit now, or `limit` MB if that is set."""
         return memory.experts_room(self._free_for_experts(name), limit, *memory.expert_limits(name))
 
-    def expert_room(self, args):
-        """MB for the experts of the engine started with args, or None without experts."""
-        name = next((n for n in catalog.MODELS if args[2] == self.converters[n].out), None)
-        if not name or not catalog.MODELS[name]["experts"]:
+    def expert_room(self, name):
+        """MB for the experts of the model, or None without experts."""
+        if not catalog.MODELS[name]["experts"]:
             return None
         s = self.settings.get()
         key = (name, s["context"], s["expert_mb"], s["reserve_mb"])
@@ -951,8 +933,8 @@ class App:
         return mb
 
     def _watch_experts(self):
-        args = self.engine.args
-        if not self.engine.pid() or not args or self.expert_room(args) is None:
+        program = self.engine.program
+        if not self.engine.pid() or not program or self.expert_room(program.model) is None:
             return
         name = self.running_model()
         available = meminfo()[1]
@@ -972,7 +954,7 @@ class App:
         if not any(c.running for c in self.converters.values()):
             for name in [self.start_model(), self.active()] + list(catalog.MODELS):
                 if (name != self._going and self.downloaders[name].complete()
-                        and not self.converters[name].error and self.layers(name) is None):
+                        and not self.converters[name].error and self.look(name) is None):
                     self.converters[name].start()
                     break
         self._watch_change()
@@ -982,8 +964,9 @@ class App:
         s = self.settings.get()
         path = self.wordlists.path(s["word_list"])
         stamp = (path, os.stat(path).st_mtime_ns) if path else None
+        program = self.engine.program
         if (self._list_stamp and stamp and stamp[0] == self._list_stamp[0] and stamp != self._list_stamp
-                and "-l" in (self.engine.args or ())):     # Ling has no use for a list
+                and program and path in program.args):     # not every model takes a list
             self.engine.restart()       # the list was changed on disk
         self._list_stamp = stamp
         self._watch_experts()           # first: experts are given back before anything else
@@ -1014,7 +997,7 @@ class App:
         if catalog.MODELS[name]["experts"]:
             return self._free_for_experts(name) >= memory.expert_limits(name)[0] * 10 ** 6
         try:
-            size = os.path.getsize(self.converters[name].out)
+            size = self.runtime(name).in_ram(name, self._mapped_size(name))
         except OSError:
             return False
         return m["room"] - max(0, size - m["model_resident"]) >= m["reserve"]
@@ -1056,11 +1039,12 @@ class App:
         with self.log_lock:
             money = cost.summary(base["settings"], self.log, self.total, name)
         base["experts"] = self.experts_status(self.running_model())
+        kept = self.keepers.get(name)
         base.update({"cost": money, "api_host": socket.gethostname(), "pi": pi_info(),
                      "memory": self.memory_now(), "engine": status, "models": models, "layers": self.resident()[1], "tests": self.tests.status(),
                      "cores": self.coretest.status(), "debug": self.debug.status(),
                      "history": list(self.history), "requests": list(self.log)[::-1],
-                     "toollist": self.keepers[name].status(),
+                     "toollist": kept.status() if kept else None,
                      "wordlists": self.wordlists.status()})
         return base
 

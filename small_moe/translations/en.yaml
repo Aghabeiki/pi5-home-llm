@@ -7,10 +7,10 @@ configuration:
     description: Below this much free room, the model's memory is given back between requests.
   read_cores:
     name: Cores for reading
-    description: 1 to 4, or 0 for automatic.
+    description: 1 to 4, or 0 for automatic. Not for Google's engine.
   write_cores:
     name: Cores for writing
-    description: 1 to 4, or 0 for automatic.
+    description: 1 to 4, or 0 for automatic. Not for Google's engine.
   expert_mb:
     name: Memory for the model (MB)
     description: Only for Ling 3.0 Tiny, which keeps the parts it uses most in memory. More = faster, less = more room for other apps. 0 = automatic. When memory gets short it is lowered anyway.
@@ -40,6 +40,6 @@ configuration:
     description: 1 to 3 letters or currency signs, without a dot or space; anything else is not used. Only shown, nothing is converted.
   model:
     name: Start model
-    description: Used after a start of the app. The page and a program's request can change the model in use. E2B is the best start; E2B Mobile is the smallest; E4B is a little better, but slower and larger; Ling 3.0 Tiny is good with tools without thinking and needs 3 GB of memory or more. A model that is not on the card is downloaded only after a click on the dashboard.
+    description: Used after a start of the app. The page and a program's request can change the model in use. E2B is the best start; E2B Mobile is the smallest; E4B is a little better, but slower and larger; Ling 3.0 Tiny is good with tools without thinking and needs 3 GB of memory or more; E2B Mobile with Google's engine is there to compare. A model that is not on the card is downloaded only after a click on the dashboard.
 network:
   8080/tcp: OpenAI-style chat API, no key (empty = not published)

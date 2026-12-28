@@ -4,6 +4,7 @@ import time
 import catalog
 import coretest
 import cost
+import engines
 import memory
 
 
@@ -69,12 +70,14 @@ def demo_models(settings, asked):
     out = {"start": Demo.READY, "in_use": Demo.IN_USE, "by": "program", "why": "", "at": asked,
            "default": catalog.DEFAULT, "free": 41 * 10 ** 9, "problem": "", "all": {}}
     for name, m in catalog.MODELS.items():
+        runtime = engines.of(name)
         size = m["size"] + (m["helper"][2] if m["helper"] else 0)
         here, coming = name in (Demo.IN_USE, Demo.READY), name == Demo.COMING
         have = size if here else size * 34 // 100 if coming else 0
         context = min(settings["context"], m["context"])
         out["all"][name] = {
-            "name": m["name"], "download": size, "card": size + m["prepared_size"], "ram": m["ram"],
+            "name": m["name"], "engine": runtime.label, "knobs": runtime.knobs,
+            "word_list": runtime.takes_words(name), "download": size, "card": size + m["prepared_size"], "ram": m["ram"],
             "context": context, "contexts": catalog.contexts(name), "note": m["note"],
             "link": m["link"], "licence": m["licence"], "thinks": settings["think"][name],
             "warnings": memory.memory_warnings(name, context, Demo.TOTAL, settings["reserve_mb"] * 10 ** 6,

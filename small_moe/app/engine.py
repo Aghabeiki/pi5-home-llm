@@ -1,4 +1,4 @@
-"""Runs `sme run` as a child process and talks to it in JSON lines.
+"""Runs an engine program (engines.py) as a child process and talks to it in JSON lines.
 
 One thread owns the process: it writes requests and commands, waits for the
 answers, and starts the program again after a crash, with growing pauses. A second
@@ -43,11 +43,11 @@ class Job:
 class Engine:
     def __init__(self, command, on_done=None, may_start=lambda: True, pauses=PAUSES, silence=SILENCE,
                  keeper=lambda: None, settle=SETTLE, knobs=dict, debug=None, sampler=None,
-                 room=lambda args: None, on_experts=lambda experts: None, choose=lambda job: True):
-        """command(): the argument list to run, or None when there is no model.
+                 room=lambda model: None, on_experts=lambda experts: None, choose=lambda job: True):
+        """command(): the engines.Program to run, or None when there is no model.
 
         keeper(): the keeper.Keeper of the running model, or None.
-        room(args): MB of memory for the experts of this engine's model, or None.
+        room(model): MB of memory for the experts of this model, or None.
         on_experts(numbers): what the engine says of its experts; None: it has none now.
         choose(job): before a request's turn, so that command() gives its model
         (None: no request); False if that model is gone.
@@ -71,7 +71,7 @@ class Engine:
         self.process = None
         self.current = None             # the job the engine is working on
         self.input = threading.Lock()   # one writer at a time
-        self.args = None
+        self.program = None             # the engines.Program that was started last
         self.busy = self.quiet = False
         self.reading = None             # [done, of] while the running request's text is read
         self.error = ""
@@ -161,11 +161,11 @@ class Engine:
             job.counted = False
             self.waiting -= 1
 
-    def drop(self, path, why):
-        """The model file at `path` goes away: end what runs on it. True while the
-        engine program still has it."""
-        args = self.args
-        if self.pid() is None or not args or args[2] != path:
+    def drop(self, model, why):
+        """The files of `model` go away: end what runs on it. True while the
+        engine program still has them."""
+        program = self.program
+        if self.pid() is None or not program or program.model != model:
             return False
         with self.input:
             job = self.current
@@ -191,9 +191,10 @@ class Engine:
 
     def _write_room(self):
         """With self.input held. True if something was written."""
-        if self.process is None or self.sent_room is None:
+        program = self.program          # None: it starts again
+        if self.process is None or program is None or self.sent_room is None:
             return False
-        mb = self.room(self.args)
+        mb = self.room(program.model)
         if mb is None or mb == self.sent_room:
             return False
         self._write({"cmd": "room", "mb": mb})
@@ -224,7 +225,7 @@ class Engine:
 
     def restart(self):
         """Start again before the next request, for a changed word list."""
-        self.args = None
+        self.program = None
 
     def pid(self):
         p = self.process
@@ -321,23 +322,24 @@ class Engine:
         print(self.error, flush=True)
 
     def _supervise(self):
-        args = self.command()
+        program = self.command()
         if self.process is not None:
-            if args != self.args:           # settings or model changed
+            if program != self.program:     # settings or model changed
                 self._end()
                 self.fails, self.next_start = 0, 0.0
             elif self.process.poll() is not None:
                 self._crashed()
-        if (self.process is None and args is not None and time.monotonic() >= self.next_start
+        if (self.process is None and program is not None and time.monotonic() >= self.next_start
                 and self.may_start()):
             self.started = time.monotonic()
-            self.args, self.quiet = args, False
+            self.program, self.quiet = program, False
             self.fresh = True
             try:
-                self.sent_room = self.room(args)
+                self.sent_room = self.room(program.model)
                 self.on_experts(None)
-                extra = [] if self.sent_room is None else ["-m", str(self.sent_room)]
-                p = subprocess.Popen(args + extra, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                flag = program.room_flag
+                extra = [] if self.sent_room is None or not flag else [flag, str(self.sent_room)]
+                p = subprocess.Popen(program.args + extra, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
                 self.lines = queue.Queue()
                 self.reader = threading.Thread(target=self._read, args=(p.stdout, self.lines), daemon=True)
                 self.reader.start()
@@ -504,6 +506,8 @@ class Engine:
         if self.process is None or self.waiting:
             return
         keeper = self.keeper        # of the model that runs; the same one to the end
+        if keeper is None:          # the program ended just now: another model is meant
+            return
         try:
             if self.fresh:
                 self.fresh = False      # it holds nothing: no need to ask

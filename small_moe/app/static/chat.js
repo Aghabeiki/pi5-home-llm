@@ -144,7 +144,7 @@ async function ask(text) {
   } else if (done) {
     const m = store.data.models;
     const info = m.all[done.model || m.in_use];
-    line.note = noteOf(done, info && short(info.name));
+    line.note = noteOf(done, info && short(info));
     if (!line.said) line.note = "The model wrote nothing. " + line.note;
   }
   if (line.problem.includes("too many words")) {
@@ -175,9 +175,9 @@ function drawWelcome(d) {
   const m = d.models, all = Object.values(m.all), coming = all.find((x) => x.downloading || x.preparing);
   let title = "What can I help with?", text = "";
   if (m.in_use) {
-    text = short(m.all[m.in_use].name) + " answers, on this Pi. Nothing leaves your home.";
+    text = short(m.all[m.in_use]) + " answers, on this Pi. Nothing leaves your home.";
   } else if (coming) {
-    title = short(coming.name) + " is on its way";
+    title = short(coming) + " is on its way";
     text = coming.state === "verifying" ? "The download is being checked." : coming.preparing ? "It is being prepared for your Pi. This takes a few minutes."
       : Math.floor(100 * coming.have / coming.download) + " % downloaded. You can close this page.";
   } else {
@@ -194,7 +194,7 @@ export function drawChat(d) {
   const m = d.models;
   drawWelcome(d);
   drawButtons();
-  const ready = Object.entries(m.all).filter(([, x]) => x.ready).map(([id, x]) => [id, short(x.name)]);
+  const ready = Object.entries(m.all).filter(([, x]) => x.ready).map(([id, x]) => [id, short(x)]);
   if (!switching) setOptions(models, ready.length ? ready : [["", "No model yet"]], m.in_use || "");
   models.disabled = d.demo || !!running || ready.length < 2;
   think.checked = thinkHere === null ? !!m.in_use && m.all[m.in_use].thinks : thinkHere;

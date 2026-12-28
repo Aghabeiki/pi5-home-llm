@@ -214,27 +214,30 @@
     <div class="column">
       <div class="card">
         <h2>Processor cores</h2>
-        <div class="set">
-          <div><label for="s-read">For reading</label></div>
-          <select id="s-read" name="read_cores" data-cores></select>
+        <p id="cores-other" class="hint" hidden>The engine of the model in use has no core settings.</p>
+        <div id="cores">
+          <div class="set">
+            <div><label for="s-read">For reading</label></div>
+            <select id="s-read" name="read_cores" data-cores></select>
+          </div>
+          <div class="set">
+            <div><label for="s-write">For writing</label></div>
+            <select id="s-write" name="write_cores" data-cores></select>
+          </div>
+          <div class="set">
+            <div><b>Find the fastest</b>
+              <p class="hint">Tries 1 to 4 cores. Takes up to 3 minutes; a question stops it.</p></div>
+            <button id="cores-start" type="button">Start</button>
+          </div>
+          <p id="cores-now" class="hint" role="status"></p>
+          <p id="cores-problem" class="alert bad" hidden></p>
+          <div id="cores-result"></div>
+          <button id="cores-use" class="main" type="button" hidden></button>
         </div>
-        <div class="set">
-          <div><label for="s-write">For writing</label></div>
-          <select id="s-write" name="write_cores" data-cores></select>
-        </div>
-        <div class="set">
-          <div><b>Find the fastest</b>
-            <p class="hint">Tries 1 to 4 cores. Takes up to 3 minutes; a question stops it.</p></div>
-          <button id="cores-start" type="button">Start</button>
-        </div>
-        <p id="cores-now" class="hint" role="status"></p>
-        <p id="cores-problem" class="alert bad" hidden></p>
-        <div id="cores-result"></div>
-        <button id="cores-use" class="main" type="button" hidden></button>
       </div>
       <div class="card">
         <h2>Word list</h2>
-        <p id="lists-other" class="hint" hidden>Lists are for the Gemma models. The model in use has none.</p>
+        <p id="lists-other" class="hint" hidden>Lists are for the Gemma models on the app's own engine. The model in use takes none.</p>
         <div id="lists">
           <div class="set">
             <div><label for="s-list">Words the model may write</label>

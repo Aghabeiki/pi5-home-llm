@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.1
+
+- No binary files in the repository any more. The engine had three small number tables
+  (`basis*.bin`) that nobody could read or check. Now your Pi works them out itself while it
+  prepares a model: Gemma reads a short sample text (`engine/sample.txt`) once, for Ling its word
+  list is enough. Models that are prepared already stay as they are.
+- Gemma: twice as many words are looked at exactly before one is chosen, so fewer rare words are
+  missed. It costs well under 1 % of the speed.
+
 ## 0.7.0
 
 A version for quality: every part was reviewed and tested again.

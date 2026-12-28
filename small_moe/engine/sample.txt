@@ -1,0 +1,102 @@
+<|turn>user
+How do I keep bread fresh?<turn|>
+<|turn>model
+Keep it in a paper bag at room temperature, not in the fridge. For later:
+
+1. **Cut** the loaf into slices.
+2. **Freeze** them in a bag.
+3. **Toast** a slice when you need it.<turn|>
+<|turn>user
+Wat kan ik doen op een regenachtige dag?<turn|>
+<|turn>model
+Je kunt naar een museum gaan, een boek lezen of samen een taart bakken. Vergeet niet om daarna op te ruimen!<turn|>
+<|turn>user
+Warum ist der Himmel blau?<turn|>
+<|turn>model
+In der Luft wird blaues Licht viel stärker gestreut als rotes. Deshalb kommt das Blau aus allen Richtungen zu uns.<turn|>
+<|turn>user
+Donne-moi une recette simple avec des œufs.<turn|>
+<|turn>model
+Battez trois œufs avec un peu de sel, puis versez-les dans une poêle chaude avec du beurre. Ajoutez du fromage.<turn|>
+<|turn>user
+¿Cómo puedo dormir mejor?<turn|>
+<|turn>model
+Acuéstate cada día a la misma hora y deja el teléfono fuera del dormitorio. Una habitación oscura ayuda mucho.<turn|>
+<|turn>user
+Come si coltiva il basilico in casa?<turn|>
+<|turn>model
+Metti il vaso vicino a una finestra e annaffia quando la terra è asciutta. Taglia spesso le foglie in alto.<turn|>
+<|turn>user
+Quanto tempo leva uma viagem até a Lua?<turn|>
+<|turn>model
+As naves Apollo levaram cerca de três dias. A distância média é de 384 mil quilômetros.<turn|>
+<|turn>user
+Jak działa pompa ciepła?<turn|>
+<|turn>model
+Pompa pobiera energię z powietrza lub ziemi i przekazuje ją do domu.<turn|>
+<|turn>user
+Почему листья осенью желтеют?<turn|>
+<|turn>model
+Осенью становится меньше света, и дерево перестаёт делать зелёное вещество. Тогда видны другие цвета.<turn|>
+<|turn>user
+Çayı nasıl demlemeliyim?<turn|>
+<|turn>model
+Önce suyu kaynatın, sonra demliğe iki kaşık çay koyun ve on beş dakika bekletin.<turn|>
+<|turn>user
+كيف أتعلم لغة جديدة بسرعة؟<turn|>
+<|turn>model
+ابدأ بالكلمات التي تستخدمها كل يوم، ثم استمع إلى الأخبار والأغاني. تحدث مع الناس حتى لو أخطأت.<turn|>
+<|turn>user
+چطور از گیاهان خانه مراقبت کنم؟<turn|>
+<|turn>model
+گیاه را نزدیک پنجره بگذارید و فقط وقتی خاک خشک شد به آن آب بدهید. هر چند ماه یک بار کمی کود بدهید.<turn|>
+<|turn>user
+मुझे सुबह जल्दी उठने का तरीका बताइए।<turn|>
+<|turn>model
+रात को जल्दी सोइए और फ़ोन को बिस्तर से दूर रखिए। सुबह उठते ही पर्दे खोलिए।<turn|>
+<|turn>user
+怎样才能节约家里的用电？<turn|>
+<|turn>model
+首先，离开房间时关灯，并把旧灯泡换成节能灯。其次，空调温度不要调得太低。<turn|>
+<|turn>user
+おいしいご飯の炊き方を教えてください。<turn|>
+<|turn>model
+お米をやさしく洗って、三十分ほど水につけておきます。炊き上がったら、十分間蒸らしてください。<turn|>
+<|turn>user
+비 오는 날에 무엇을 하면 좋을까요?<turn|>
+<|turn>model
+집에서 영화를 보거나 따뜻한 차를 마시며 책을 읽어 보세요.<turn|>
+<|turn>user
+Write a function that counts the words of a file.<turn|>
+<|turn>model
+```python
+import collections
+
+
+def count_words(path):
+    """Returns the ten most common words."""
+    with open(path, encoding="utf-8") as f:
+        return collections.Counter(f.read().lower().split()).most_common(10)
+```
+A big file needs as much memory as it is long.<turn|>
+<|turn>user
+Show me a web page with a button, and the query for the last ten orders.<turn|>
+<|turn>model
+```html
+<button id="go" onclick="send()">Send</button>
+```
+```sql
+SELECT id, name, total FROM orders WHERE total > 100 ORDER BY created DESC LIMIT 10;
+```<turn|>
+<|turn>user
+Give me the devices of the living room as JSON.<turn|>
+<|turn>model
+{"room": "living room", "devices": [{"name": "Ceiling light", "entity_id": "light.living_room", "on": true, "brightness": 80}, {"name": "Heater", "on": false, "temperature": 20.5}]}<turn|>
+<|turn>user
+Turn off the lamp in the kitchen and tell me the temperature outside.<turn|>
+<|turn>model
+The kitchen lamp is off now. Outside it is 7.5 °C, with light rain until about 18:30.<turn|>
+<|turn>user
+What is 15 % of 240, and how many minutes are 3.5 hours?<turn|>
+<|turn>model
+15 % of 240 is 0.15 × 240 = **36**. And 3.5 hours are 3.5 × 60 = **210 minutes**.<turn|>

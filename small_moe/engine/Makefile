@@ -5,7 +5,6 @@
 OUT ?= .
 SRC = convert.c convert_phone.c model.c engine.c tokenizer.c pool.c moe.c moe_store.c moe_list.c convert_moe.c
 HDR = $(wildcard *.h)
-BASIS = $(wildcard basis*.bin)          # built into the converters
 
 CFLAGS = -std=c11 -O3 -Wall -Wextra -D_GNU_SOURCE=
 LDLIBS = -lm -pthread
@@ -38,7 +37,7 @@ endif
 
 $(OUT):
 	mkdir -p $@
-$(OUT)/sme: $(SRC) $(KERNELS) $(HDR) $(BASIS) Makefile | $(OUT)
+$(OUT)/sme: $(SRC) $(KERNELS) $(HDR) sample.txt Makefile | $(OUT)
 	$(CC) $(CFLAGS) $(ARCH) $(SMELINK) -o $@ $(SRC) $(KERNELS) $(LDLIBS)
 $(OUT)/pibench: $(OUT)/pibench.o $(OUT)/kernels_arm.o
 	$(LD) $(LINK) -o $@ $^

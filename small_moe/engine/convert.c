@@ -14,22 +14,17 @@
 #include "convert.h"
 #include "moe.h"
 #include "kernels.h"
+#include "pool.h"
 
-// The 32 main directions of the final states, 32 x width f16: basis.bin for
-// E2B (width 1536), basis_e4b.bin for E4B (2560). They are put into the
+// A short chat in many languages, with code and numbers. It is put into the
 // program, so that "sme convert" needs no other file.
 __asm__(".pushsection .rodata\n"
-        ".balign 16\n"
-        ".global sme_basis\n"
-        "sme_basis:\n"
-        ".incbin \"basis.bin\"\n"
-        ".global sme_basis_e4b\n"
-        "sme_basis_e4b:\n"
-        ".incbin \"basis_e4b.bin\"\n"
-        ".global sme_basis_end\n"
-        "sme_basis_end:\n"
+        ".global sme_sample\n"
+        "sme_sample:\n"
+        ".incbin \"sample.txt\"\n"
+        ".byte 0\n"
         ".popsection\n");
-extern const uint8_t sme_basis[], sme_basis_e4b[], sme_basis_end[];
+extern const char sme_sample[];
 
 // ---- reading GGUF ----
 static const uint8_t *take(Gguf *g, uint64_t n)
@@ -341,76 +336,189 @@ static void w_i8(Out *o, const Gguf *g, const char *name, int type, const char *
 // its part along 32 main directions as 4-bit numbers, and of the rest only the
 // signs after a fixed rotation, with one size.
 #define SK_DIM 32
+#define SK_ROWS 8192            // about so many rows tell the directions of a list
+#define SK_ROUNDS 30
+enum { SK_BASIS, SK_SIGNS, SK_BITS, SK_P, SK_F };       // its tensors, from sk.first on
 
-void w_sketch(Out *o, int width, int n, row_fn row_of, void *from)
+static void room(Out *o, const char *name, int type, uint32_t rows, uint32_t cols, uint64_t bytes)
 {
-    if ((width != 1536 && width != 2560) ||
-        sme_basis_e4b - sme_basis != SK_DIM * 1536 * 2 ||
-        sme_basis_end - sme_basis_e4b != SK_DIM * 2560 * 2)
-        die("the output list or a basis file has another shape");
-    w_sketch_basis(o, width, n, width == 1536 ? sme_basis : sme_basis_e4b, row_of, from);
+    SmeTensor *t = entry(o, name, type, rows, cols);
+    if (fseeko(o->f, (off_t)bytes, SEEK_CUR))
+        die("seek");
+    end_entry(o, t);
 }
 
-// the same with the directions of another model
-void w_sketch_basis(Out *o, int width, int n, const uint8_t *basis, row_fn row_of, void *from)
+void w_sketch(Out *o, int width, int n, int sample, row_fn row_of, void *from)
 {
     if ((width != 1536 && width != 2560) || n % K_GROUP)
         die("the output list has another shape");
-    int places = width / 4;
+    o->sk.row_of = row_of;
+    o->sk.from = from;
+    o->sk.first = o->n;
+    o->sk.width = width;
+    o->sk.words = n;
+    o->sk.sample = sample;
+    room(o, "sk.basis", T_F32, SK_DIM, width, (uint64_t)SK_DIM * width * 4);
+    room(o, "sk.signs", T_F32, 2, width, (uint64_t)2 * width * 4);
+    pad_to(o, SME_ALIGN);
+    room(o, "sk.bits", T_RAW, n / K_GROUP, width * 4, (uint64_t)n / K_GROUP * width * 4);
+    room(o, "sk.p", T_Q4, n, SK_DIM, (uint64_t)n / 4 * 72);
+    room(o, "sk.f", T_F32, 1, n, (uint64_t)n * 4);
+}
 
-    float *u = malloc((size_t)SK_DIM * width * 4), *sign = malloc((size_t)2 * width * 4);
-    for (int d = 0; d < SK_DIM; d++) {          // f16 -> float, at right angles again
-        float *a = u + (size_t)d * width;
-        for (int i = 0; i < width; i++) {
-            float16 h;
-            memcpy(&h, basis + 2 * ((size_t)d * width + i), 2);
-            a[i] = k_f16_to_f32(h);
-        }
-        for (int e = 0; e <= d; e++) {
-            const float *b = u + (size_t)e * width;
-            double dot = 0;
-            for (int i = 0; i < width; i++)
-                dot += (double)a[i] * b[i];
-            if (e < d)
-                for (int i = 0; i < width; i++)
-                    a[i] -= (float)dot * b[i];
-            else
-                for (int i = 0; i < width; i++)
-                    a[i] = (float)(a[i] / sqrt(dot));
-        }
-    }
-    uint64_t seed = 1;
-    for (int i = 0; i < 2 * width; i++) {
-        seed = seed * 6364136223846793005ull + 1442695040888963407ull;
-        sign[i] = seed >> 63 ? 1.0f : -1.0f;
-    }
+static void fill(Out *o, int which, const void *p)
+{
+    const SmeTensor *t = &o->tab[o->sk.first + which];
+    if (fseeko(o->f, (off_t)t->off, SEEK_SET))
+        die("seek");
+    put(o, p, t->size);
+}
 
+static void random_signs(float *x, int n, uint64_t *seed)
+{
+    for (int i = 0; i < n; i++) {
+        *seed = *seed * 6364136223846793005ull + 1442695040888963407ull;
+        x[i] = *seed >> 63 ? 1.0f : -1.0f;
+    }
+}
+
+static float dot(const float *a, const float *b, int n)         // n: a multiple of 8
+{
+    float s[8] = { 0 };
+    for (int i = 0; i < n; i += 8)
+        for (int k = 0; k < 8; k++)
+            s[k] += a[i + k] * b[i + k];
+    return s[0] + s[1] + s[2] + s[3] + s[4] + s[5] + s[6] + s[7];
+}
+
+static void add(float *y, float by, const float *x, int n)
+{
+    for (int i = 0; i < n; i++)
+        y[i] += by * x[i];
+}
+
+// 32 directions: at right angles and of length 1
+static void upright(float *u, int width, uint64_t *seed)
+{
+    for (int d = 0; d < SK_DIM; d++) {
+        float *a = u + (size_t)d * width, before = dot(a, a, width);
+        for (int again = 0; again < 2; again++)         // twice: the first leaves rounding
+            for (int e = 0; e < d; e++)
+                add(a, -dot(a, u + (size_t)e * width, width), u + (size_t)e * width, width);
+        float size = dot(a, a, width);
+        if (!(size > 1e-10f * before)) {                // nothing of its own: any other one
+            random_signs(a, width, seed);
+            d--;
+            continue;
+        }
+        size = 1 / sqrtf(size);
+        for (int i = 0; i < width; i++)
+            a[i] *= size;
+    }
+}
+
+// the 32 main directions of n vectors: every round turns a first guess nearer
+static float *directions(const float *x, int n, int width)
+{
+    size_t all = (size_t)SK_DIM * width;
+    float *u = malloc(all * 4), *next = malloc(all * 4);
+    uint64_t seed = 3;
+    random_signs(u, (int)all, &seed);
+    upright(u, width, &seed);
+    for (int round = 0; round < SK_ROUNDS; round++) {
+        memset(next, 0, all * 4);
+        for (int i = 0; i < n; i++)
+            for (int d = 0; d < SK_DIM; d++) {
+                const float *v = x + (size_t)i * width;
+                add(next + (size_t)d * width, dot(v, u + (size_t)d * width, width), v, width);
+            }
+        float *was = u;
+        u = next;
+        next = was;
+        upright(u, width, &seed);
+    }
+    free(next);
+    return u;
+}
+
+// The final states of the model when it reads the sample text. The file is
+// complete but for its sketch, which reading does not need.
+static float *sample_states(const char *file, int width, int *n)
+{
+    static const char begin[] = "<bos>";
+    size_t len = sizeof begin + strlen(sme_sample);
+    char *text = malloc(len);
+    snprintf(text, len, "%s%s", begin, sme_sample);
+    pool_start(4);
+    Model *m = model_open(file);
+    if (!m || !model_tok(m))
+        die("%s: not a complete model", file);
+    *n = tok_encode(model_tok(m), text, 1, NULL, 0);
+    if (*n <= 0)
+        die("%s: the tokenizer cannot read the sample text", file);
+    int *words = malloc((size_t)*n * sizeof *words);
+    tok_encode(model_tok(m), text, 1, words, *n);
+    fprintf(stderr, "reading a sample text of %d words\n", *n);
+    float *h = malloc((size_t)*n * width * 4);
+    Ctx *c = ctx_new(m, *n);
+    uint8_t want[BATCH];
+    memset(want, 1, sizeof want);
+    for (int i = 0; i < *n; i += BATCH)
+        model_forward(c, words + i, *n - i < BATCH ? *n - i : BATCH, want, h + (size_t)i * width);
+    ctx_drop(c);
+    pool_stop();
+    pool_unpin();
+    free(words);
+    free(text);
+    return h;
+}
+
+// some rows of the list, minus the mean row
+static float *some_rows(const Out *o, const float *mean, int *n)
+{
+    int step = o->sk.words / SK_ROWS > 1 ? o->sk.words / SK_ROWS : 1, width = o->sk.width;
+    *n = o->sk.words / step;
+    float *x = malloc((size_t)*n * width * 4);
+    for (int i = 0; i < *n; i++) {
+        o->sk.row_of(o->sk.from, i * step, x + (size_t)i * width);
+        add(x + (size_t)i * width, -1, mean, width);
+    }
+    return x;
+}
+
+static void sketch(Out *o)
+{
+    int width = o->sk.width, n = o->sk.words, places = width / 4;
     float *x = malloc((size_t)width * 4), *mean = malloc((size_t)width * 4);
     double *sum = calloc(width, sizeof *sum);
     for (int w = 0; w < n; w++) {
-        row_of(from, w, x);
+        o->sk.row_of(o->sk.from, w, x);
         for (int i = 0; i < width; i++)
             sum[i] += x[i];
     }
     for (int i = 0; i < width; i++)
         mean[i] = (float)(sum[i] / n);
 
+    int many;
+    float *some = o->sk.sample ? sample_states(o->tmp, width, &many) : some_rows(o, mean, &many);
+    fprintf(stderr, "sketch of the output list\n");
+    float *u = directions(some, many, width), *sign = malloc((size_t)2 * width * 4);
+    uint64_t seed = 1;
+    random_signs(sign, 2 * width, &seed);
+
     uint8_t *bits = calloc((size_t)n / K_GROUP, (size_t)places * 16);
     uint8_t *p = calloc((size_t)n / 4, 72);
     float *f = malloc((size_t)n * 4);
     for (int w = 0; w < n; w++) {
-        float along[SK_DIM];
-        row_of(from, w, x);
-        for (int i = 0; i < width; i++)
-            x[i] -= mean[i];
+        float along[SK_DIM], max = 0;
+        o->sk.row_of(o->sk.from, w, x);
+        add(x, -1, mean, width);
         for (int d = 0; d < SK_DIM; d++) {
             const float *a = u + (size_t)d * width;
-            double dot = 0;
-            for (int i = 0; i < width; i++)
-                dot += (double)a[i] * x[i];
-            along[d] = (float)dot;
-            for (int i = 0; i < width; i++)
-                x[i] -= along[d] * a[i];
+            along[d] = dot(a, x, width);
+            add(x, -along[d], a, width);
+            if (fabsf(along[d]) > fabsf(max))
+                max = along[d];
         }
         k_turn(x, sign, sign + width, width / 512);
         double abs = 0;
@@ -424,10 +532,6 @@ void w_sketch_basis(Out *o, int width, int n, const uint8_t *basis, row_fn row_o
         f[w] = (float)(abs / width);
 
         // 4 bits like Q4_0: the largest value becomes -8
-        float max = 0;
-        for (int d = 0; d < SK_DIM; d++)
-            if (fabsf(along[d]) > fabsf(max))
-                max = along[d];
         float16 step = k_f32_to_f16(max / -8.0f);
         float back = k_f16_to_f32(step);
         back = back != 0 ? 1.0f / back : 0;
@@ -441,24 +545,12 @@ void w_sketch_basis(Out *o, int width, int n, const uint8_t *basis, row_fn row_o
             block[16 * (cg / 4) + 4 * r + cg % 4] |= (uint8_t)((v & 15) << (c < 16 ? 0 : 4));
         }
     }
-
-    SmeTensor *e = entry(o, "sk.basis", T_F32, SK_DIM, width);
-    put(o, u, (size_t)SK_DIM * width * 4);
-    end_entry(o, e);
-    e = entry(o, "sk.signs", T_F32, 2, width);
-    put(o, sign, (size_t)2 * width * 4);
-    end_entry(o, e);
-    pad_to(o, SME_ALIGN);
-    e = entry(o, "sk.bits", T_RAW, n / K_GROUP, places * 16);
-    put(o, bits, (size_t)n / K_GROUP * places * 16);
-    end_entry(o, e);
-    e = entry(o, "sk.p", T_Q4, n, SK_DIM);
-    put(o, p, (size_t)n / 4 * 72);
-    end_entry(o, e);
-    e = entry(o, "sk.f", T_F32, 1, n);
-    put(o, f, (size_t)n * 4);
-    end_entry(o, e);
-    free(u); free(sign); free(x); free(mean); free(sum); free(bits); free(p); free(f);
+    fill(o, SK_BASIS, u);
+    fill(o, SK_SIGNS, sign);
+    fill(o, SK_BITS, bits);
+    fill(o, SK_P, p);
+    fill(o, SK_F, f);
+    free(some); free(u); free(sign); free(x); free(mean); free(sum); free(bits); free(p); free(f);
 }
 
 typedef struct { const uint8_t *src; int width; } Table;
@@ -517,7 +609,22 @@ void w_begin(Out *o, const char *path)
         die("%s: %s", o->tmp, strerror(errno));
 }
 
-// tokenizer data, tensor table, header; then the file gets its name
+void w_finish(Out *o, const void *head, size_t bytes)
+{
+    put(o, o->tab, o->n * sizeof *o->tab);
+    if (fseeko(o->f, 0, SEEK_SET))
+        die("seek");
+    put(o, head, bytes);
+    if (o->sk.row_of) {
+        if (fflush(o->f))
+            die("%s: %s", o->tmp, strerror(errno));
+        sketch(o);
+    }
+    if (fflush(o->f) || fsync(fileno(o->f)) || fclose(o->f) || rename(o->tmp, o->path))
+        die("%s: %s", o->path, strerror(errno));
+}
+
+// tokenizer data, and the end of the file
 void w_end(Out *o, SmeHead *h, const char *tok_from, int test)
 {
     h->tok_off = pad_to(o, SME_ALIGN);
@@ -528,12 +635,7 @@ void w_end(Out *o, SmeHead *h, const char *tok_from, int test)
     }
     h->table_off = pad_to(o, 64);
     h->n_tensor = o->n;
-    put(o, o->tab, o->n * sizeof *o->tab);
-    if (fseeko(o->f, 0, SEEK_SET))
-        die("seek");
-    put(o, h, sizeof *h);
-    if (fflush(o->f) || fsync(fileno(o->f)) || fclose(o->f) || rename(o->tmp, o->path))
-        die("%s: %s", o->path, strerror(errno));
+    w_finish(o, h, sizeof *h);
 }
 
 // SME_LAYERS=n (tests of the converter only): write only n layers, no output list
@@ -636,10 +738,10 @@ int sme_convert(const char *source, const char *helper, const char *out)
         fprintf(stderr, "output list\n");
         w_i8(&o, &g, "token_embd.weight", G_Q6_K, "output");
         pad_to(&o, SME_ALIGN);
-        fprintf(stderr, "sketch of the output list\n");
         const GTensor *list = find(&g, "token_embd.weight", G_Q6_K);
-        Table t = { tdata(&g, list), (int)list->ne[0] };
-        w_sketch(&o, t.width, (int)list->ne[1], gguf_row, &t);
+        static Table t;
+        t = (Table){ tdata(&g, list), (int)list->ne[0] };
+        w_sketch(&o, t.width, (int)list->ne[1], 1, gguf_row, &t);
     }
 
     w_helper(&o, &a, &h, test);

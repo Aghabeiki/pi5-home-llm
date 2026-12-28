@@ -1830,7 +1830,8 @@ static Model *moe_model_open(Model *m, const char *path);
 
 Model *model_open(const char *path)
 {
-    Model *m = calloc(1, sizeof *m);
+    Model *m = xmalloc(sizeof *m);      // aligned, unlike calloc: busy[] needs it
+    memset(m, 0, sizeof *m);
     int fd = open(path, O_RDONLY);
     struct stat st;
     if (fd < 0 || fstat(fd, &st) || st.st_size < (off_t)sizeof(SmeHead)) {
@@ -1932,7 +1933,7 @@ Model *model_open(const char *path)
         fprintf(stderr, "sme: the sketch does not fit this model\n");
         return NULL;
     }
-    m->best = 256;
+    m->best = 512;
     m->a_norm = f32(m, "a.output_norm", 0);
     m->rope_full = f32(m, "rope_freqs", 0);
     m->a_rope = f32(m, "a.rope_freqs", 0);

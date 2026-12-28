@@ -29,12 +29,20 @@ const uint8_t *tdata(const Gguf *g, const GTensor *t);
 // n values of a Q6_K row (ggml block_q6_K: 210 bytes for 256 values) as floats
 void q6k_row(const uint8_t *block, float *y, int n);
 
+// gives row w of the output list as floats
+typedef void (*row_fn)(void *from, int w, float *x);
+
 typedef struct {
     FILE *f;
     SmeTensor tab[1400];
     int n;
     const char *path;
     char tmp[PATH_MAX];
+    struct {                    // the sketch of the output list: worked out by w_finish
+        row_fn row_of;          // NULL: none
+        void *from;
+        int first, width, words, sample;        // first: its place in tab
+    } sk;
 } Out;
 
 void w_begin(Out *o, const char *path);
@@ -45,12 +53,13 @@ void end_entry(Out *o, SmeTensor *t);
 void w_f32(Out *o, const Gguf *g, const char *name, const char *as);
 void w_q4(Out *o, const Gguf *g, const char *name, const char *as);
 void w_helper(Out *o, const Gguf *a, const SmeHead *h, int test);
-// the sketch of the output list; row_of gives row w of the list as floats
-typedef void (*row_fn)(void *from, int w, float *x);
-void w_sketch(Out *o, int width, int n, row_fn row_of, void *from);
-// basis: 32 x width f16, the main directions of the model's final states
-void w_sketch_basis(Out *o, int width, int n, const uint8_t *basis, row_fn row_of, void *from);
+// Keeps room for the sketch of a list of n words; `from` must stay until w_finish.
+// Its main directions are those of the model's final states when it reads
+// sample.txt (sample = 1, Gemma) or those of the list itself.
+void w_sketch(Out *o, int width, int n, int sample, row_fn row_of, void *from);
 void w_end(Out *o, SmeHead *h, const char *tok_from, int test);
+// tensor table, header, sketch; then the file gets its name
+void w_finish(Out *o, const void *head, size_t bytes);
 
 int sme_convert_phone(const char *source, const char *helper, const char *out);
 

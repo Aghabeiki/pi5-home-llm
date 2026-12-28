@@ -99,7 +99,9 @@ See `small_moe/DOCS.md` for use, the API and settings.
 ## Layout
 
 - `small_moe/app/` dashboard, API, download, memory rules (Python standard library only)
-- `small_moe/engine/` the engine `sme`, its tokenizer and the Pi benchmark
+- `small_moe/engine/` the engine `sme`, its tokenizer and the Pi benchmark. `sample.txt` is a short
+  chat in many languages that Gemma reads once while it is prepared: from it the engine learns how to
+  find the few hundred likely words quickly, without scoring all 262,144.
 - `tests/` tests of the app, the page and the engine
 
 ## Development

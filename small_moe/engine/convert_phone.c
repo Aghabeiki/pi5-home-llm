@@ -416,8 +416,7 @@ int sme_convert_phone(const char *source, const char *helper, const char *out)
         fprintf(stderr, "output list\n");
         w_list(&o, &list, h.n_vocab);
         pad_to(&o, SME_ALIGN);
-        fprintf(stderr, "sketch of the output list\n");
-        w_sketch(&o, h.width, h.n_vocab, list_row, &list);
+        w_sketch(&o, h.width, h.n_vocab, 1, list_row, &list);
     }
 
     w_helper(&o, &a, &h, test);

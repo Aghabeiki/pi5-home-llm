@@ -18,18 +18,6 @@
 
 enum { G_Q4_1 = 3, G_Q5_0 = 6, G_Q8_0 = 8 };
 
-// The 32 main directions of this model's final states, 32 x 1536 f16, put into
-// the program like those of the other models (see convert.c).
-__asm__(".pushsection .rodata\n"
-        ".balign 16\n"
-        ".global sme_basis_ling\n"
-        "sme_basis_ling:\n"
-        ".incbin \"basis_ling.bin\"\n"
-        ".global sme_basis_ling_end\n"
-        "sme_basis_ling_end:\n"
-        ".popsection\n");
-extern const uint8_t sme_basis_ling[], sme_basis_ling_end[];
-
 static void put_tokenizer(Out *o, const Gguf *g)
 {
     if (tok_pack_mem(g->map, g->size, o->f))
@@ -230,13 +218,12 @@ static void list_row(void *from, int w, float *x)
 
 static void w_list_sketch(Out *o, const Gguf *g, const GTensor *s)
 {
-    if (sme_basis_ling_end - sme_basis_ling != 32 * 1536 * 2)
-        die("the basis file has another shape");
     int cols = (int)s->ne[0];
     size_t line = s->type == G_Q6_K ? (size_t)(cols / 256) * 210
                                     : (size_t)(cols / 32) * block_bytes(s->type);
-    ListRows r = { tdata(g, s), s->type, cols, line };
-    w_sketch_basis(o, cols, (int)s->ne[1], sme_basis_ling, list_row, &r);
+    static ListRows r;
+    r = (ListRows){ tdata(g, s), s->type, cols, line };
+    w_sketch(o, cols, (int)s->ne[1], 0, list_row, &r);
 }
 
 // which layers look at all words: those with a key head
@@ -393,7 +380,6 @@ int moe_convert(const char *gguf, const char *out)
     w_tensor(&o, &g, any(&g, "output_norm.weight"), "output_norm");
     fprintf(stderr, "output list\n");
     w_tensor(&o, &g, any(&g, "output.weight"), "output");
-    fprintf(stderr, "sketch of the output list\n");
     w_list_sketch(&o, &g, any(&g, "output.weight"));
 
     h.tok_off = pad_to(&o, SME_ALIGN);
@@ -401,12 +387,7 @@ int moe_convert(const char *gguf, const char *out)
     h.tok_size = (uint64_t)ftello(o.f) - h.tok_off;
     h.table_off = pad_to(&o, 64);
     h.n_tensor = o.n;
-    put(&o, o.tab, o.n * sizeof *o.tab);
-    if (fseeko(o.f, 0, SEEK_SET))
-        die("seek");
-    put(&o, &h, sizeof h);
-    if (fflush(o.f) || fsync(fileno(o.f)) || fclose(o.f) || rename(o.tmp, o.path))
-        die("%s: %s", o.path, strerror(errno));
+    w_finish(&o, &h, sizeof h);
     munmap((void *)g.map, g.size);
     free(g.t);
     free(g.k);

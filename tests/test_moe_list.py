@@ -29,8 +29,6 @@ HARNESS = r"""
 #include "moe_list.h"
 #include "pool.h"
 
-extern const uint8_t sme_basis_ling[];
-
 #define DIM 1536
 #define NBLK (DIM / 32)
 #define GROUP (NBLK * 136)
@@ -51,12 +49,7 @@ static float rnd(void)                  // -1 .. 1
     return (float)(seed >> 8) / (1 << 23) - 1.0f;
 }
 
-static float basis_at(int d, int i)
-{
-    float16 h;
-    memcpy(&h, sme_basis_ling + 2 * ((size_t)d * DIM + i), 2);
-    return k_f16_to_f32(h);
-}
+static float main_dir[32][DIM];         // what the converter has to find
 
 // a row or a state: partly along the main directions, the rest noise
 static void made_up(float *x, float along, float noise)
@@ -66,7 +59,7 @@ static void made_up(float *x, float along, float noise)
     for (int d = 0; d < 32; d++) {
         float a = along * rnd();
         for (int i = 0; i < DIM; i++)
-            x[i] += a * basis_at(d, i);
+            x[i] += a * main_dir[d][i];
     }
 }
 
@@ -160,6 +153,9 @@ static void synth(const char *path)
     static Out o;
     uint8_t *rows = calloc(v / 4, GROUP);
     float x[DIM];
+    for (int d = 0; d < 32; d++)
+        for (int i = 0; i < DIM; i++)
+            main_dir[d][i] = rnd() / sqrtf(DIM / 3.0f);
     for (int w = 0; w < v; w++) {
         uint8_t *g = rows + (size_t)(w / 4) * GROUP;
         float16 *sw = (float16 *)(g + NBLK * 128);
@@ -172,15 +168,30 @@ static void synth(const char *path)
         }
     }
     w_begin(&o, path);
+    char head[64] = "test";
+    put(&o, head, sizeof head);
     SmeTensor *t = entry(&o, "output", T_Q8, v, DIM);
     put(&o, rows, (size_t)v / 4 * GROUP);
     end_entry(&o, t);
-    w_sketch_basis(&o, DIM, v, sme_basis_ling, row_of, rows);
+    w_sketch(&o, DIM, v, 0, row_of, rows);
     uint64_t at = pad_to(&o, 64);
-    put(&o, o.tab, o.n * sizeof *o.tab);
-    check(!fclose(o.f) && !rename(o.tmp, o.path));
+    w_finish(&o, head, sizeof head);
 
     File f = slurp(path, at, o.n);
+    // the converter found the directions the rows were made from
+    const float *u = (const float *)(f.map + o.tab[o.sk.first].off);
+    for (int d = 0; d < 32; d++) {
+        double all = 0, in = 0;
+        for (int i = 0; i < DIM; i++)
+            all += (double)main_dir[d][i] * main_dir[d][i];
+        for (int e = 0; e < 32; e++) {
+            double part = 0;
+            for (int i = 0; i < DIM; i++)
+                part += (double)main_dir[d][i] * u[e * DIM + i];
+            in += part * part;
+        }
+        check(in > 0.99 * all && in < 1.001 * all);
+    }
     check(!moe_list_open(f.tab, 1, f.map, f.size));             // a file without sketch
     check(!moe_list_open(f.tab, f.n, f.map, f.size / 2));       // cut off
     MoeList *l = moe_list_open(f.tab, f.n, f.map, f.size);
@@ -409,7 +420,7 @@ def build(folder):
     flags = ["-std=c11", "-O3", "-march=native", "-Wall", "-Wextra", "-D_GNU_SOURCE=", "-I", ENGINE]
     if os.environ.get("SME_SANITIZE"):
         flags += ["-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
-    # from the engine folder: the basis files are read from there
+    # from the engine folder: sample.txt is read from there
     subprocess.run([os.environ.get("CC", "gcc"), *flags, "-o", program, source, *SOURCES,
                     "-lm", "-pthread"], cwd=ENGINE, check=True)
     return program

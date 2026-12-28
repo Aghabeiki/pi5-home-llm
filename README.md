@@ -51,7 +51,7 @@ in a small test it translated "Thursday" with the wrong weekday, where the 4-bit
 version was right. Its speed on the Pi is not measured yet.
 
 All models can think before they answer. This is on by default; it makes them much better
-with tools, and slower. You can switch it off.
+with tools, and slower. Every model has its own switch for it.
 
 All models use the same engine. Each Gemma model uses a small helper model, counted in the sizes
 above: the two E2B models share one

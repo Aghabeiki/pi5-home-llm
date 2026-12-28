@@ -112,8 +112,8 @@ The chat stays in the browser tab until you press **New chat** or close the tab.
 that answers is chosen below the question. **Stop**, or closing the page, stops the answer;
 looking at another of the four parts does not.
 
-**Think first** counts for this chat only and is kept with it. A new chat starts with the setting
-(see Thinking).
+**Think first** counts for this chat only and is kept with it. A new chat starts with the switch of
+the model (see Thinking).
 
 The chat has no tools: it cannot switch lights or read your devices.
 
@@ -123,19 +123,21 @@ The model can think before it answers: it first writes down its thoughts, then t
 answer or the tool call. In our test of 48 home jobs with a long system text and 19
 tools (on a PC), E2B did 43 right with thinking and 12 without, E4B 46 and 31. The
 price is time: about 600 words of thoughts for a job, written before the answer
-starts. It is on by default. For quick voice commands it may be better off.
+starts. It is on by default, and every model has its own switch. For quick voice commands
+it may be better off.
 
 - **What the program says wins.** For one API request the app reads `reasoning_effort`
-  (`"none"` or `"minimal"`: off; `"low"`, `"medium"`, `"high"`, `"xhigh"`: on),
+  (`"none"` or `"minimal"`: off; `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`: on),
   `reasoning.effort` (the same words), `reasoning.enabled` and
   `chat_template_kwargs.enable_thinking` (true or false). With the
   Gemma models a request that switches it starts differently, so the system text and tools
   are read again.
-- **Think when a program does not say** (under **Settings**, **Programs**, where it counts
-  at once, or `thinking` on the configuration page; on by default): for programs that say
-  nothing about thinking, and where **Think first** in the chat starts. Many programs send
-  nothing when thinking is switched off in them: then switch this off, too, and the program
+- **Else the switch of the model counts**: **Think first** under **Models**. It counts at once, for
+  programs that say nothing about thinking and for new chats on the page. Many programs send
+  nothing when thinking is switched off in them: then switch it off here, too, and the program
   decides.
+- **The model list of the API** (`/v1/models`) says for every model that thinking can be switched
+  and how its switch stands: `reasoning`, in the form OpenRouter uses.
 
 The request list on the page and the `answer` line of the log say for every answer whether
 thinking was on and who decided: `on, asked`, `off, asked`, `on, setting` or `off, setting`.
@@ -267,7 +269,6 @@ Every change on the **Settings** page is saved at once.
 | Setting | Default | Meaning |
 |---|---|---|
 | Start model (`model`) | Gemma 4 E2B (4-bit) | Used after a start of the app. On the page: **Use**. See Models. |
-| Think when a program does not say | on | See Thinking. |
 | Short answer after a home command | Done. | Used when the model writes nothing after an action that worked. One line of at most 100 letters. Empty = none. |
 | Give memory back after (Quiet after) | 10 minutes | Without requests for this long, the model's memory is given back, but only if memory is short (see below). |
 | Memory left free | 700 MB | Below this, the model's memory is given back between requests. |

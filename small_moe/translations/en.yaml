@@ -41,9 +41,6 @@ configuration:
   model:
     name: Start model
     description: Used after a start of the app. The page and a program's request can change the model in use. E2B is the best start; E2B Mobile is the smallest; E4B is a little better, but slower and larger; Ling 3.0 Tiny is good with tools without thinking and needs 3 GB of memory or more. A model that is not on the card is downloaded only after a click on the dashboard.
-  thinking:
-    name: Think when the program does not say
-    description: "Used by the chat box here and by programs that say nothing about thinking. Many programs send nothing when thinking is switched off in them: then switch this off, too, and the program decides. A change here counts after the app starts again; the switch under Settings on the dashboard counts at once."
   short_answer:
     name: Short answer after a home command
     description: What the app answers if the model writes nothing after an action that worked, in one line of at most 100 letters. Empty means only what the model writes.

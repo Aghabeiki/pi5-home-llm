@@ -7,7 +7,8 @@ import tools
 
 MAX_TOKENS = 1024
 # what "reasoning_effort" means: the model can only think or not
-EFFORTS = {"none": False, "minimal": False, "low": True, "medium": True, "high": True, "xhigh": True}
+EFFORTS = {"none": False, "minimal": False, "low": True, "medium": True, "high": True, "xhigh": True,
+           "max": True}
 TRY = {"cap": (0, 4), "read_cap": (0, 4), "tile_kb": (16, 512), "prefetch": (0, 4096), "guess": (-1, 4),
        "loaders": (1, 4), "exact": (0, 1)}
 # the module that writes a model's chat text and reads its tool calls, by catalog "talk"
@@ -50,7 +51,7 @@ def number_of(value, low, high, default, name, whole=False):
 
 
 def thinking_of(body, setting):
-    """(think, who decided) for a request: what it says wins over the setting."""
+    """(think, who decided) for a request: what it says wins over the model's switch."""
     said = wants_thinking(body, None)
     if said is None:
         return setting, "%s, setting" % ("on" if setting else "off")
@@ -106,7 +107,7 @@ def check(body, name, settings, context):
             raise tools.BadTools("Use tools or a json_schema, not both.")
         inner = form.get("json_schema")
         schema = inner.get("schema") if isinstance(inner, dict) else None
-    thinking, think = thinking_of(body, settings["thinking"])
+    thinking, think = thinking_of(body, settings["think"][name])
     text = talk.render(body.get("messages"), tool_list, thinking)
     usual = model_spec["sampling"]        # the maker's, when the request says nothing
     limit = body.get("max_completion_tokens")

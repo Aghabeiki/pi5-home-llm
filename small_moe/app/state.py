@@ -26,7 +26,7 @@ import settings
 import wordlists
 from demo import Demo
 
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 HISTORY_STEP, HISTORY_LEN = 30, 120
 TICK = 2                        # seconds between two looks at memory
 # a change of model is undone when the engine then cannot start this often in a row
@@ -624,7 +624,7 @@ class App:
             out["all"][name] = {
                 "name": m["name"], "download": downloader.size, "card": downloader.size + m["prepared_size"],
                 "ram": m["ram"], "context": context, "contexts": catalog.contexts(name), "note": m["note"],
-                "link": m["link"], "licence": m["licence"],
+                "link": m["link"], "licence": m["licence"], "thinks": s["think"][name],
                 "warnings": memory.memory_warnings(name, context, space, s["reserve_mb"] * 10 ** 6,
                                             s["expert_mb"]),
                 "experts": bool(m["experts"]),
@@ -724,7 +724,7 @@ class App:
                                 ["performance", "ondemand", "powersave", "schedutil", "conservative"]),
                "huge_pages": code("/sys/kernel/mm/transparent_hugepage/enabled", ["always", "madvise", "never"]),
                "ram_mb": meminfo()[0] // 10 ** 6,
-               "settings": {k: v for k, v in s.items() if type(v) in (int, bool)},
+               "settings": dict({k: v for k, v in s.items() if type(v) in (int, bool)}, think=s["think"]),
                "own_word_list": s["word_list"] != wordlists.ALL}
         if stamp:       # model file size, and the engine program as a number
             out["model_mb"], out["engine"] = stamp[0] // 10 ** 6, int(stamp[2][:8], 16)

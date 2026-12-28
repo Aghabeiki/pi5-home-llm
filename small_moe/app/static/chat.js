@@ -11,7 +11,7 @@ const touch = matchMedia("(pointer: coarse)");
 
 let lines = [];             // {asked, said, thought, note, problem}
 let running = null;         // {line, view, halt, since}
-let thinkHere = null;       // the switch of this chat; null: as in the settings
+let thinkHere = null;       // the switch of this chat; null: as the model's switch
 let switching = false;      // another model was just chosen
 
 const canAsk = () => !!store.data && !running && !store.offline
@@ -197,7 +197,7 @@ export function drawChat(d) {
   const ready = Object.entries(m.all).filter(([, x]) => x.ready).map(([id, x]) => [id, short(x.name)]);
   if (!switching) setOptions(models, ready.length ? ready : [["", "No model yet"]], m.in_use || "");
   models.disabled = d.demo || !!running || ready.length < 2;
-  think.checked = thinkHere === null ? d.settings.thinking : thinkHere;
+  think.checked = thinkHere === null ? !!m.in_use && m.all[m.in_use].thinks : thinkHere;
 }
 
 onChoice(models, async () => {

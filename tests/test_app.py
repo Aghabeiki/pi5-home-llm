@@ -339,7 +339,7 @@ class ServerTest(unittest.TestCase):
                                          "keep_tool_list": True, "debug_log": False, "short_answer": "Done.",
                                          "power_price": 0, "power_watts": 5, "device_price": 0,
                                          "device_years": 5, "currency": "€", "model": "gemma-4-e2b",
-                                         "thinking": True})
+                                         "think": {m: True for m in catalog.MODELS}})
         for path in ("/", "//app.js", "/style.css"):
             self.assertEqual(self.call(port, "GET", path)[0], 200)
         self.assertEqual(self.call(port, "GET", "/../server.py")[0], 404)
@@ -1407,37 +1407,74 @@ class ThinkingTest(EngineBase):
         self.assertEqual(status, 200, data)
         return data
 
-    def test_setting(self):
-        options = self.app.settings.options_file
-        self.assertIs(self.app.settings.get()["thinking"], True)
-        with open(options, "w") as f:
-            json.dump({"thinking": False}, f)
-        self.assertIs(self.app.settings.get()["thinking"], False)
+    def thinks(self):
+        return self.app.settings.get()["think"]
+
+    def test_every_model_has_its_switch(self):
+        every = {m: True for m in catalog.MODELS}
+        self.assertEqual(self.thinks(), every)
         port = self.server(server.Dashboard)
         post = lambda body: self.request(port, "/api/settings", body, {"X-Small-Moe": "1"})[0]
-        self.assertEqual(post({"thinking": True}), 200)
-        self.assertIs(self.app.settings.get()["thinking"], True)
-        self.app.settings.set({"reserve_mb": 900})         # another change keeps it
-        self.assertIs(self.app.settings.get()["thinking"], True)
-        for bad in ("yes", 1, None):
-            self.assertEqual(post({"thinking": bad}), 400, bad)
-        with open(options, "w") as f:                      # another setting is changed there
-            json.dump({"thinking": False, "reserve_mb": 800}, f)
-        self.assertEqual((self.app.settings.get()["thinking"], self.app.settings.get()["reserve_mb"]), (True, 800))
-        self.assertEqual(post({"thinking": False}), 200)
-        with open(options, "w") as f:                      # this one is changed there: the latest
-            json.dump({"thinking": True, "reserve_mb": 800}, f)
-        self.assertIs(self.app.settings.get()["thinking"], True)
-        with open(os.path.join(HERE, "..", "small_moe", "config.yaml")) as f:
-            config = f.read()
-        self.assertIn("\n  thinking: true\n", config)
-        self.assertIn("\n  thinking: bool\n", config)
+        self.assertEqual(post({"think": {"ling-3-tiny": False}}), 200)
+        self.assertEqual(self.thinks(), dict(every, **{"ling-3-tiny": False}))
+        self.assertEqual(post({"think": {"gemma-4-e4b": False}}), 200)
+        off = dict(every, **{"ling-3-tiny": False, "gemma-4-e4b": False})
+        self.assertEqual(self.thinks(), off)
+        self.app.settings.set({"reserve_mb": 900})          # other changes keep them
+        self.app.settings.set({"model": "gemma-4-e4b"})
+        self.app.settings.set({"word_list": "all"})
+        with open(self.app.settings.options_file, "w") as f:
+            json.dump({"reserve_mb": 800, "think": {"gemma-4-e2b": False}}, f)      # not from there
+        self.assertEqual(self.thinks(), off)
+        for bad in ({}, [], "no", True, {"ling-3-tiny": 1}, {"ling-3-tiny": None}, {"other": True},
+                    {"ling-3-tiny": True, "other": True}):
+            self.assertEqual(post({"think": bad}), 400, bad)
+        self.assertEqual(post({"thinking": True}), 400)     # the old switch for all is gone
+        self.assertEqual(self.thinks(), off)
+        self.assertNotIn("thinking", self.app.settings.get())
+        shown = self.app.state()["models"]["all"]
+        self.assertEqual({m: x["thinks"] for m, x in shown.items()}, off)
+        for name in ("config.yaml", os.path.join("translations", "en.yaml")):
+            with open(os.path.join(HERE, "..", "small_moe", name)) as f:
+                self.assertNotIn("\n  thinking:", f.read())
+
+    def test_the_old_switch_is_taken_over_once(self):
+        saved = self.app.settings.saved_file
+        for on in (False, True):
+            old = {"options": {"reserve_mb": 700, "thinking": True}, "word_list": "latin",
+                   "values": {"reserve_mb": 900, "read_cores": 2, "write_cores": 3, "thinking": on},
+                   "model": "gemma-4-e4b", "model_option": "gemma-4-e2b"}
+            with open(saved, "w") as f:
+                json.dump(old, f)
+            again = state.settings.Settings(os.path.dirname(saved))
+            again.take_over()
+            now = again.get()
+            self.assertEqual(now["think"], {m: on for m in catalog.MODELS})
+            self.assertEqual((now["reserve_mb"], now["read_cores"], now["write_cores"], now["word_list"], now["model"]),
+                             (900, 2, 3, "latin", "gemma-4-e4b"))
+            again.set({"think": {"ling-3-tiny": not on}})
+            again.take_over()               # the next start of the app
+            self.assertEqual(again.get()["think"], dict({m: on for m in catalog.MODELS}, **{"ling-3-tiny": not on}))
+            with open(saved) as f:
+                self.assertNotIn("thinking", f.read())
+
+    def test_the_model_list_says_how_it_thinks(self):
+        port = self.server(server.Api)
+        for on in (True, False):
+            self.app.settings.set({"think": {"gemma-4-e2b": on}})
+            rows = json.loads(self.request(port, "/v1/models", None)[1])["data"]
+            row = next(r for r in rows if r["id"] == "gemma-4-e2b")
+            self.assertEqual(row["reasoning"], {"mandatory": False, "default_enabled": on,
+                                                "supported_efforts": ["medium", "none"], "default_effort": "medium"})
+            for word in row["reasoning"]["supported_efforts"]:      # the words it names are understood
+                self.post(reasoning_effort=word)
+                self.assertEqual("<|think|>" in self.sent()["text"], word != "none")
 
     def test_who_decided_about_thinking(self):
         lines = []
         with mock.patch.object(state, "report", lambda kind, n: lines.append((kind, n))):
             for setting in (True, False):
-                self.app.settings.set({"thinking": setting})
+                self.app.settings.set({"think": {"gemma-4-e2b": setting, "gemma-4-e4b": not setting}})
                 for more, want in (({}, "%s, setting" % ("on" if setting else "off")),
                                    ({"reasoning_effort": "low"}, "on, asked"),
                                    ({"reasoning": {"enabled": False}}, "off, asked")):
@@ -1457,8 +1494,7 @@ class ThinkingTest(EngineBase):
 
     def test_request_fields(self):
         def check(more, want, setting=True):
-            with open(self.app.settings.options_file, "w") as f:
-                json.dump({"thinking": setting}, f)
+            self.app.settings.set({"think": {"gemma-4-e2b": setting}})
             self.post("hi", **more)
             sent = self.sent()
             self.assertEqual("<|think|>" in sent["text"], want, more)
@@ -1470,7 +1506,7 @@ class ThinkingTest(EngineBase):
         for word in ("none", "minimal"):
             check({"reasoning_effort": word}, False)
             check({"reasoning": {"effort": word}}, False)
-        for word in ("low", "medium", "high", "xhigh"):
+        for word in ("low", "medium", "high", "xhigh", "max"):
             check({"reasoning_effort": word}, True, False)
             check({"reasoning": {"effort": word}}, True, False)
         for on in (True, False):
@@ -1591,12 +1627,12 @@ class ThinkingTest(EngineBase):
             data = self.request(port, "/api/chat", body, {"X-Small-Moe": "1"})[1]
             return [json.loads(x) for x in data.splitlines()]
 
-        got = lines(reasoning_effort="none")            # the dashboard follows the setting
+        got = lines(reasoning_effort="none")            # the dashboard follows the model's switch
         self.assertEqual("".join(x.get("thought", "") for x in got), "Let me see.")
         self.assertEqual("".join(x.get("text", "") for x in got), "Hello there سلام")
         self.assertIn("done", got[-1])
         self.assertIn("<|think|>", self.sent()["text"])
-        self.app.settings.set({"thinking": False})
+        self.app.settings.set({"think": {"gemma-4-e2b": False}})
         lines()
         self.assertNotIn("<|think|>", self.sent()["text"])
 

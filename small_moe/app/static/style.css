@@ -199,6 +199,8 @@ td small { display: block; color: var(--ink2); font-size: 12.5px; }
 .model > .meter, .model > div.wide:not(.meter) { margin-top: 6px; }
 .model > div.wide:not(.meter) { display: grid; gap: 8px; }
 .model .hint { overflow-wrap: anywhere; }
+.model > .pill { justify-self: start; margin-top: 4px; }
+.thinking { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 12px; }
 .buttons { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
 .meter { height: 6px; border-radius: 3px; background: var(--soft); overflow: hidden; }
 .meter div { height: 100%; background: var(--accent); border-radius: 3px; transition: width .5s; }

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.0
+
+- Every model has its own **Think first** switch, in the list under **Models**. For example, Ling can
+  answer without thinking while E2B thinks first.
+- The one switch for all models is gone, on the page and on the configuration page. If it was off on
+  the page, all models start with thinking off. If you switched it off only on the configuration
+  page, switch it off once more for each model.
+- The model list of the API says that thinking can be switched, in the form OpenRouter uses. Programs
+  that know this form can offer the choice. `reasoning_effort` also takes `"max"` (on).
+
 ## 0.7.1
 
 - No binary files in the repository any more. The engine had three small number tables

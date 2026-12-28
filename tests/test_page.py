@@ -511,7 +511,7 @@ class PageTest(unittest.TestCase):
         self.assertTrue(on())
         self.ask("by the setting")
         self.assertEqual(self.app.log[-1]["think"], "on, setting")
-        self.app.settings.set({"thinking": False})
+        self.app.settings.set({"think": {self.app.in_use(): False}})
         tab.until("!document.querySelector('#chat-think').checked")
         self.ask("by the setting, off")
         self.assertEqual(self.app.log[-1]["think"], "off, setting")
@@ -787,6 +787,54 @@ class PageTest(unittest.TestCase):
         time.sleep(0.2)         # the browser takes the focus from a hidden element a little later
         self.assertEqual(tab.focused(), "models-title", "after \"Use\" the keyboard is nowhere")
 
+    def test_4_thinking(self):
+        """Every model has its switch; the chat of the page starts with it."""
+        tab = self.tab
+        now, other = "#model-now .pill input", self.row(E4B) + " .pill input"
+        thinks = lambda name: self.app.settings.get()["think"][name]
+        self.show("models")
+        tab.click("#models-all")
+        self.assertFalse(tab.shown(other), "a switch of a model that is not on the card")
+        self.get(E4B)
+        tab.until(lambda: tab.shown(other))
+        self.assertEqual((tab.prop(now, "checked"), tab.prop(other, "checked")), (True, True))
+        tab.click(self.row(E4B) + " .pill")
+        tab.says("#toast", E4B_NAME + " (4-bit) answers without thinking now.")
+        self.assertEqual((thinks(D), thinks(E4B)), (True, False))
+        self.assertEqual((tab.prop(now, "checked"), tab.prop(other, "checked")), (True, False))
+        self.go("chat")
+        self.assertTrue(tab.prop("#chat-think", "checked"))
+        self.go("models")
+        self.press(E4B, "Use")
+        tab.says("#model-now", E4B_NAME)
+        self.assertFalse(tab.prop(now, "checked"))
+        self.assertFalse(tab.prop("#chat-think", "checked"), "the chat starts with the switch of the model")
+        tab.js("document.querySelector('%s').focus()" % now)
+        tab.key(" ")
+        tab.says("#toast", E4B_NAME + " (4-bit) thinks first now.")
+        self.assertTrue(thinks(E4B))
+        self.assertTrue(tab.js("document.activeElement === document.querySelector('%s')" % now), "the keyboard's place")
+        tab.reload()
+        self.assertTrue(tab.prop(now, "checked"))
+
+    def test_4_thinking_does_not_jump_back(self):
+        tab = self.tab
+        self.show("models")
+        real, now = self.app.set_settings, "#model-now .pill input"
+
+        def slow(new):
+            time.sleep(0.6)
+            real(new)
+        self.app.set_settings = slow
+        tab.click("#model-now .pill")
+        for _ in range(8):
+            tab.poke()
+            time.sleep(0.05)
+            self.assertFalse(tab.prop(now, "checked"))
+        self.wait(lambda: not self.app.settings.get()["think"][D])
+        tab.says("#toast", "without thinking")
+        self.assertFalse(tab.prop(now, "checked"))
+
     # ---- 5: the settings ----
 
     def told(self, sel):
@@ -812,8 +860,6 @@ class PageTest(unittest.TestCase):
             tab.fill(sel, text)
             tab.key(key)
             self.saved(sel, name, value)
-        tab.click("#s-thinking")
-        self.saved("#s-thinking", "thinking", False)
         for sel, name in (("#s-context", "context"), ("#s-read", "read_cores"), ("#s-write", "write_cores")):
             before = self.app.settings.get()[name]
             tab.choose(sel)
@@ -826,7 +872,6 @@ class PageTest(unittest.TestCase):
                  "#s-device": "120", "#s-years": "4", "#s-currency": "$", "#s-context": str(want["context"]),
                  "#s-read": str(want["read_cores"]), "#s-write": str(want["write_cores"])}
         self.assertEqual({sel: tab.prop(sel, "value") for sel in shown}, shown)
-        self.assertFalse(tab.prop("#s-thinking", "checked"))
 
     def test_5_wrong_values(self):
         tab = self.tab
@@ -871,23 +916,6 @@ class PageTest(unittest.TestCase):
         tab.type("5")
         tab.key("Enter")
         self.saved("#s-idle", "idle_minutes", 45)
-
-    def test_5_thinking_does_not_jump_back(self):
-        tab = self.tab
-        self.show("settings")
-        real = self.app.set_settings
-
-        def slow(new):
-            time.sleep(0.6)
-            real(new)
-        self.app.set_settings = slow
-        tab.click("#s-thinking")
-        for _ in range(8):
-            tab.poke()
-            time.sleep(0.05)
-            self.assertFalse(tab.prop("#s-thinking", "checked"))
-        self.saved("#s-thinking", "thinking", False)
-        self.assertFalse(tab.prop("#s-thinking", "checked"))
 
     def test_5_copy_address(self):
         tab = self.tab
@@ -1075,14 +1103,18 @@ class PageTest(unittest.TestCase):
         self.assertTrue(tab.prop("#chat-send", "disabled"))
         tab.key("Enter")
         self.assertEqual(tab.prop("#question", "value"), "while away", "the text is kept")
+        self.go("models")
+        tab.click("#model-now .pill")
+        tab.says("#toast", "Not saved. No connection")
+        self.assertTrue(tab.prop("#model-now .pill input", "checked"), "the switch shows the truth again")
+        self.assertTrue(self.app.settings.get()["think"][D])
         self.go("settings")
-        tab.click("#s-thinking")
-        tab.until(self.told("#s-thinking") + ".includes('No connection')")
-        self.assertTrue(self.app.settings.get()["thinking"])
+        tab.fill("#s-idle", "20")
+        tab.key("Enter")
+        tab.until(self.told("#s-idle") + ".includes('No connection')")
         back = T.serve(T.server.make_server(self.app, ("127.0.0.1", port), True, T.server.Dashboard))
         self.m.servers.insert(0, back)
         tab.until("document.querySelector('#offline').hidden")
-        tab.until("document.querySelector('#s-thinking').checked", say="the switch to show the truth again")
         self.go("chat")
         self.assertFalse(tab.prop("#chat-send", "disabled"))
         tab.click("#chat-send")

@@ -76,7 +76,7 @@ def demo_models(settings, asked):
         out["all"][name] = {
             "name": m["name"], "download": size, "card": size + m["prepared_size"], "ram": m["ram"],
             "context": context, "contexts": catalog.contexts(name), "note": m["note"],
-            "link": m["link"], "licence": m["licence"],
+            "link": m["link"], "licence": m["licence"], "thinks": settings["think"][name],
             "warnings": memory.memory_warnings(name, context, Demo.TOTAL, settings["reserve_mb"] * 10 ** 6,
                                         settings["expert_mb"]),
             "experts": bool(m["experts"]), "ready": here, "downloaded": here, "missing": size - have,

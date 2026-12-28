@@ -21,6 +21,12 @@ def load_json(path):
         return None
 
 
+def clean_think(values):
+    """Which models think when a request does not say: {model: True or False}."""
+    values = values if isinstance(values, dict) else {}
+    return {m: v for m, v in values.items() if m in catalog.MODELS and type(v) is bool}
+
+
 def clean_settings(values):
     """Only known keys with good values: whole numbers inside their range, the
     numbers for the cost inside theirs (with decimals), and the currency."""
@@ -35,8 +41,6 @@ def clean_settings(values):
             out[key] = v
     if cost.good_currency(values.get("currency")):
         out["currency"] = values["currency"]
-    if type(values.get("thinking")) is bool:
-        out["thinking"] = values["thinking"]
     v = values.get("short_answer")
     if isinstance(v, str) and len(v) <= SHORT and v.isprintable():
         out["short_answer"] = v.strip()
@@ -47,16 +51,15 @@ def clean_settings(values):
 LIMITS = dict({k: (low, high, True) for k, (low, high, _) in RANGES.items()},
               **{k: (low, high, False) for k, (low, high, _) in cost.LIMITS.items()})
 DEFAULTS = dict({k: r[2] for k, r in list(RANGES.items()) + list(cost.LIMITS.items())},
-                currency=cost.CURRENCY, model=catalog.DEFAULT, short_answer="Done.",
-                thinking=True)
+                currency=cost.CURRENCY, model=catalog.DEFAULT, short_answer="Done.")
 
 
 class Settings:
     """Options from Home Assistant, overridden by the dashboard form.
 
     For each setting the latest change counts: one on the configuration page wins
-    over an older dashboard value of that setting. The word list is chosen on the
-    dashboard only.
+    over an older dashboard value of that setting. The word list, and which models
+    think, are chosen on the dashboard only.
     """
 
     def __init__(self, data_dir):
@@ -78,7 +81,22 @@ class Settings:
         return saved if isinstance(saved, dict) else {}
 
     def take_over(self):
-        """The old setting "threads" (up to 0.2.1) becomes both core settings, once."""
+        """What older versions saved, once."""
+        self._take_over_thinking()
+        self._take_over_threads()
+
+    def _take_over_thinking(self):
+        """One switch for all models (up to 0.7) becomes the switch of each."""
+        saved = self._saved()
+        values = saved.get("values")
+        on = values.get("thinking") if isinstance(values, dict) else None
+        if type(on) is bool:
+            options = saved.get("options")
+            self._write(clean_settings(options if isinstance(options, dict) else {}), clean_settings(values),
+                        saved.get("word_list") or wordlists.ALL, think={m: on for m in catalog.MODELS})
+
+    def _take_over_threads(self):
+        """"threads" (up to 0.2.1) becomes both core settings."""
         def old(d):
             t = d.get("threads") if isinstance(d, dict) else None
             return t if type(t) is int and 1 <= t <= 4 else None
@@ -99,11 +117,13 @@ class Settings:
         kept.update(read_cores=t, write_cores=t)
         self._write(now, kept, saved.get("word_list") or wordlists.ALL)
 
-    def _write(self, options, values, word_list, chosen=None):
-        """chosen: (model, the configuration page's model at that time); None keeps it."""
+    def _write(self, options, values, word_list, chosen=None, think=None):
+        """chosen: (model, the configuration page's model at that time); None keeps it.
+        think: the switches of these models; the others keep theirs."""
         saved = self._saved()
         model_name, option = chosen or (saved.get("model"), saved.get("model_option"))
-        data = {"options": options, "values": values, "word_list": word_list}
+        data = {"options": options, "values": values, "word_list": word_list,
+                "think": {**clean_think(saved.get("think")), **(think or {})}}
         if model_name in catalog.MODELS:
             data.update(model=model_name, model_option=option)
         with open(self.saved_file + ".tmp", "w") as f:
@@ -130,6 +150,7 @@ class Settings:
             values.update({k: v for k, v in clean_settings(saved["values"]).items() if then[k] == now[k]})
         name = saved.get("word_list")
         values["word_list"] = name if isinstance(name, str) else wordlists.ALL
+        values["think"] = {**{m: True for m in catalog.MODELS}, **clean_think(saved.get("think"))}
         # The dashboard's model stays until the model on the configuration page changes
         # (other changes there must not switch the model back).
         option = self._model_option()
@@ -141,11 +162,14 @@ class Settings:
         new = dict(new)
         name = new.pop("word_list", None)
         wanted = new.pop("model", None)
+        think = new.pop("think", None)
+        if think is not None and (not think or clean_think(think) != think):
+            raise ValueError("Thinking is on or off for a known model.")
         if wanted is not None and wanted not in catalog.MODELS:
             raise ValueError("Unknown model.")
         if name is not None and not (isinstance(name, str) and wordlists.NAME.fullmatch(name)):
             raise ValueError("Unknown word list.")
-        if (not new and name is None and wanted is None) or len(clean_settings(new)) != len(new):
+        if (not new and name is None and wanted is None and think is None) or len(clean_settings(new)) != len(new):
             if "short_answer" in new:
                 raise ValueError("The short answer is one line of at most %d letters." % SHORT)
             if "currency" in new and not cost.good_currency(new["currency"]):
@@ -161,5 +185,6 @@ class Settings:
             values.pop("keep_tool_list")
             values.pop("debug_log")             # has its own switch (debuglog.Debug)
             values.pop("model")
+            values.pop("think")
             self._write(self._options(), values, chosen,
-                        None if wanted is None else (wanted, self._model_option()))
+                        None if wanted is None else (wanted, self._model_option()), think)

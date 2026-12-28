@@ -5,6 +5,7 @@ import { $, button, clock, count, el, facts, gb, memory, rate, setText, sure, to
 const rows = {};                // model: the parts of its row, built once so that the focus stays
 let all = memory.get("all models") === true;
 let removing = "";              // the model that is being deleted
+const switched = {};            // model: its thinking as just switched, until the app has saved it
 
 const needs = (info) => gb(info.card) + " on the card and " + gb(info.ram) + " of memory"
   + (info.experts ? ", plus about 2 GB for its parts" : "");
@@ -31,6 +32,25 @@ function action(id, text, cls, path, done) {
     if (document.activeElement === document.body || b.hidden) $("models-title").focus();
   });
   return b;
+}
+
+const thinks = (id, info) => (switched[id] || { on: info.thinks }).on;
+
+// Whether a model thinks before it answers, for the chat here and programs that do not say.
+function thinkSwitch(id, name) {
+  const label = el("label", undefined, "pill"), box = el("input");
+  box.type = "checkbox";
+  box.setAttribute("aria-label", "Think first, " + name);
+  label.append(box, el("span", "Think first"));
+  box.addEventListener("change", async () => {
+    const mine = switched[id] = { on: box.checked };
+    const problem = await post("api/settings", { think: { [id]: mine.on } });
+    if (switched[id] !== mine) return;          // switched again meanwhile
+    delete switched[id];
+    drawModels(store.data);
+    toast(problem ? "Not saved. " + problem : name + (mine.on ? " thinks first now." : " answers without thinking now."));
+  });
+  return { label, box };
 }
 
 async function remove(id) {
@@ -90,13 +110,16 @@ function drawInUse(d) {
   name.append(badge("In use", "use"));
   if (id === m.start) name.append(badge("Start model", ""));
   left.append(name, el("p", whoAsked(m), "hint"));
-  const drop = button("Delete", "quiet remove", () => remove(id)), held = [...card.querySelectorAll("a, button")].indexOf(document.activeElement);
+  const drop = button("Delete", "quiet remove", () => remove(id)), think = thinkSwitch(id, info.name);
+  const thinking = el("div", undefined, "thinking"), held = [...card.querySelectorAll("a, button, input")].indexOf(document.activeElement);
+  think.box.checked = thinks(id, info);
   drop.disabled = d.demo || removing === id;
   drop.setAttribute("aria-label", "Delete " + info.name);
   line.append(left, drop);
+  thinking.append(think.label, el("p", "For new chats here, and for programs that do not say it themselves.", "hint"));
   out.push(line, facts([["Reading", speed(d, id, "read", "read_s"), "words/s"], ["Writing", speed(d, id, "written", "write_s"), "words/s"],
     ["In memory", gb(d.memory.model_resident + (d.memory.experts || 0))], ["On the card", gb(info.on_card)],
-    ["Longest chat", count(info.context), "words"]]));
+    ["Longest chat", count(info.context), "words"]]), thinking);
   if (warning) out.push(el("p", warning, "alert warn"));
   if (x) {
     const parts = el("div"), meter = el("div", undefined, "meter"), fill = el("div");
@@ -110,7 +133,7 @@ function drawInUse(d) {
   if (kept) out.push(el("p", kept, "hint"));
   out.push(source(info));
   card.replaceChildren(...out);
-  if (held >= 0) card.querySelectorAll("a, button")[held].focus();      // the same one as before
+  if (held >= 0) card.querySelectorAll("a, button, input")[held].focus();      // the same one as before
 }
 
 function makeRow(id, info) {
@@ -127,9 +150,10 @@ function makeRow(id, info) {
   r.use = action(id, "Use", "", "api/model/use", () => info.name + " answers from now on.");
   r.prepare = action(id, "Prepare again", "", "api/model/prepare");
   r.remove = button("Delete", "quiet remove", () => remove(id));
+  r.think = thinkSwitch(id, info.name);
   r.buttons.append(r.remove, r.download, r.stop, r.use, r.prepare);
   r.more.append(r.problem, r.warning, source(info));
-  r.root.append(r.name, r.buttons, r.where, r.bar, r.more);
+  r.root.append(r.name, r.buttons, r.where, r.think.label, r.bar, r.more);
   $("model-list").append(r.root);
   return r;
 }
@@ -173,7 +197,9 @@ function drawRow(id, info, d) {
   r.use.hidden = !info.ready;
   r.prepare.hidden = !info.prepare_failed || info.preparing;
   r.remove.hidden = !info.on_card || info.downloading || info.preparing;
-  for (const b of r.buttons.children) {
+  r.think.label.hidden = !info.ready;
+  r.think.box.checked = thinks(id, info);
+  for (const b of r.buttons.querySelectorAll("button")) {
     b.disabled = d.demo || removing === id || (b === r.download && !!why);
     b.setAttribute("aria-label", b.textContent + " " + info.name);
   }
@@ -181,7 +207,7 @@ function drawRow(id, info, d) {
 
 export function drawModels(d) {
   const m = d.models, others = Object.keys(m.all).length - (m.in_use ? 1 : 0);
-  onChange("in use", [removing, m.in_use, m.start, m.by, m.why, m.at, m.all[m.in_use], d.experts, toolList(d.toollist), d.requests,
+  onChange("in use", [removing, m.in_use, m.start, m.by, m.why, m.at, m.all[m.in_use], switched[m.in_use], d.experts, toolList(d.toollist), d.requests,
     gb(d.memory.model_resident + (d.memory.experts || 0))], () => drawInUse(d));
   for (const [id, info] of Object.entries(m.all)) drawRow(id, info, d);
   setText($("models-title"), m.in_use ? "Other models" : "Models");

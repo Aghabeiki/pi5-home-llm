@@ -361,13 +361,13 @@ class Dashboard(Base):
 
         if self.app.demo:
             self.head(200, "application/x-ndjson")
-            if self.app.settings.get()["thinking"]:
+            if self.app.settings.get()["think"][self.app.demo.IN_USE]:
                 line({"thought": self.app.demo.THOUGHT})
             line({"text": self.app.demo.ANSWER})
             return line({"done": {}})
         try:
             question = {"messages": body.get("messages")}
-            if type(body.get("think")) is bool:         # the switch of this chat; else the setting counts
+            if type(body.get("think")) is bool:         # the switch of this chat; else the model's counts
                 question["reasoning"] = {"enabled": body["think"]}
             asked = self.app.ask(question, "chat")
         except ValueError as e:
@@ -431,6 +431,9 @@ class Api(Base):
                 "supported_parameters": ["max_tokens", "temperature", "top_p", "top_k", "stop",
                                          "tools", "tool_choice", "response_format",
                                          "reasoning", "reasoning_effort", "include_reasoning"]}
+        # how OpenRouter says it; the model can only think or not, so there is one word for "on"
+        out["reasoning"] = {"mandatory": False, "default_enabled": self.app.settings.get()["think"][model],
+                            "supported_efforts": ["medium", "none"], "default_effort": "medium"}
         prices = self.app.word_prices(model)        # of one word; None without a price or speed
         if prices:
             out["pricing"] = {"prompt": prices[0], "completion": prices[1], "input_cache_read": "0"}

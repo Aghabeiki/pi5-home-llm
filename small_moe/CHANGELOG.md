@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.1
+
+- The app no longer writes "Done." when the model answers nothing, and the setting for it is gone.
+  You now see that the answer is empty instead of a text the model never wrote.
+- With thinking off, Gemma now also reads its earlier thoughts before tool calls again, as in llama.cpp.
+
 ## 0.8.0
 
 - Every model has its own **Think first** switch, in the list under **Models**. For example, Ling can

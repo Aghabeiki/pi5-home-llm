@@ -483,7 +483,7 @@ class Api(Base):
 
     def answer(self, body, asked, events):
         calls = Calls(asked.names, asked.inside, asked.talk, asked.tool_list)
-        confirm, now = asked.confirm, int(time.time())
+        now = int(time.time())
         base = {"id": "chatcmpl-%d-%d" % (now, asked.job.fields["id"]), "created": now, "model": asked.job.model}
 
         def usage(done):
@@ -520,8 +520,6 @@ class Api(Base):
                 else:
                     rest, made = calls.end()
                     content = "".join(text) + rest
-                    if not made and not content.strip() and reason(value, made) == "stop":
-                        content = confirm or content
                     message = {"role": "assistant", "content": content}
                     thought = "".join(thoughts) + calls.thought()
                     if thought and show:
@@ -562,8 +560,6 @@ class Api(Base):
             else:
                 rest, made = calls.end()
                 think()
-                if not made and not calls.text.strip() and reason(value, made) == "stop":
-                    rest = confirm or rest
                 if rest:
                     chunk({"content": rest})
                 for i, call in enumerate(made):     # name first, then the arguments

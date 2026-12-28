@@ -22,7 +22,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "small_moe", "app"))
 sys.dont_write_bytecode = True
 
-import answers  # noqa: E402
 import catalog  # noqa: E402
 import chat  # noqa: E402
 import chat_ling  # noqa: E402
@@ -336,7 +335,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(s["engine"]["state"], "no_model")
         self.assertEqual(s["settings"], {"idle_minutes": 10, "reserve_mb": 700, "read_cores": 0, "write_cores": 0,
                                          "expert_mb": 0, "context": 8192, "word_list": "all",
-                                         "keep_tool_list": True, "debug_log": False, "short_answer": "Done.",
+                                         "keep_tool_list": True, "debug_log": False,
                                          "power_price": 0, "power_watts": 5, "device_price": 0,
                                          "device_years": 5, "currency": "€", "model": "gemma-4-e2b",
                                          "think": {m: True for m in catalog.MODELS}})
@@ -1095,24 +1094,6 @@ class ToolsTest(unittest.TestCase):
         c = tools.choices_calls([tool("t", {"d": two}, ["d"])])
         self.assertEqual([self.allowed(c, call(["fan"] * n)) for n in (1, 2, 3)], [False, True, False])
 
-    def test_empty_answer_sentences(self):
-        def said(user, *results):
-            return answers.confirmation([{"role": "user", "content": user}, {"role": "assistant"}]
-                                        + [{"role": "tool", "content": r} for r in results])
-
-        self.assertEqual(said("Turn on the lamp", '{"success": true}'), "Done.")
-        self.assertEqual(said("چراغ را روشن کن", '{"response_type": "action_done", "data": {"failed": []}}'), "Done.")
-        self.assertEqual(said([{"type": "text", "text": "Is the fan on? Turn it off."}], "true"), "Done.")
-        messages = [{"role": "user", "content": "on"}, {"role": "tool", "content": "ok"}]
-        self.assertEqual(answers.confirmation(messages, "انجام شد."), "انجام شد.")
-        self.assertEqual(answers.confirmation(messages, ""), "")
-        for bad in ('{"error": "no such device"}', '{"success": false}', "Error: unavailable", "", "false",
-                    '{"response_type": "error"}', '{"data": {"failed": [{"name": "lamp"}]}}',
-                    '{"result": [{"error_text": "x"}]}', '"Unable to find it"'):
-            self.assertEqual(said("Turn on the lamp", bad), "", bad)
-        self.assertEqual(said("Turn on both", '{"success": true}', '{"error": "x"}'), "")
-        self.assertEqual(answers.confirmation([{"role": "user", "content": "hi"}]), "")
-
     def test_assist_tools(self):
         with open(os.path.join(HERE, "data", "assist_request.json")) as f:
             body = json.load(f)
@@ -1274,37 +1255,24 @@ class ToolApiTest(EngineBase):
         self.assertEqual(self.told()[-1]["choices"], [[{"text": '{"ok": '}, {"one_of": ["true", "false"]},
                                                        {"text": "}"}]])
 
-    def test_confirm_after_an_action(self):
+    def test_nothing_is_added_to_an_empty_answer(self):
         call = {"id": "1", "type": "function", "function": {"name": "light", "arguments": '{"name": "desk"}'}}
-
-        def say(result, stream):
-            data = self.post({"tools": [LIGHT], "stream": stream, "messages": [
-                {"role": "user", "content": "QUIET zet de lamp aan"},
-                {"role": "assistant", "content": None, "tool_calls": [call]},
-                {"role": "tool", "tool_call_id": "1", "content": result}]})
-            if not stream:
-                return json.loads(data)["choices"][0]["message"]["content"]
-            chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
-            return "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
-
-        for stream in (False, True):
-            self.assertEqual(say('{"success": true}', stream), "Done.")
-            self.assertEqual(say('{"error": "not found"}', stream), "")
         with open(self.app.settings.options_file, "w") as f:
-            json.dump({"short_answer": "Klaar."}, f)
-        self.assertEqual(say('{"success": true}', False), "Klaar.")
-        self.app.settings.set({"short_answer": " باشه "})
-        self.assertEqual(say('{"success": true}', True), "باشه")
-        for bad in (5, None, "a\nb", "x" * 101):
-            with self.assertRaises(ValueError):
-                self.app.settings.set({"short_answer": bad})
-        for off in ({"short_answer": ""}, {"confirm_actions": False}):     # the second: from 0.2.2
-            if os.path.exists(self.app.settings.saved_file):
-                os.remove(self.app.settings.saved_file)
-            with open(self.app.settings.options_file, "w") as f:
-                json.dump(off, f)
+            json.dump({"short_answer": "Done."}, f)         # the setting up to 0.8.0
+        for result in ('{"success": true}', "No data in that period.", '{"error": "not found"}'):
             for stream in (False, True):
-                self.assertEqual(say('{"success": true}', stream), "")
+                data = self.post({"tools": [LIGHT], "stream": stream, "messages": [
+                    {"role": "user", "content": "QUIET zet de lamp aan"},
+                    {"role": "assistant", "content": None, "tool_calls": [call]},
+                    {"role": "tool", "tool_call_id": "1", "content": result}]})
+                if stream:
+                    chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
+                    said = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c["choices"])
+                else:
+                    said = json.loads(data)["choices"][0]["message"]["content"]
+                self.assertEqual(said, "", (result, stream))
+        with self.assertRaises(ValueError):
+            self.app.settings.set({"short_answer": "Okay."})
 
     def stops(self):
         return [x for x in self.told() if x.get("cmd") == "stop"]
@@ -1594,15 +1562,15 @@ class ThinkingTest(EngineBase):
             deltas, finish, _ = self.streamed(text, tools=[LIGHT])
             self.assertEqual(("".join(d.get("content", "") for d in deltas), finish), (content or "", "tool_calls"))
 
-    def test_confirm_after_a_thought(self):
+    def test_only_thoughts_and_no_answer(self):
         for text in ("THINK QUIET", "THINK QUIET LETTERS"):
             message = json.loads(self.after_tool(text))["choices"][0]["message"]
             self.assertTrue(self.sent()["text"].endswith(chat.THOUGHT))
-            self.assertEqual((message["content"], message["reasoning_content"]), ("Done.", "Let me see."))
+            self.assertEqual((message["content"], message["reasoning_content"]), ("", "Let me see."))
             data = self.after_tool(text, stream=True)
             chunks = [json.loads(x[6:]) for x in data.split("\n\n") if x.startswith("data: {")]
             deltas = [c["choices"][0]["delta"] for c in chunks]
-            self.assertEqual("".join(d.get("content", "") for d in deltas), "Done.")
+            self.assertEqual("".join(d.get("content", "") for d in deltas), "")
             self.assertEqual("".join(d.get("reasoning_content", "") for d in deltas), "Let me see.")
 
     def test_limit_inside_a_thought(self):

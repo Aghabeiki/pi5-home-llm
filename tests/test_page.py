@@ -848,8 +848,6 @@ class PageTest(unittest.TestCase):
         tab = self.tab
         self.show("settings")
         for sel, name, text, value, key in (
-                ("#s-short", "short_answer", "Okay.", "Okay.", "Enter"),
-                ("#s-short", "short_answer", "", "", "Tab"),
                 ("#s-reserve", "reserve_mb", "800", 800, "Enter"),
                 ("#s-idle", "idle_minutes", "25", 25, "Tab"),
                 ("#s-power", "power_price", "0,35", 0.35, "Enter"),
@@ -868,7 +866,7 @@ class PageTest(unittest.TestCase):
             self.assertEqual(tab.prop(sel, "value"), str(self.app.settings.get()[name]))
         want = self.app.settings.get()
         tab.reload()
-        shown = {"#s-short": "", "#s-reserve": "800", "#s-idle": "25", "#s-power": "0.35", "#s-watts": "6.5",
+        shown = {"#s-reserve": "800", "#s-idle": "25", "#s-power": "0.35", "#s-watts": "6.5",
                  "#s-device": "120", "#s-years": "4", "#s-currency": "$", "#s-context": str(want["context"]),
                  "#s-read": str(want["read_cores"]), "#s-write": str(want["write_cores"])}
         self.assertEqual({sel: tab.prop(sel, "value") for sel in shown}, shown)

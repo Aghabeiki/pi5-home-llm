@@ -264,8 +264,8 @@ dialog p { margin: 8px 0 18px; }
   .facts dd small { font-size: 12px; }
   button, .button, input[type="text"], select { min-height: 40px; }
   .set { gap: 4px 12px; }
-  .set:has(#s-short, #s-context, #s-list) { grid-template-columns: minmax(0, 1fr); }
-  .set #s-short, .set #s-context, .set #s-list { width: 100%; }
+  .set:has(#s-context, #s-list) { grid-template-columns: minmax(0, 1fr); }
+  .set #s-context, .set #s-list { width: 100%; }
   .requests th:nth-child(2), .requests td:nth-child(2) { display: none; }
   .requests td small { white-space: normal; }
   th, td { padding: 7px 5px; font-size: 13px; }

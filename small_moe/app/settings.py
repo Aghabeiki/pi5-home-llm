@@ -10,7 +10,6 @@ import wordlists
 RANGES = {"idle_minutes": (1, 240, 10), "reserve_mb": (300, 3000, 700),
           "read_cores": (0, 4, 0), "write_cores": (0, 4, 0), "expert_mb": (0, 7000, 0),
           "context": (1024, max(m["context"] for m in catalog.MODELS.values()), 8192)}
-SHORT = 100             # letters of the short answer after a home command
 
 
 def load_json(path):
@@ -41,9 +40,6 @@ def clean_settings(values):
             out[key] = v
     if cost.good_currency(values.get("currency")):
         out["currency"] = values["currency"]
-    v = values.get("short_answer")
-    if isinstance(v, str) and len(v) <= SHORT and v.isprintable():
-        out["short_answer"] = v.strip()
     return out
 
 
@@ -51,7 +47,7 @@ def clean_settings(values):
 LIMITS = dict({k: (low, high, True) for k, (low, high, _) in RANGES.items()},
               **{k: (low, high, False) for k, (low, high, _) in cost.LIMITS.items()})
 DEFAULTS = dict({k: r[2] for k, r in list(RANGES.items()) + list(cost.LIMITS.items())},
-                currency=cost.CURRENCY, model=catalog.DEFAULT, short_answer="Done.")
+                currency=cost.CURRENCY, model=catalog.DEFAULT)
 
 
 class Settings:
@@ -70,8 +66,6 @@ class Settings:
     def _options(self):
         o = load_json(self.options_file)
         o = dict(o) if isinstance(o, dict) else {}
-        if "short_answer" not in o and o.get("confirm_actions") is False:
-            o["short_answer"] = ""      # the switch of 0.2.2 that turned "Done." off
         if isinstance(o.get("context"), str) and o["context"].isdecimal():
             o["context"] = int(o["context"])        # Home Assistant gives a choice from a list as text
         return clean_settings(o)
@@ -170,8 +164,6 @@ class Settings:
         if name is not None and not (isinstance(name, str) and wordlists.NAME.fullmatch(name)):
             raise ValueError("Unknown word list.")
         if (not new and name is None and wanted is None and think is None) or len(clean_settings(new)) != len(new):
-            if "short_answer" in new:
-                raise ValueError("The short answer is one line of at most %d letters." % SHORT)
             if "currency" in new and not cost.good_currency(new["currency"]):
                 raise ValueError("The currency is 1 to 3 letters or currency signs.")
             if any(k in new for k in cost.LIMITS):

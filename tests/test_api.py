@@ -144,11 +144,5 @@ class BodyTest(ApiBase):
             self.assertEqual(self.send(server.Api, "/v1/chat/completions", body, headers)[0], 400, body)
 
 
-class ConfigTest(unittest.TestCase):
-    def test_home_assistant_knows_the_longest_short_answer(self):
-        with open(os.path.join(test_app.HERE, "..", "small_moe", "config.yaml"), encoding="utf-8") as f:
-            self.assertIn("\n  short_answer: str(0,100)\n", f.read())
-
-
 if __name__ == "__main__":
     unittest.main()

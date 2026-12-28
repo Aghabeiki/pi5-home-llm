@@ -1,7 +1,7 @@
 """Chat text, tool calls and forced forms: what the app writes for the engine and reads back.
 
 data/thinkchats.json holds what llama.cpp's chat formatting writes for Gemma 4
-with thinking on and off. The last tests need a C compiler and no model: they
+with thinking on and off, as it comes. The last tests need a C compiler and no model: they
 pack a word list of a few hundred words and follow forms with the engine's code.
 """
 import json
@@ -18,7 +18,6 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(HERE, "..", "small_moe", "engine")
 sys.path.insert(0, os.path.join(HERE, "..", "small_moe", "app"))
 
-import answers       # noqa: E402
 import chat          # noqa: E402
 import chat_ling     # noqa: E402
 import server        # noqa: E402
@@ -38,8 +37,13 @@ class ChatTest(unittest.TestCase):
     def test_same_as_llama_cpp_with_thoughts(self):
         with open(os.path.join(HERE, "data", "thinkchats.json"), encoding="utf-8") as f:
             chats = json.load(f)
+        ours = 0
         for i, c in enumerate(chats):
-            self.assertEqual(chat.render(c["messages"], c["tools"], c["thinking"]), c["prompt"], i)
+            want, without_turn = c["prompt"], "<turn|>\n" + chat.THOUGHT
+            if want.endswith(without_turn):         # the one difference, see render()
+                want, ours = want[:-len(chat.THOUGHT)] + "<|turn>model\n", ours + 1
+            self.assertEqual(chat.render(c["messages"], c["tools"], c["thinking"]), want, i)
+        self.assertGreater(ours, 3)
 
     def test_free_objects_and_null_lists(self):
         free = {"type": "object", "additionalProperties": True, "title": "Data"}
@@ -245,14 +249,6 @@ class ThoughtsTest(unittest.TestCase):
 
     def test_gemma_may_think_after_text(self):
         self.assertEqual(self.read(chat, "a<|channel>thought\nhm<channel|>b"), ("hm", "ab"))
-
-
-class ConfirmationTest(unittest.TestCase):
-    def test_errors_in_other_shapes(self):
-        for bad in ('{"isError": true}', '{"result": "Error: device not found"}',
-                    '{"content": [{"type": "text", "text": "Error: no such lamp"}]}', '["failed"]'):
-            self.assertFalse(answers.succeeded(bad), bad)
-        self.assertTrue(answers.succeeded('{"isError": false, "content": [{"type": "text", "text": "on"}]}'))
 
 
 class WordlistBuildTest(unittest.TestCase):

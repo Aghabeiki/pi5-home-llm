@@ -208,13 +208,8 @@ the model's own marks (like `</arg_value>`).
 A form makes the answer fit the schema. It does not make it right: if the model
 wants a value that is not allowed, it has to pick another one.
 
-After an action that worked, the model often answers with no text at all. After a
-question (a state, a value) or a failed action it answers in words. So that a voice
-assistant is not silent, the **app** then answers with a fixed text, "Done." as it
-comes. This text comes from the app, not from the model. Change it with the setting
-**Short answer after a home command** (`short_answer`), for example into your own
-language. Leave it empty to get only what the model writes. It is never used when
-the result of the action has an error in it.
+The app never adds words of its own. If the model writes nothing after a tool (or only
+thoughts), the answer is empty, and your program gets it that way.
 
 With `auto` the model writes freely, so it can answer in plain text. A tool call
 that can be read is handed to your program exactly as the model wrote it, also if
@@ -269,7 +264,6 @@ Every change on the **Settings** page is saved at once.
 | Setting | Default | Meaning |
 |---|---|---|
 | Start model (`model`) | Gemma 4 E2B (4-bit) | Used after a start of the app. On the page: **Use**. See Models. |
-| Short answer after a home command | Done. | Used when the model writes nothing after an action that worked. One line of at most 100 letters. Empty = none. |
 | Give memory back after (Quiet after) | 10 minutes | Without requests for this long, the model's memory is given back, but only if memory is short (see below). |
 | Memory left free | 700 MB | Below this, the model's memory is given back between requests. |
 | Memory for the model (MB) | 0 (automatic) | Only for Ling 3.0 Tiny: memory for its parts, up to 7000. More = faster, less = more room for other apps. It is lowered when memory gets short. |

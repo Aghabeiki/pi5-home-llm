@@ -129,8 +129,8 @@ def render(messages, tool_list, thinking):
         model = m["role"] == "assistant"
         if not (model and previous == "assistant"):
             out.append("<|turn>%s\n" % ("model" if model else m["role"]))
-        # of the running tool round; with thinking on also of earlier calls, not of finished answers
-        if thoughts(m) and (i > asked or thinking and m.get("tool_calls")):
+        # of the running tool round and of earlier calls, not of finished answers
+        if thoughts(m) and (i > asked or m.get("tool_calls")):
             out.append(THOUGHT + thoughts(m) + "\n" + THOUGHT_END)
         calls = [(c.get("id"),) + arguments(c) for c in m.get("tool_calls") or []]
         for _, name, args in calls:
@@ -158,7 +158,10 @@ def render(messages, tool_list, thinking):
         elif not (model and following == "assistant") and not (
                 answered and not content.strip() and following is None):
             out.append("<turn|>\n")
-            if answered:            # text after the answers closed the turn: a new one starts
+            # Text behind the tool answers closed the turn, so a new one starts. With thinking
+            # on llama.cpp opens the thought without one; then E2B Mobile often ends at once
+            # (13 of 84 answers, with a new turn 0 of 80).
+            if answered:
                 open_call = None
         previous = m["role"]
     if open_call is None:

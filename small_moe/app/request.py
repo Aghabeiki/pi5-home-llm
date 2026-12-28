@@ -1,5 +1,4 @@
 """A request of the API or the chat box: checked, and written as the engine takes it."""
-import answers
 import catalog
 import chat
 import chat_ling
@@ -18,13 +17,12 @@ TALK = {"chat": chat, "chat_ling": chat_ling}
 class Asked:
     """A checked request; `job` is set once it is handed to the engine."""
 
-    def __init__(self, limit, fields, tool_list, confirm="", inside=False, talk=chat, offered=(),
+    def __init__(self, limit, fields, tool_list, inside=False, talk=chat, offered=(),
                  context=0):
         self.job, self.limit, self.fields = None, limit, fields
         self.context = context      # of the model that answers
         self.talk, self.tool_list = talk, offered       # the module the text was written with
         self.names = {t["function"]["name"] for t in tool_list}
-        self.confirm = confirm      # sentence for an empty answer after an action, or ""
         self.inside = inside        # the prompt ends inside a thought
 
     def full(self, done):
@@ -139,14 +137,11 @@ def check(body, name, settings, context):
         # that nothing is read again, and the thought is closed at once.
         fields["text"] += (talk.THOUGHT_END if text.endswith(talk.THOUGHT)
                            else talk.THOUGHT + talk.THOUGHT_END)
-    confirm = ""
-    if schema is None:
-        confirm = answers.confirmation(body["messages"], settings["short_answer"])
     head = talk.beginning(body["messages"], tool_list, thinking) if tool_list else None
     # the engine is told where system text and tools end: another chat with the same ones reads only its own words
     if tool_list or body["messages"][0]["role"] in ("system", "developer"):
         beginning = head or talk.beginning(body["messages"], tool_list, thinking)
         fields["mark"] = len(beginning.encode("utf-8", "replace"))
-    asked = Asked(limit, fields, allowed, confirm, fields["text"].endswith(talk.THOUGHT), talk,
+    asked = Asked(limit, fields, allowed, fields["text"].endswith(talk.THOUGHT), talk,
                   tool_list, context)
     return asked, head, think

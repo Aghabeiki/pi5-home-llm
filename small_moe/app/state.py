@@ -26,7 +26,7 @@ import settings
 import wordlists
 from demo import Demo
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 HISTORY_STEP, HISTORY_LEN = 30, 120
 TICK = 2                        # seconds between two looks at memory
 # a change of model is undone when the engine then cannot start this often in a row
